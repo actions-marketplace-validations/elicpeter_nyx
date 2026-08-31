@@ -61,7 +61,8 @@
 //! user_input`, `path_validated: false`, symbolic witness produced.
 //!
 //! Lower confidence: path-validated taint, source is a database read or
-//! internal file, engine note `ForwardBailed` / `PathWidened`.
+//! internal file, any non-informational `EngineNote` (e.g.
+//! `SsaLoweringBailed`, `PredicateStateWidened`, `WorklistCapped`).
 //!
 //! # Submodules
 //!
@@ -72,7 +73,7 @@
 //! - [`path_state`]: predicate classification for branch-sensitive propagation
 //! - [`backwards`]: demand-driven backwards walk from sinks (off by default)
 
-#![allow(clippy::collapsible_if, clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments)]
 
 pub mod backwards;
 pub mod domain;
@@ -469,15 +470,15 @@ pub fn build_cross_package_func_keys(
             .unwrap_or(caller_lang);
         let abs = resolved_file.to_string_lossy();
         let namespace = crate::symbol::namespace_with_package(&abs, scan_root, module_graph);
-        let key = FuncKey {
-            lang: target_lang,
+        let key = FuncKey::from_parts(
+            target_lang,
             namespace,
-            container: String::new(),
-            name: exported_name.clone(),
-            arity: None,
-            disambig: None,
-            kind: FuncKind::Function,
-        };
+            String::new(),
+            exported_name.clone(),
+            None,
+            None,
+            FuncKind::Function,
+        );
         out.insert(binding.local_name.clone(), key);
     }
     out
@@ -612,6 +613,13 @@ fn analyse_file_with_lowered_inner(
     // analysis.  Both `analyse_file` (which lowers internally) and
     // `analyse_file_fused` (which lowers up-front) reset the set before
     // their lowering call.
+
+    // Publish the per-file callee-resolution name index for the main
+    // pass-2 analysis (mirrors the one published during the lowering
+    // pre-pass).  O(F) scans in `resolve_callee_full` → O(1) probes.
+    let _name_index = ssa_transfer::LocalNameIndexGuard::publish(
+        ssa_transfer::FuncNameIndex::build(local_summaries),
+    );
 
     let ssa_sums_ref = if ssa_summaries.is_empty() {
         None
@@ -819,6 +827,51 @@ fn containment_order(bodies: &[BodyCfg]) -> Vec<usize> {
         }
     }
     order
+}
+
+/// Build the lexical-scope seed map for a non-toplevel body.
+///
+/// A body's `global_seed` ancestor lookup
+/// ([`ssa_transfer`] `SsaOp::Param` handling) reads its captured names in
+/// ancestor order: the direct `parent_body_id` first, then `BodyId(0)` to
+/// pick up the JS/TS pass-2 re-keyed top-level globals (see
+/// [`ssa_transfer::filter_seed_to_toplevel`]).  But `body_exit_states`
+/// keys every exit entry under the owning body's id, so a parent's exit
+/// map never contains `BodyId(0)` entries.  For a body nested two or more
+/// levels deep (its parent is itself a non-toplevel body) the `BodyId(0)`
+/// leg of the ancestor lookup would therefore find nothing — a global
+/// written by a sibling top-level function and read inside a nested
+/// closure would be silently missed.
+///
+/// This helper restores that leg: when `parent_id` is a *non*-toplevel
+/// body, it returns a merged map = parent's exit ∪ the `BodyId(0)`
+/// top-level seed (the converged globals, already keyed under
+/// `BodyId(0)`).  When the parent *is* the top level (`BodyId(0)`), the
+/// parent's exit already carries the `BodyId(0)` entries, so the borrowed
+/// parent map is returned unchanged with no clone.
+fn seed_for_nested_body<'a>(
+    parent_id: BodyId,
+    body_exit_states: &'a HashMap<
+        BodyId,
+        HashMap<ssa_transfer::BindingKey, crate::taint::domain::VarTaint>,
+    >,
+) -> Option<std::borrow::Cow<'a, HashMap<ssa_transfer::BindingKey, crate::taint::domain::VarTaint>>>
+{
+    let parent_exit = body_exit_states.get(&parent_id);
+    if parent_id == BodyId(0) {
+        // Depth-1 body: the parent IS the top level, so its exit already
+        // carries the BodyId(0) entries the ancestor lookup wants.
+        return parent_exit.map(std::borrow::Cow::Borrowed);
+    }
+    // Depth ≥ 2 body: merge the direct parent's exit with the converged
+    // top-level seed so the ancestor lookup's BodyId(0) leg is live.
+    let toplevel_seed = body_exit_states.get(&BodyId(0));
+    match (parent_exit, toplevel_seed) {
+        (Some(p), Some(t)) => Some(std::borrow::Cow::Owned(ssa_transfer::join_seed_maps(p, t))),
+        (Some(p), None) => Some(std::borrow::Cow::Borrowed(p)),
+        (None, Some(t)) => Some(std::borrow::Cow::Borrowed(t)),
+        (None, None) => None,
+    }
 }
 
 /// Build a `var_name → TypeKind` map from a body's optimised SSA + type-fact
@@ -1031,7 +1084,7 @@ fn analyse_body_with_seed(
         && body.meta.kind == crate::cfg::BodyKind::NamedFunction
         && body.meta.func_key.as_ref().is_some_and(|k| {
             let mut k = k.clone();
-            k.namespace = namespace.to_string();
+            k.set_namespace(namespace);
             ssa_summaries
                 .and_then(|m| m.get(&k))
                 .is_some_and(|s| s.entry_kind.is_some())
@@ -1051,7 +1104,7 @@ fn analyse_body_with_seed(
         && body.meta.kind == crate::cfg::BodyKind::NamedFunction
         && body.meta.func_key.as_ref().is_some_and(|k| {
             let mut k = k.clone();
-            k.namespace = namespace.to_string();
+            k.set_namespace(namespace);
             ssa_summaries.and_then(|m| m.get(&k)).is_some_and(|s| {
                 matches!(
                     s.entry_kind,
@@ -1082,7 +1135,7 @@ fn analyse_body_with_seed(
             .any(|captured| *captured)
         && body.meta.func_key.as_ref().is_some_and(|k| {
             let mut k = k.clone();
-            k.namespace = namespace.to_string();
+            k.set_namespace(namespace);
             ssa_summaries.and_then(|m| m.get(&k)).is_some_and(|s| {
                 matches!(
                     s.entry_kind,
@@ -1113,7 +1166,7 @@ fn analyse_body_with_seed(
             .any(|captured| *captured)
         && body.meta.func_key.as_ref().is_some_and(|k| {
             let mut k = k.clone();
-            k.namespace = namespace.to_string();
+            k.set_namespace(namespace);
             ssa_summaries.and_then(|m| m.get(&k)).is_some_and(|s| {
                 matches!(
                     s.entry_kind,
@@ -1147,7 +1200,7 @@ fn analyse_body_with_seed(
             || body.meta.param_types.iter().any(|t| t.is_some()))
         && body.meta.func_key.as_ref().is_some_and(|k| {
             let mut k = k.clone();
-            k.namespace = namespace.to_string();
+            k.set_namespace(namespace);
             ssa_summaries.and_then(|m| m.get(&k)).is_some_and(|s| {
                 matches!(
                     s.entry_kind,
@@ -1192,7 +1245,7 @@ fn analyse_body_with_seed(
             // type-qualified label resolution.
             let body_entry_kind = body.meta.func_key.as_ref().and_then(|k| {
                 let mut k = k.clone();
-                k.namespace = namespace.to_string();
+                k.set_namespace(namespace);
                 ssa_summaries
                     .and_then(|m| m.get(&k))
                     .and_then(|s| s.entry_kind.clone())
@@ -1454,11 +1507,16 @@ fn analyse_multi_body(
     // ── Pass 1: lexical containment propagation ──────────────────────
     for &idx in &order {
         let body = &file_cfg.bodies[idx];
-        // Determine seed from parent body's exit state.
-        let parent_seed = body
+        // Determine seed from parent body's exit state.  For bodies nested
+        // two or more levels deep, merge in the top-level (`BodyId(0)`)
+        // seed so the `global_seed` ancestor lookup's `BodyId(0)` leg can
+        // reach globals written by sibling top-level functions (see
+        // [`seed_for_nested_body`]).
+        let parent_seed_owned = body
             .meta
             .parent_body_id
-            .and_then(|pid| body_exit_states.get(&pid));
+            .and_then(|pid| seed_for_nested_body(pid, &body_exit_states));
+        let parent_seed = parent_seed_owned.as_deref();
         let parent_var_types = body
             .meta
             .parent_body_id
@@ -1647,15 +1705,40 @@ fn analyse_multi_body(
                 // changed, so re-analysis would produce byte-identical
                 // output.  The cached findings from the previous
                 // round (or pass-1) remain correct.
-                if let Some(reads) = body_reads.get(&body.meta.id) {
-                    if reads.is_disjoint(&changed_names) {
-                        continue;
+                //
+                // Restricted to depth-1 bodies (direct children of the top
+                // level).  `changed_names` is derived purely from the
+                // *top-level* seed delta, and `body_reads` is the body's
+                // own `info.taint.uses` names.  For a depth-1 body the
+                // entire inbound channel is the top-level seed, so the
+                // disjointness test is sound.  A body nested two or more
+                // levels deep also consumes its parent's exit, which can
+                // carry a parent-local derived from a changed global (e.g.
+                // `reader(){ const local = 'x'+g; child(){ exec(local) } }`):
+                // its read-set `{local, exec}` is disjoint from the
+                // top-level change set `{g}`, so skipping it would miss a
+                // real flow.  These bodies are cheap relative to the
+                // soundness cost, so we always re-run them.
+                let is_depth1 = body.meta.parent_body_id == Some(BodyId(0));
+                if is_depth1 {
+                    if let Some(reads) = body_reads.get(&body.meta.id) {
+                        if reads.is_disjoint(&changed_names) {
+                            continue;
+                        }
                     }
                 }
-                let parent_seed = body
+                // For nested (depth ≥ 2) bodies, merge the top-level
+                // (`BodyId(0)`) seed into the direct parent's exit so the
+                // `global_seed` ancestor lookup's `BodyId(0)` leg can reach
+                // the converged globals (see [`seed_for_nested_body`]).
+                // `body_exit_states[BodyId(0)]` holds the freshest
+                // `current_seed` (updated above, and per-body under
+                // Gauss-Seidel).
+                let parent_seed_owned = body
                     .meta
                     .parent_body_id
-                    .and_then(|pid| body_exit_states.get(&pid));
+                    .and_then(|pid| seed_for_nested_body(pid, &body_exit_states));
+                let parent_seed = parent_seed_owned.as_deref();
                 let parent_var_types = body
                     .meta
                     .parent_body_id
@@ -1897,15 +1980,15 @@ fn lookup_canonical_func_key(
     {
         return name_only.clone();
     }
-    FuncKey {
+    FuncKey::from_parts(
         lang,
-        namespace: namespace.to_string(),
-        container: String::new(),
-        name: func_name.to_string(),
-        arity: Some(param_count),
-        disambig: None,
-        kind: FuncKind::Function,
-    }
+        namespace.to_string(),
+        String::new(),
+        func_name.to_string(),
+        Some(param_count),
+        None,
+        FuncKind::Function,
+    )
 }
 
 /// Extract precise SSA function summaries for all functions in a file.
@@ -1928,7 +2011,7 @@ pub(crate) fn extract_intra_file_ssa_summaries(
 
     for (func_name, func_entry) in &func_entries {
         let formal_params = lookup_formal_params(local_summaries, func_name);
-        let func_ssa = match crate::ssa::lower_to_ssa_with_params(
+        let mut func_ssa = match crate::ssa::lower_to_ssa_with_params(
             cfg,
             *func_entry,
             Some(func_name),
@@ -1938,19 +2021,14 @@ pub(crate) fn extract_intra_file_ssa_summaries(
             Ok(ssa) => ssa,
             Err(_) => continue,
         };
+        // Match the `_from_bodies` path: prune dead constant branches before
+        // the summary probe (see `prefold_dead_branches_for_summary`).
+        prefold_dead_branches_for_summary(&mut func_ssa, cfg);
 
-        // Param count = number of formal params (from CFG), falling back to
-        // counting all SsaOp::Param ops when no local summary is available.
-        let param_count = if !formal_params.is_empty() {
-            formal_params.len()
-        } else {
-            func_ssa
-                .blocks
-                .iter()
-                .flat_map(|b| b.phis.iter().chain(b.body.iter()))
-                .filter(|i| matches!(i.op, crate::ssa::ir::SsaOp::Param { .. }))
-                .count()
-        };
+        // `formal_params` is authoritative even when it is empty. SSA lowering
+        // also emits Param ops for external captures; counting those as arity
+        // makes zero-arg functions look like synthetic overloads.
+        let param_count = formal_params.len();
 
         // Zero-param helpers are normally elided, a fixture with no
         // parameters cannot carry per-parameter taint transforms.  But
@@ -2026,6 +2104,22 @@ pub(crate) fn extract_intra_file_ssa_summaries(
 /// name overloads with different arity, and anonymous bodies at distinct
 /// source spans all get distinct keys.
 #[allow(clippy::too_many_arguments)]
+/// Prune definite-constant dead branches on a freshly-lowered body *before*
+/// its interprocedural summary is extracted.
+///
+/// Summary extraction ([`ssa_transfer::extract_ssa_func_summary`]) runs on the
+/// pre-optimisation SSA, so without this a helper whose body returns a constant
+/// only because a dead `else x = param` branch is never taken would still emit
+/// a `param → return` transform — re-tainting the caller's `bar =
+/// helper(param)` and defeating the in-body branch fold.  Only
+/// [`crate::ssa::const_prop::fold_constant_branches`] is applied (no copy-prop /
+/// DCE), so the change is limited to provably-dead arithmetic-comparison
+/// branches; the body's value numbering is otherwise untouched.
+fn prefold_dead_branches_for_summary(func_ssa: &mut crate::ssa::SsaBody, cfg: &crate::cfg::Cfg) {
+    let cp = crate::ssa::const_prop::const_propagate(func_ssa);
+    crate::ssa::const_prop::fold_constant_branches(func_ssa, cfg, &cp.values);
+}
+
 pub(crate) fn lower_all_functions_from_bodies(
     file_cfg: &FileCfg,
     lang: Lang,
@@ -2069,6 +2163,14 @@ fn lower_all_functions_from_bodies_inner(
     std::collections::HashMap<FuncKey, crate::summary::ssa_summary::SsaFuncSummary>,
     std::collections::HashMap<FuncKey, ssa_transfer::CalleeSsaBody>,
 ) {
+    // Publish the per-file callee-resolution name index for the duration
+    // of every per-function summary-extraction + child-augmentation taint
+    // pass below.  Turns the O(F) `local_summaries.keys()` scans inside
+    // `resolve_callee_full` into O(1) probes (see [`ssa_transfer::FuncNameIndex`]).
+    let _name_index = ssa_transfer::LocalNameIndexGuard::publish(
+        ssa_transfer::FuncNameIndex::build(local_summaries),
+    );
+
     let mut summaries = std::collections::HashMap::new();
     let mut bodies = std::collections::HashMap::new();
 
@@ -2115,6 +2217,9 @@ fn lower_all_functions_from_bodies_inner(
             Err(_) => continue,
         };
         perf_lower_record(0, _t_lower.elapsed().as_micros());
+        // Prune dead constant branches before the summary probe so a helper's
+        // dead `else x = param` does not surface as a spurious param→return.
+        prefold_dead_branches_for_summary(&mut func_ssa, &body.graph);
 
         let param_count = if !formal_params.is_empty() {
             formal_params.len()
@@ -2141,7 +2246,7 @@ fn lower_all_functions_from_bodies_inner(
         let mut key = body.meta.func_key.clone().unwrap_or_else(|| {
             lookup_canonical_func_key(local_summaries, lang, namespace, &func_name, param_count)
         });
-        key.namespace = namespace.to_string();
+        key.set_namespace(namespace);
 
         // Run the extractor even for zero-param functions so factories
         // (`returns_fresh_alloc = true`) emit a summary the caller can
@@ -2325,6 +2430,18 @@ fn lower_all_functions_from_bodies_inner(
     // entries to existing summaries. Existing entries (return
     // transforms, source caps, augment-populated sinks, etc.) are
     // preserved. Strict-additive, cannot regress detection.
+    // ── Path-return confinement fixpoint (CVE-2020-5221, uftpd) ──────────
+    //
+    // A function whose return is `strncmp`-confined under a fixed prefix, or a
+    // thin wrapper of such a function (`compose_abspath` -> `compose_path`),
+    // must be marked `confines_path_return` *before* the sink-lifting re-run
+    // below, so a caller whose FILE_IO sink reads the confined return
+    // (`fopen(compose_abspath(...))`) can strip it.  The first pass has no
+    // `ssa_summaries`, so it only detects the base `strncmp` case; this
+    // fixpoint resolves the transitive passthrough chain over the intra-file
+    // bodies.  Monotonic (`false -> true` only), bounded by the body count.
+    propagate_path_return_confinement(lang, namespace, &bodies, &mut summaries);
+
     let _t_rerun = std::time::Instant::now();
     rerun_extraction_with_augmented_summaries(
         file_cfg,
@@ -2349,12 +2466,103 @@ fn lower_all_functions_from_bodies_inner(
     (summaries, bodies)
 }
 
+/// Compute the transitive closure of `confines_path_return` over the
+/// intra-file bodies (CVE-2020-5221, uftpd).
+///
+/// The first extraction pass runs with no `ssa_summaries`, so it only sets the
+/// flag on functions with a direct `strncmp(rv, prefix, strlen(prefix))` guard
+/// on the returned value (`compose_path`).  A thin wrapper that just returns
+/// such a helper's result (`compose_abspath { return compose_path(...) }`)
+/// needs the callee's flag to be recognised, which requires resolving it via
+/// `ssa_summaries`.  This fixpoint feeds the growing `summaries` map back into
+/// [`ssa_transfer::detect_path_confined_return`] until no body flips, so every
+/// confiner in the passthrough chain is marked before the sink-lifting re-run.
+///
+/// Monotonic: a body's flag only ever moves `false -> true`, so the loop
+/// terminates in at most `bodies.len()` iterations (each iteration that makes
+/// progress flips at least one body).  Strict-additive: never clears a flag.
+fn propagate_path_return_confinement(
+    lang: Lang,
+    _namespace: &str,
+    bodies: &std::collections::HashMap<FuncKey, ssa_transfer::CalleeSsaBody>,
+    summaries: &mut std::collections::HashMap<FuncKey, crate::summary::ssa_summary::SsaFuncSummary>,
+) {
+    // Fast-out: the first extraction pass already flags every *base* confiner
+    // (a direct `strncmp`-return guard needs no `ssa_summaries`).  The transitive
+    // passthrough case can only fire when at least one body is already a
+    // confiner, so a file with none has nothing to propagate — skip the whole
+    // fixpoint (the dominant case for all non-path-composition code).
+    if !summaries.values().any(|s| s.confines_path_return) {
+        return;
+    }
+
+    let max_iters = bodies.len().max(1);
+    for _ in 0..max_iters {
+        // Snapshot the current flags so passthrough resolution sees a stable
+        // view while we mutate `summaries`.
+        let snapshot = summaries.clone();
+        let mut changed = false;
+        for (key, callee) in bodies {
+            if summaries.get(key).is_some_and(|s| s.confines_path_return) {
+                continue;
+            }
+            let Some(cfg) = callee.body_graph.as_ref() else {
+                continue;
+            };
+            if ssa_transfer::detect_path_confined_return(&callee.ssa, cfg, Some(&snapshot), lang) {
+                summaries
+                    .entry(key.clone())
+                    .or_default()
+                    .confines_path_return = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Remove `Cap::FILE_IO` sink sites from `dst.param_to_sink` that the
+/// confinement-aware re-extraction (`src`) dropped.
+///
+/// When a body's FILE_IO sink reads a value returned by a
+/// `confines_path_return` helper (`fopen(compose_abspath(...))`), the
+/// confinement-aware re-run strips `Cap::FILE_IO` from the call result, so the
+/// sink no longer appears in `src.param_to_sink`.  The first pass, blind to the
+/// confinement, recorded it; `merge_sink_fields` is add-only and cannot remove
+/// it.  This prune reconciles: for each parameter, drop FILE_IO sites the
+/// re-extraction no longer reports.  Scoped by the caller to bodies that call a
+/// confiner, and touches only FILE_IO sites, so non-path sinks are untouched.
+fn prune_confined_file_io_sinks(
+    dst: &mut crate::summary::ssa_summary::SsaFuncSummary,
+    src: &crate::summary::ssa_summary::SsaFuncSummary,
+) {
+    use crate::labels::Cap;
+    for (idx, sites) in dst.param_to_sink.iter_mut() {
+        let src_sites = src
+            .param_to_sink
+            .iter()
+            .find(|(i, _)| i == idx)
+            .map(|(_, s)| s);
+        sites.retain(|site| {
+            if !site.cap.intersects(Cap::FILE_IO) {
+                return true; // only reconcile FILE_IO sites
+            }
+            // Keep only if the confinement-aware pass still reports it.
+            src_sites.is_some_and(|ss| ss.iter().any(|s| s.dedup_key() == site.dedup_key()))
+        });
+    }
+    dst.param_to_sink.retain(|(_, sites)| !sites.is_empty());
+}
+
 /// Second extraction pass: re-runs `extract_ssa_func_summary_full` for
 /// every body with the augmented `summaries` map plumbed through.
 ///
-/// Only sink-related fields (`param_to_sink`, `param_to_sink_param`)
-/// are merged into existing summaries; other fields stay as-produced
-/// by the first pass.  Bounded: one re-extraction per body.
+/// Only the fields `merge_sink_fields` handles (sink attribution plus the
+/// monotonic `confines_path_return` passthrough flag) are merged into existing
+/// summaries; other fields stay as-produced by the first pass.  Bounded: one
+/// re-extraction per body.
 #[allow(clippy::too_many_arguments)]
 fn rerun_extraction_with_augmented_summaries(
     file_cfg: &FileCfg,
@@ -2403,7 +2611,7 @@ fn rerun_extraction_with_augmented_summaries(
             continue;
         };
         let mut key = parent_key;
-        key.namespace = namespace.to_string();
+        key.set_namespace(namespace);
 
         let Some(callee) = bodies.get(&key) else {
             continue;
@@ -2465,17 +2673,40 @@ fn rerun_extraction_with_augmented_summaries(
             Some(&augmented_snapshot),
             formal_destructured,
             param_types_ref,
+            Some(&callee.opt.alias_result),
         );
+
+        // Whether this body calls a `confines_path_return` helper — the only
+        // case where the confinement-aware re-extraction legitimately drops a
+        // FILE_IO sink the first pass recorded (CVE-2020-5221 uftpd:
+        // `fopen(compose_abspath(...))`).  Scopes the FILE_IO prune below so
+        // an unrelated sink the re-run happens to miss is never removed.
+        let calls_confiner = callee.ssa.blocks.iter().any(|b| {
+            b.body.iter().any(|inst| {
+                if let SsaOp::Call { callee: name, .. } = &inst.op {
+                    augmented_snapshot
+                        .iter()
+                        .any(|(k, s)| k.name == *name && s.confines_path_return)
+                } else {
+                    false
+                }
+            })
+        });
 
         // OR-merge sink-only fields into the existing summary.
         let entry = summaries.entry(key).or_default();
+        if calls_confiner {
+            // Reconcile FILE_IO sinks first: remove first-pass FILE_IO sites
+            // the confinement-aware pass dropped, *then* add-merge the rest.
+            prune_confined_file_io_sinks(entry, &new_summary);
+        }
         merge_sink_fields(entry, &new_summary);
     }
 }
 
-/// OR-merge `param_to_sink`, `param_to_sink_param`, and
-/// `validated_params_to_return` from `src` into `dst`.  Existing entries
-/// are preserved; only NEW entries are added.
+/// OR-merge `param_to_sink`, `param_to_sink_param`,
+/// `validated_params_to_return`, and `confines_path_return` from `src` into
+/// `dst`.  Existing entries are preserved; only NEW entries are added.
 ///
 /// The validated-param list grows monotonically across extraction
 /// rounds: a parameter that proves validated under any extraction
@@ -2513,6 +2744,12 @@ fn merge_sink_fields(
             dst.validated_params_to_return.push(idx);
         }
     }
+    // Return-value path confinement (CVE-2020-5221) is monotonic: the augmented
+    // re-extraction resolves the transitive passthrough case (`return
+    // compose_path(...)` where `compose_path` confines its return) that the
+    // first pass, with no `ssa_summaries`, could not see.  OR it in so a thin
+    // wrapper's confinement survives into its persisted summary.
+    dst.confines_path_return |= src.confines_path_return;
 }
 
 /// Walk lexical-containment children of every parent body and lift
@@ -2580,7 +2817,7 @@ fn augment_summaries_with_child_sinks(
             continue;
         };
         let mut parent_key = parent_key;
-        parent_key.namespace = namespace.to_string();
+        parent_key.set_namespace(namespace);
 
         let Some(parent_callee) = bodies.get(&parent_key) else {
             continue;
@@ -2694,7 +2931,7 @@ fn augment_summaries_with_child_sinks(
                     continue;
                 };
                 let mut child_key = child_key;
-                child_key.namespace = namespace.to_string();
+                child_key.set_namespace(namespace);
                 let Some(child_callee) = bodies.get(&child_key) else {
                     continue;
                 };
@@ -2939,6 +3176,83 @@ pub(crate) fn build_eligible_bodies(
         }
     }
     eligible_bodies
+}
+
+#[cfg(test)]
+mod seed_threading_tests {
+    use super::*;
+    use crate::labels::Cap;
+    use crate::taint::domain::VarTaint;
+    use ssa_transfer::BindingKey;
+    use std::collections::HashMap;
+
+    fn tainted() -> VarTaint {
+        VarTaint {
+            caps: Cap::all(),
+            origins: smallvec::SmallVec::new(),
+            uses_summary: true,
+        }
+    }
+
+    /// Depth-1 body (parent == top level): the parent's exit already
+    /// carries the `BodyId(0)` entries, so the helper hands it back
+    /// borrowed with no merge.
+    #[test]
+    fn depth1_returns_parent_exit_unchanged() {
+        let mut exits: HashMap<BodyId, HashMap<BindingKey, VarTaint>> = HashMap::new();
+        let mut top = HashMap::new();
+        top.insert(BindingKey::new("g", BodyId(0)), tainted());
+        exits.insert(BodyId(0), top);
+
+        let seed = seed_for_nested_body(BodyId(0), &exits).expect("seed present");
+        // Borrowed, single BodyId(0) entry.
+        assert!(matches!(seed, std::borrow::Cow::Borrowed(_)));
+        assert!(seed.contains_key(&BindingKey::new("g", BodyId(0))));
+        assert_eq!(seed.len(), 1);
+    }
+
+    /// Depth-2 grandchild (parent == BodyId(2), itself non-toplevel):
+    /// the helper merges the direct parent's exit with the converged
+    /// `BodyId(0)` top-level seed so the ancestor lookup's `BodyId(0)`
+    /// leg can reach the sibling-written global.  This is the finding
+    /// #19 regression guard: without the merge, the returned map would
+    /// have no `BodyId(0)` entry and the grandchild would miss `g`.
+    #[test]
+    fn depth2_merges_toplevel_seed() {
+        let mut exits: HashMap<BodyId, HashMap<BindingKey, VarTaint>> = HashMap::new();
+        // Top-level converged seed: global `g` is tainted.
+        let mut top = HashMap::new();
+        top.insert(BindingKey::new("g", BodyId(0)), tainted());
+        exits.insert(BodyId(0), top);
+        // Direct parent (reader, BodyId(2)) exports a parent-local.
+        let mut parent = HashMap::new();
+        parent.insert(BindingKey::new("local", BodyId(2)), tainted());
+        exits.insert(BodyId(2), parent);
+
+        let seed = seed_for_nested_body(BodyId(2), &exits).expect("seed present");
+        // Owned merge of both maps.
+        assert!(matches!(seed, std::borrow::Cow::Owned(_)));
+        // Parent-local survives (parent leg of ancestor lookup).
+        assert!(seed.contains_key(&BindingKey::new("local", BodyId(2))));
+        // Converged global survives under BodyId(0) (the previously-dead
+        // ancestor leg for grandchildren).
+        assert!(seed.contains_key(&BindingKey::new("g", BodyId(0))));
+    }
+
+    /// Depth-2 body whose parent exported nothing still receives the
+    /// `BodyId(0)` top-level seed — borrowed directly, no clone.
+    #[test]
+    fn depth2_empty_parent_falls_back_to_toplevel() {
+        let mut exits: HashMap<BodyId, HashMap<BindingKey, VarTaint>> = HashMap::new();
+        let mut top = HashMap::new();
+        top.insert(BindingKey::new("g", BodyId(0)), tainted());
+        exits.insert(BodyId(0), top);
+        // No entry for BodyId(2) at all (parent produced no exit state).
+
+        let seed = seed_for_nested_body(BodyId(2), &exits).expect("seed present");
+        assert!(matches!(seed, std::borrow::Cow::Borrowed(_)));
+        assert!(seed.contains_key(&BindingKey::new("g", BodyId(0))));
+    }
 }
 
 #[cfg(test)]

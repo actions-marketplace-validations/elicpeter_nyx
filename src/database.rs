@@ -19,11 +19,19 @@ pub mod index {
     use r2d2_sqlite::SqliteConnectionManager;
     use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
     use std::fs;
+    use std::io::Read;
     use std::ops::Deref;
     use std::path::{Path, PathBuf};
     use std::str::FromStr;
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// How long each SQLite connection waits for the single writer slot.
+    ///
+    /// Indexed scans can have dozens of Rayon workers finishing analysis at
+    /// once. SQLite still permits only one writer, so a timeout here turns that
+    /// burst into short backpressure instead of surfacing SQLITE_BUSY.
+    const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// DB schema (foreign‑keys enabled).
     const SCHEMA: &str = r#"
@@ -127,6 +135,38 @@ pub mod index {
             UNIQUE(project, file_path)
         );
 
+        -- Cross-file authorization fact sets, one blob row per source file.
+        --
+        -- Raw per-file EDGES, never a folded accumulator.  `all_authorized` is
+        -- a conjunction and AND is not invertible, so a stored accumulator
+        -- could never be corrected when one contributing file is edited or
+        -- deleted.  Storing edges and rebuilding the fold on every scan makes
+        -- the accumulator a pure function of the surviving rows, exactly as
+        -- the non-indexed pass-1 fold rebuilds it from the files it analysed.
+        CREATE TABLE IF NOT EXISTS caller_scope_edges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            file_hash BLOB NOT NULL,
+            edges BLOB NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(project, file_path)
+        );
+
+        -- `module_id` is stored rather than derived from `file_path` so a
+        -- future change to `router_facts::module_id_for_storage` cannot
+        -- silently reinterpret rows written by an older build.
+        CREATE TABLE IF NOT EXISTS router_facts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            file_hash BLOB NOT NULL,
+            module_id TEXT NOT NULL,
+            facts BLOB NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(project, file_path)
+        );
+
         CREATE TABLE IF NOT EXISTS scans (
             id TEXT PRIMARY KEY,
             status TEXT NOT NULL,
@@ -206,6 +246,36 @@ pub mod index {
             first_seen_at TEXT NOT NULL
         );
 
+        -- Dynamic verdict cache (§12 Q5).
+        -- Keyed on (spec_hash, entry_content_hash, transitive_import_digest).
+        -- Invalidation: any of entry content, import digest, toolchain_id,
+        -- corpus_version, or spec_format_version change → DELETE row → re-run.
+        CREATE TABLE IF NOT EXISTS dynamic_verdict_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            spec_hash TEXT NOT NULL,
+            entry_content_hash TEXT NOT NULL,
+            transitive_import_digest TEXT NOT NULL,
+            toolchain_id TEXT NOT NULL,
+            corpus_version INTEGER NOT NULL,
+            spec_format_version INTEGER NOT NULL,
+            verdict_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(spec_hash, entry_content_hash, transitive_import_digest,
+                   toolchain_id, corpus_version, spec_format_version)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_dynamic_verdict_cache_spec_hash
+            ON dynamic_verdict_cache(spec_hash);
+
+        -- Phase 21: persisted attack-surface map.  One row per project.
+        -- Stored as canonical JSON so the round-trip is byte-identical
+        -- across rescans (see `SurfaceMap::to_json`).
+        CREATE TABLE IF NOT EXISTS surface_map (
+            project TEXT PRIMARY KEY,
+            map_json BLOB NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
         -- Indexes on (project, file_path) for the per-file replace_* paths.
         -- Without these, every DELETE WHERE project=? AND file_path=? does a
         -- full table scan, which dominates indexing time as the cache grows.
@@ -250,10 +320,16 @@ pub mod index {
     ///   underreport rules that emit them.  Bumping forces a rescan so
     ///   newly-emitted gates and sinks land in the cache with the wider
     ///   footprint.
-    pub const SCHEMA_VERSION: &str = "4";
-
-    // TODO: ADD CLEANS FOR EACH TABLE BASED ON PROJECT WHICH RUNS ON CLEAN
-    // TODO: ADD DROP AND GIVE A CLI PARAMETER FOR DROP
+    ///
+    /// * `5` — added the `caller_scope_edges` and `router_facts` tables so
+    ///   the cross-file authorization fact sets survive into the indexed
+    ///   scan path.  The bump is what makes the new tables actually fill:
+    ///   creating them is not enough, because on an existing DB every file
+    ///   hash still matches, indexed pass 1 skips extraction wholesale, and
+    ///   the tables would stay empty forever.  Only the schema-version wipe
+    ///   clears `files` and forces the one full re-extract that populates
+    ///   them.
+    pub const SCHEMA_VERSION: &str = "5";
 
     /// A single issue row, ready for insertion.
     #[derive(Debug, Clone)]
@@ -262,6 +338,127 @@ pub mod index {
         pub severity: &'a str,
         pub line: i64,
         pub col: i64,
+    }
+
+    type IndexWriteJob = Box<dyn FnOnce(&mut Indexer) -> NyxResult<()> + Send + 'static>;
+
+    #[derive(Default)]
+    struct IndexWriteReport {
+        error_count: usize,
+        samples: Vec<String>,
+    }
+
+    impl IndexWriteReport {
+        fn record(&mut self, err: impl ToString) {
+            self.error_count += 1;
+            if self.samples.len() < 8 {
+                self.samples.push(err.to_string());
+            }
+        }
+    }
+
+    /// Bounded handle for submitting persisted-index writes.
+    ///
+    /// The scanner can keep parsing in parallel while this sender applies
+    /// backpressure when SQLite's single writer falls behind.
+    #[derive(Clone)]
+    pub(crate) struct IndexWriteSender {
+        tx: crossbeam_channel::Sender<IndexWriteJob>,
+    }
+
+    impl IndexWriteSender {
+        pub(crate) fn enqueue<F>(&self, job: F) -> NyxResult<()>
+        where
+            F: FnOnce(&mut Indexer) -> NyxResult<()> + Send + 'static,
+        {
+            self.tx
+                .send(Box::new(job))
+                .map_err(|_| NyxError::Msg("database writer stopped before accepting write".into()))
+        }
+    }
+
+    /// Single-writer queue for project index mutations.
+    ///
+    /// SQLite permits many readers but only one writer. Parallel scans should
+    /// therefore submit analyzed file results here instead of letting every
+    /// Rayon worker compete for the writer lock.
+    pub(crate) struct IndexWriteQueue {
+        tx: IndexWriteSender,
+        handle: std::thread::JoinHandle<IndexWriteReport>,
+    }
+
+    impl IndexWriteQueue {
+        pub(crate) fn start(
+            project: impl Into<String>,
+            pool: Arc<Pool<SqliteConnectionManager>>,
+        ) -> Self {
+            let capacity = std::env::var("NYX_INDEX_WRITE_QUEUE_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| *n >= 1)
+                .unwrap_or_else(|| (num_cpus::get() * 2).max(64));
+            Self::start_with_capacity(project, pool, capacity)
+        }
+
+        pub(crate) fn start_with_capacity(
+            project: impl Into<String>,
+            pool: Arc<Pool<SqliteConnectionManager>>,
+            capacity: usize,
+        ) -> Self {
+            let project = project.into();
+            let (tx, rx) = crossbeam_channel::bounded::<IndexWriteJob>(capacity.max(1));
+            let handle = std::thread::spawn(move || {
+                let mut report = IndexWriteReport::default();
+                let mut idx = match Indexer::from_pool(&project, &pool) {
+                    Ok(idx) => idx,
+                    Err(err) => {
+                        report.record(format!("writer init: {err}"));
+                        return report;
+                    }
+                };
+
+                for job in rx {
+                    if let Err(err) = job(&mut idx) {
+                        report.record(err);
+                    }
+                }
+
+                report
+            });
+
+            Self {
+                tx: IndexWriteSender { tx },
+                handle,
+            }
+        }
+
+        pub(crate) fn sender(&self) -> IndexWriteSender {
+            self.tx.clone()
+        }
+
+        pub(crate) fn finish(self, stage: &str) -> NyxResult<()> {
+            let Self { tx, handle } = self;
+            drop(tx);
+            let report = handle
+                .join()
+                .map_err(|_| NyxError::Msg(format!("{stage} database writer panicked")))?;
+            if report.error_count == 0 {
+                return Ok(());
+            }
+
+            let mut details = report.samples;
+            if report.error_count > details.len() {
+                details.push(format!(
+                    "... and {} more",
+                    report.error_count - details.len()
+                ));
+            }
+
+            Err(NyxError::Msg(format!(
+                "{stage} failed to persist scan state: {}",
+                details.join("; ")
+            )))
+        }
     }
 
     /// A scan record for DB persistence.
@@ -311,9 +508,62 @@ pub mod index {
         project: String,
     }
 
+    /// SQLite database files start with this 16-byte ASCII magic.
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+    /// Reject obviously non-SQLite files before handing them to the
+    /// connection pool, where the same rejection costs minutes instead of
+    /// microseconds on some corruption shapes.
+    ///
+    /// Returns `Ok(())` when:
+    ///   * the file does not exist (the pool will `CREATE` it),
+    ///   * the file is zero-length (SQLite treats this as a fresh DB),
+    ///   * the first 16 bytes match the SQLite magic header,
+    ///   * the file is shorter than the magic but non-empty (extremely
+    ///     unusual; we defer to SQLite rather than gating arbitrarily).
+    ///
+    /// Returns `Err(NyxError::Sql(...))` carrying `SQLITE_NOTADB` when the
+    /// header is present but does not match.
+    fn preflight_header(database_path: &Path) -> NyxResult<()> {
+        let Ok(meta) = fs::metadata(database_path) else {
+            return Ok(());
+        };
+        if !meta.is_file() {
+            return Ok(());
+        }
+        if meta.len() < SQLITE_MAGIC.len() as u64 {
+            return Ok(());
+        }
+        let mut head = [0u8; 16];
+        let mut f = fs::File::open(database_path)?;
+        f.read_exact(&mut head)?;
+        if &head != SQLITE_MAGIC {
+            return Err(NyxError::Sql(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+                Some(format!(
+                    "file at {} is not a SQLite database (header magic mismatch)",
+                    database_path.display(),
+                )),
+            )));
+        }
+        Ok(())
+    }
+
     impl Indexer {
         pub fn init(database_path: &Path) -> NyxResult<Arc<Pool<SqliteConnectionManager>>> {
             let _span = tracing::info_span!("db_init", path = %database_path.display()).entered();
+
+            // Fast-fail when the existing file is clearly not a SQLite
+            // database.  Without this guard, certain corruption shapes
+            // (truncated header, header overwritten with arbitrary bytes,
+            // mid-page damage that preserves magic) can keep SQLite busy
+            // for 150-200 seconds inside the PRAGMA / schema execution
+            // below before it surfaces SQLITE_NOTADB or SQLITE_CORRUPT.
+            // A zero-length file is treated as a fresh DB by SQLite, so we
+            // only validate when the file is large enough to hold the
+            // 16-byte magic header.
+            preflight_header(database_path)?;
+
             // NO_MUTEX is safe because r2d2 ensures each pooled connection
             // is only ever used by one thread at a time.  Combined with WAL
             // mode this allows concurrent readers + a single writer without
@@ -321,31 +571,9 @@ pub mod index {
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let manager = SqliteConnectionManager::file(database_path).with_flags(flags);
-            // r2d2's default `max_size` is 10, which can stall rayon
-            // workers on machines with more cores than that during the
-            // parallel indexing pass.  Size the pool to comfortably hold
-            // a connection per rayon thread plus a small slack.
-            //
-            // `NYX_INDEX_POOL_MAX` overrides the auto-sized default. Use it in
-            // fd-constrained environments (test sandboxes, containers with low
-            // ulimit) where many parallel indexed scans would otherwise exhaust
-            // EMFILE: each pooled SQLite WAL connection costs ~3 fds (db + -wal
-            // + -shm), so 30 parallel scans × 16 conns × 3 fds = 1440 fds.
-            let max_conns = std::env::var("NYX_INDEX_POOL_MAX")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|n| *n >= 1)
-                .unwrap_or_else(|| (num_cpus::get() as u32 + 4).max(16));
-            let pool = Arc::new(Pool::builder().max_size(max_conns).build(manager)?);
-
             {
-                let conn = pool.get()?;
+                let conn = Self::open_configured_connection(database_path, flags)?;
                 conn.pragma_update(None, "journal_mode", "WAL")?;
-                conn.pragma_update(None, "synchronous", "NORMAL")?;
-                conn.pragma_update(None, "cache_size", "-8000")?; // 8 MB
-                conn.pragma_update(None, "temp_store", "MEMORY")?;
-                conn.pragma_update(None, "mmap_size", "268435456")?; // 256 MB
                 conn.execute_batch(SCHEMA)?;
 
                 // Migrate: if the function_summaries table is missing any required
@@ -472,6 +700,41 @@ pub mod index {
                     conn.execute_batch(SCHEMA)?;
                 }
 
+                // Ensure the cross-file authorization fact tables exist on
+                // DBs created before they were introduced.  Defence in depth
+                // only: SCHEMA_VERSION 5 already forces a full re-extract, so
+                // this branch matters if a future migration recreates a DB
+                // without them.
+                let auth_facts_exists: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master
+                         WHERE type = 'table' AND name = 'caller_scope_edges'",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !auth_facts_exists {
+                    tracing::info!("creating caller_scope_edges / router_facts tables");
+                    conn.execute_batch(SCHEMA)?;
+                }
+
+                // Phase 21: ensure the `surface_map` table exists on
+                // DBs created before this column set was introduced.
+                let surface_exists: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master
+                         WHERE type = 'table' AND name = 'surface_map'",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !surface_exists {
+                    tracing::info!("creating surface_map table");
+                    conn.execute_batch(SCHEMA)?;
+                }
+
                 // Schema version check: invalidate cached summary tables
                 // when the on-disk artefact layout has changed in an
                 // incompatible way, independently of the engine version.
@@ -483,7 +746,46 @@ pub mod index {
                 // version changes so stale serialized data cannot be loaded.
                 Self::check_engine_version(&conn)?;
             }
+
+            let manager = SqliteConnectionManager::file(database_path)
+                .with_flags(flags)
+                .with_init(Self::configure_connection);
+            // r2d2's default `max_size` is 10, which can stall rayon
+            // workers on machines with more cores than that during the
+            // parallel indexing pass.  Size the pool to comfortably hold
+            // a connection per rayon thread plus a small slack.
+            //
+            // `NYX_INDEX_POOL_MAX` overrides the auto-sized default. Use it in
+            // fd-constrained environments (test sandboxes, containers with low
+            // ulimit) where many parallel indexed scans would otherwise exhaust
+            // EMFILE: each pooled SQLite WAL connection costs ~3 fds (db + -wal
+            // + -shm), so 30 parallel scans × 16 conns × 3 fds = 1440 fds.
+            let max_conns = std::env::var("NYX_INDEX_POOL_MAX")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n >= 1)
+                .unwrap_or_else(|| (num_cpus::get() as u32 + 4).max(16));
+            let pool = Arc::new(Pool::builder().max_size(max_conns).build(manager)?);
             Ok(pool)
+        }
+
+        fn open_configured_connection(
+            database_path: &Path,
+            flags: OpenFlags,
+        ) -> rusqlite::Result<Connection> {
+            let mut conn = Connection::open_with_flags(database_path, flags)?;
+            Self::configure_connection(&mut conn)?;
+            Ok(conn)
+        }
+
+        fn configure_connection(conn: &mut Connection) -> rusqlite::Result<()> {
+            conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+            conn.pragma_update(None, "cache_size", -8000i64)?; // 8 MB
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
+            conn.pragma_update(None, "mmap_size", 268_435_456i64)?; // 256 MB
+            Ok(())
         }
 
         /// Add a column to an existing table when it is missing.
@@ -549,7 +851,9 @@ pub mod index {
                          DELETE FROM ssa_function_summaries;
                          DELETE FROM auth_check_summaries;
                          DELETE FROM files;
-                         DROP TABLE IF EXISTS cross_package_imports;",
+                         DROP TABLE IF EXISTS cross_package_imports;
+                         DROP TABLE IF EXISTS caller_scope_edges;
+                         DROP TABLE IF EXISTS router_facts;",
                     )?;
                     conn.execute_batch(SCHEMA)?;
                     conn.execute(
@@ -686,7 +990,9 @@ pub mod index {
         ///
         /// Short-circuits on mtime: if the stored mtime matches the
         /// filesystem mtime, the file is assumed unchanged (skip hash).
-        #[allow(dead_code)] // used in tests and by should_scan_with_hash callers may fall back
+        /// Production scans use `should_scan_with_hash`, which avoids the
+        /// redundant `digest_file` read; this variant exists for tests.
+        #[cfg(test)]
         pub fn should_scan(&self, path: &Path) -> NyxResult<bool> {
             let meta = fs::metadata(path)?;
             let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -809,6 +1115,67 @@ pub mod index {
             Ok(())
         }
 
+        /// Recompute a finding's [`crate::patterns::FindingCategory`] from
+        /// its rule id alone.
+        ///
+        /// The `issues` table persists only `(rule_id, severity, line, col)`,
+        /// not the category, so cached rows served by
+        /// [`Self::get_issues_from_file`] must reconstruct it.  Hardcoding
+        /// `Security` here resurrects quality findings (e.g.
+        /// `rs.quality.unwrap`) past the `include_quality` filter and the
+        /// quality-rollup, producing cold/warm non-determinism for unchanged
+        /// files.  Mapping is best-effort and falls back to `Security`:
+        ///
+        /// * structural / state-machine ids (`state-*`, `cfg-*`) route through
+        ///   [`crate::patterns::FindingCategory::for_structural_rule`]
+        ///   (reliability for leaks/error-fallthrough, security otherwise);
+        /// * AST-pattern ids look up their declared
+        ///   [`crate::patterns::PatternCategory`] in a one-time index built
+        ///   over every language's pattern registry;
+        /// * everything else (taint flows, etc.) stays `Security`.
+        fn category_for_rule_id(rule_id: &str) -> crate::patterns::FindingCategory {
+            use crate::patterns::FindingCategory;
+            use std::sync::OnceLock;
+
+            // Structural / state-machine findings are not AST patterns and
+            // carry no language slug; classify them by id directly.
+            if rule_id.starts_with("state-") || rule_id.starts_with("cfg-") {
+                return FindingCategory::for_structural_rule(rule_id);
+            }
+
+            // Lazily build a rule_id -> FindingCategory index across every
+            // language's static pattern registry.  Distinct ids only; alias
+            // slugs share the same pattern slice so duplicate inserts are a
+            // no-op.
+            static PATTERN_CATEGORIES: OnceLock<
+                std::collections::HashMap<String, FindingCategory>,
+            > = OnceLock::new();
+            let map = PATTERN_CATEGORIES.get_or_init(|| {
+                let mut m = std::collections::HashMap::new();
+                for lang in [
+                    "rust",
+                    "typescript",
+                    "javascript",
+                    "c",
+                    "cpp",
+                    "java",
+                    "go",
+                    "php",
+                    "python",
+                    "ruby",
+                ] {
+                    for p in crate::patterns::load(lang) {
+                        m.insert(p.id.to_string(), p.category.finding_category());
+                    }
+                }
+                m
+            });
+
+            map.get(rule_id)
+                .copied()
+                .unwrap_or(FindingCategory::Security)
+        }
+
         /// Gets the issues for a specific file so we don't have to rescan
         pub fn get_issues_from_file(&self, path: &Path) -> NyxResult<Vec<Diag>> {
             let file_id: i64 = self.c().query_row(
@@ -832,13 +1199,15 @@ pub mod index {
                     );
                     Severity::Medium
                 });
+                let rule_id: String = row.get::<_, String>(0)?;
+                let category = Self::category_for_rule_id(&rule_id);
                 Ok(Diag {
                     path: path.to_string_lossy().to_string(),
-                    id: row.get::<_, String>(0)?, // rule_id
+                    id: rule_id, // rule_id
                     line: row.get::<_, i64>(2)? as usize,
                     col: row.get::<_, i64>(3)? as usize,
                     severity,
-                    category: crate::patterns::FindingCategory::Security,
+                    category,
                     path_validated: false,
                     guard_kind: None,
                     message: None,
@@ -847,11 +1216,15 @@ pub mod index {
                     evidence: None,
                     rank_score: None,
                     rank_reason: None,
+                    exposure: None,
                     suppressed: false,
                     suppression: None,
+                    triage_state: "open".to_string(),
+                    triage_note: String::new(),
                     rollup: None,
                     finding_id: String::new(),
                     alternative_finding_ids: Vec::new(),
+                    stable_hash: 0,
                 })
             })?;
 
@@ -1447,8 +1820,14 @@ pub mod index {
         /// * function and auth summaries: DELETE-then-INSERT regardless
         ///   of input length, so emptying a file's summaries clears
         ///   stale rows.
-        /// * SSA summaries and bodies: only touched when the input is
-        ///   non-empty, matching the existing scan path.
+        /// * SSA summaries and bodies: DELETE always runs so a file that
+        ///   no longer yields any SSA artifacts (functions removed, file
+        ///   gutted, or SSA lowering now failing for every function)
+        ///   clears its stale high-precedence rows; the INSERT loop is
+        ///   skipped when the new set is empty.  Leaving stale SSA rows
+        ///   would let deleted/phantom functions keep resolving cross-file
+        ///   via resolve step 0.5 (SSA summaries outrank coarse
+        ///   FuncSummary), so the DELETE must not be gated on non-empty.
         #[allow(clippy::too_many_arguments)]
         pub fn replace_all_for_file(
             &mut self,
@@ -1489,6 +1868,8 @@ pub mod index {
                 &str,
                 &std::collections::HashMap<String, crate::symbol::FuncKey>,
             )>,
+            caller_scope_edges: &[crate::auth_analysis::persist::CallerScopeEdgeRow],
+            router_facts: Option<(&str, &crate::auth_analysis::persist::PerFileRouterFactsRow)>,
         ) -> NyxResult<()> {
             let tx = self.conn.transaction()?;
             let path_str = file_path.to_string_lossy();
@@ -1532,13 +1913,15 @@ pub mod index {
                 }
             }
 
-            // ssa_function_summaries, only touched when non-empty.
+            // ssa_function_summaries: DELETE always, INSERT only when
+            // the new set is non-empty, so emptying a file's SSA
+            // summaries clears its stale high-precedence rows.
+            tx.execute(
+                "DELETE FROM ssa_function_summaries
+                 WHERE project = ?1 AND file_path = ?2",
+                params![self.project, path_str],
+            )?;
             if !ssa_summaries.is_empty() {
-                tx.execute(
-                    "DELETE FROM ssa_function_summaries
-                     WHERE project = ?1 AND file_path = ?2",
-                    params![self.project, path_str],
-                )?;
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO ssa_function_summaries
                         (project, file_path, file_hash, name, arity, lang, namespace,
@@ -1574,13 +1957,15 @@ pub mod index {
                 }
             }
 
-            // ssa_function_bodies, only touched when non-empty.
+            // ssa_function_bodies: DELETE always, INSERT only when the
+            // new set is non-empty, so emptying a file's SSA bodies
+            // clears its stale high-precedence rows.
+            tx.execute(
+                "DELETE FROM ssa_function_bodies
+                 WHERE project = ?1 AND file_path = ?2",
+                params![self.project, path_str],
+            )?;
             if !ssa_bodies.is_empty() {
-                tx.execute(
-                    "DELETE FROM ssa_function_bodies
-                     WHERE project = ?1 AND file_path = ?2",
-                    params![self.project, path_str],
-                )?;
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO ssa_function_bodies
                         (project, file_path, file_hash, name, arity, lang, namespace,
@@ -1665,8 +2050,121 @@ pub mod index {
                 )?;
             }
 
+            // caller_scope_edges / router_facts: unconditional per-file DELETE
+            // then INSERT only when non-empty, matching the
+            // cross_package_imports contract above.  The unconditional DELETE
+            // is what keeps the rebuilt accumulator correct across edits: a
+            // file that loses its authorized route handler must stop
+            // contributing its authorized edges.
+            tx.execute(
+                "DELETE FROM caller_scope_edges WHERE project = ?1 AND file_path = ?2",
+                params![self.project, path_str],
+            )?;
+            if !caller_scope_edges.is_empty() {
+                let blob = rmp_serde::to_vec_named(caller_scope_edges)
+                    .map_err(|e| NyxError::Msg(format!("caller_scope_edges serialise: {e}")))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO caller_scope_edges
+                        (project, file_path, file_hash, edges, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![self.project, path_str, file_hash, blob, now],
+                )?;
+            }
+
+            tx.execute(
+                "DELETE FROM router_facts WHERE project = ?1 AND file_path = ?2",
+                params![self.project, path_str],
+            )?;
+            if let Some((module_id, facts)) = router_facts {
+                let blob = rmp_serde::to_vec_named(facts)
+                    .map_err(|e| NyxError::Msg(format!("router_facts serialise: {e}")))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO router_facts
+                        (project, file_path, file_hash, module_id, facts, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![self.project, path_str, file_hash, module_id, blob, now],
+                )?;
+            }
+
             tx.commit()?;
             Ok(())
+        }
+
+        /// Load every persisted caller-scope edge for this project.
+        ///
+        /// Ordered by `file_path` so the replayed fold sequence is a canonical
+        /// total order.  The fold itself is associative and commutative
+        /// (`has_caller` OR, `all_authorized` AND, `lifted_checks` union), so
+        /// order cannot change the accumulator's value; pinning it only makes
+        /// the resulting `lifted_checks` *sequence* deterministic, which the
+        /// non-indexed rayon reduce does not guarantee.
+        pub fn load_all_caller_scope_edges(
+            &self,
+        ) -> NyxResult<Vec<crate::auth_analysis::persist::CallerScopeEdgeRow>> {
+            let mut stmt = self.c().prepare(
+                "SELECT edges FROM caller_scope_edges
+                 WHERE project = ?1 ORDER BY file_path",
+            )?;
+            let blobs: Vec<Vec<u8>> = stmt
+                .query_map([&self.project], |row| row.get::<_, Vec<u8>>(0))?
+                .filter_map(|r| match r {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::warn!("failed to read caller_scope_edges row: {e}");
+                        None
+                    }
+                })
+                .collect();
+
+            let mut out = Vec::new();
+            for blob in blobs {
+                match rmp_serde::from_slice::<Vec<crate::auth_analysis::persist::CallerScopeEdgeRow>>(
+                    &blob,
+                ) {
+                    Ok(rows) => out.extend(rows),
+                    Err(e) => {
+                        tracing::warn!("failed to deserialize caller_scope_edges blob: {e}");
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        /// Load every persisted per-file router-fact snapshot for this
+        /// project, as `(module_id, facts)`.
+        pub fn load_all_router_facts(
+            &self,
+        ) -> NyxResult<Vec<(String, crate::auth_analysis::persist::PerFileRouterFactsRow)>>
+        {
+            let mut stmt = self.c().prepare(
+                "SELECT module_id, facts FROM router_facts
+                 WHERE project = ?1 ORDER BY file_path",
+            )?;
+            let rows: Vec<(String, Vec<u8>)> = stmt
+                .query_map([&self.project], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .filter_map(|r| match r {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::warn!("failed to read router_facts row: {e}");
+                        None
+                    }
+                })
+                .collect();
+
+            let mut out = Vec::with_capacity(rows.len());
+            for (module_id, blob) in rows {
+                match rmp_serde::from_slice::<crate::auth_analysis::persist::PerFileRouterFactsRow>(
+                    &blob,
+                ) {
+                    Ok(facts) => out.push((module_id, facts)),
+                    Err(e) => {
+                        tracing::warn!("failed to deserialize router_facts blob: {e}");
+                    }
+                }
+            }
+            Ok(out)
         }
 
         /// Load every `AuthCheckSummary` for this project.
@@ -1806,6 +2304,60 @@ pub mod index {
             Ok(out)
         }
 
+        /// Persist a [`crate::surface::SurfaceMap`] for this project.
+        ///
+        /// Replaces any previously-persisted map; the table holds one row
+        /// per project.  The map is canonicalised before serialisation so
+        /// `replace_surface_map` + `load_surface_map` round-trip is
+        /// byte-identical for structurally identical maps.
+        pub fn replace_surface_map(&mut self, map: &crate::surface::SurfaceMap) -> NyxResult<()> {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+            let mut canon = map.clone();
+            let bytes = canon
+                .to_json()
+                .map_err(|e| NyxError::Msg(format!("surface map serialise: {e}")))?;
+            self.c().execute(
+                "INSERT OR REPLACE INTO surface_map (project, map_json, updated_at)
+                 VALUES (?1, ?2, ?3)",
+                params![self.project, bytes, now],
+            )?;
+            Ok(())
+        }
+
+        /// Load the persisted [`crate::surface::SurfaceMap`] for this
+        /// project, or `None` when no map has been written.
+        pub fn load_surface_map(&self) -> NyxResult<Option<crate::surface::SurfaceMap>> {
+            let row: Option<Vec<u8>> = self
+                .c()
+                .query_row(
+                    "SELECT map_json FROM surface_map WHERE project = ?1",
+                    params![self.project],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()?;
+            let Some(bytes) = row else {
+                return Ok(None);
+            };
+            let map = crate::surface::SurfaceMap::from_json(&bytes)
+                .map_err(|e| NyxError::Msg(format!("surface map deserialise: {e}")))?;
+            Ok(Some(map))
+        }
+
+        /// Return the raw JSON bytes stored for the surface map without
+        /// deserialising.  Used by the round-trip parity tests so they
+        /// can compare on-disk bytes across rescans.
+        pub fn load_surface_map_bytes(&self) -> NyxResult<Option<Vec<u8>>> {
+            let row: Option<Vec<u8>> = self
+                .c()
+                .query_row(
+                    "SELECT map_json FROM surface_map WHERE project = ?1",
+                    params![self.project],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()?;
+            Ok(row)
+        }
+
         /// Remove a file and all derived persisted state for this project.
         ///
         /// This deletes the file row, issues, and all persisted summary rows so
@@ -1847,6 +2399,18 @@ pub mod index {
                 "DELETE FROM cross_package_imports WHERE project = ?1 AND file_path = ?2",
                 params![self.project, path_str.as_ref()],
             )?;
+            // Both fact sets must go with the file.  `all_authorized` is a
+            // conjunction, so a deleted file's leftover authorized-caller edge
+            // would keep a callee's lift alive after its only authorized
+            // caller is gone, silencing a real missing-ownership finding.
+            tx.execute(
+                "DELETE FROM caller_scope_edges WHERE project = ?1 AND file_path = ?2",
+                params![self.project, path_str.as_ref()],
+            )?;
+            tx.execute(
+                "DELETE FROM router_facts WHERE project = ?1 AND file_path = ?2",
+                params![self.project, path_str.as_ref()],
+            )?;
 
             tx.commit()?;
             Ok(())
@@ -1867,9 +2431,7 @@ pub mod index {
                 .collect::<Result<_, _>>()?)
         }
 
-        // -------------------------------------------------------------------------
         // Scan persistence
-        // -------------------------------------------------------------------------
 
         /// Insert a new scan record.
         pub fn insert_scan(&self, record: &ScanRecord) -> NyxResult<()> {
@@ -2135,9 +2697,7 @@ pub mod index {
             Ok(rows)
         }
 
-        // -------------------------------------------------------------------------
         // Triage state management
-        // -------------------------------------------------------------------------
 
         /// Get the triage state for a single finding fingerprint.
         /// Returns (state, note, updated_at) or None if no triage state exists.
@@ -2159,7 +2719,6 @@ pub mod index {
 
         /// Set the triage state for a single finding. Upserts the state and
         /// appends an audit log entry. Returns the previous state (or "open").
-        #[allow(dead_code)]
         pub fn set_triage_state(
             &self,
             fingerprint: &str,
@@ -2518,9 +3077,7 @@ pub mod index {
             Ok(count > 0)
         }
 
-        // -------------------------------------------------------------------------
         // Maintenance utilities
-        // -------------------------------------------------------------------------
         pub fn clear(&self) -> NyxResult<()> {
             self.c().execute_batch(
                 r#"
@@ -2545,10 +3102,8 @@ pub mod index {
             Ok(())
         }
 
-        // -------------------------------------------------------------------------
         // Helpers
-        // -------------------------------------------------------------------------
-        #[allow(dead_code)] // used by should_scan() and tests
+        #[cfg(test)]
         fn digest_file(path: &Path) -> NyxResult<Vec<u8>> {
             let mut hasher = blake3::Hasher::new();
             let mut file = fs::File::open(path)?;
@@ -2627,6 +3182,78 @@ fn replace_issues_and_query_back() {
             .iter()
             .any(|d| d.id == "X2" && d.severity == crate::patterns::Severity::Low)
     );
+}
+
+#[test]
+fn get_issues_from_file_recomputes_category_from_rule_id() {
+    // Regression for the hardcoded `category = Security` bug: cached rows
+    // must reconstruct the finding category from the rule id, otherwise a
+    // quality finding (correctly dropped/rolled-up on the cold scan)
+    // resurfaces as an ungrouped Security finding on every warm scan.
+    use crate::patterns::FindingCategory;
+
+    let td = tempfile::tempdir().unwrap();
+    let db = td.path().join("nyx.sqlite");
+    let file = td.path().join("lib.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+
+    let pool = index::Indexer::init(&db).unwrap();
+    let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
+    let fid = idx.upsert_file(&file).unwrap();
+
+    let issues = [
+        // Tier-A quality AST pattern -> must come back as Quality.
+        index::IssueRow {
+            rule_id: "rs.quality.unwrap",
+            severity: "Low",
+            line: 1,
+            col: 1,
+        },
+        // May-analysis resource leak -> Reliability.
+        index::IssueRow {
+            rule_id: "cfg-resource-leak",
+            severity: "Medium",
+            line: 2,
+            col: 1,
+        },
+        // Must-analysis resource leak -> Security (CWE-401 exhaustion).
+        index::IssueRow {
+            rule_id: "state-resource-leak",
+            severity: "Medium",
+            line: 4,
+            col: 1,
+        },
+        // Taint-style id (not in any AST registry) -> Security fallback.
+        index::IssueRow {
+            rule_id: "taint-sql-injection",
+            severity: "High",
+            line: 3,
+            col: 1,
+        },
+    ];
+    idx.replace_issues(fid, issues).unwrap();
+
+    let stored = idx.get_issues_from_file(&file).unwrap();
+    let cat = |id: &str| {
+        stored
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .category
+    };
+    assert_eq!(
+        cat("rs.quality.unwrap"),
+        FindingCategory::Quality,
+        "quality AST pattern must not be resurrected as Security on warm scans"
+    );
+    assert_eq!(cat("cfg-resource-leak"), FindingCategory::Reliability);
+    assert_eq!(
+        cat("state-resource-leak"),
+        FindingCategory::Security,
+        "a must-leak is resource exhaustion, and the warm path must not \
+         demote it back to Reliability"
+    );
+    assert_eq!(cat("taint-sql-injection"), FindingCategory::Security);
 }
 
 #[test]
@@ -2726,6 +3353,11 @@ fn ssa_summaries_round_trip() {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2763,6 +3395,11 @@ fn ssa_summaries_round_trip() {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2938,6 +3575,11 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             return_path_facts: smallvec::SmallVec::new(),
             typed_call_receivers: vec![],
             validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
             param_to_gate_filters: vec![],
             entry_kind: None,
         },
@@ -2977,6 +3619,11 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             return_path_facts: smallvec::SmallVec::new(),
             typed_call_receivers: vec![],
             validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
             param_to_gate_filters: vec![],
             entry_kind: None,
         },
@@ -2991,6 +3638,86 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
         "old summary should be replaced, not duplicated"
     );
     assert_eq!(loaded[0].1, "new_func");
+}
+
+#[test]
+fn replace_all_for_file_clears_stale_ssa_rows_when_emptied() {
+    // Regression for the gated-DELETE staleness bug: a file edited so it no
+    // longer yields any SSA summaries (functions removed / file gutted /
+    // lowering now failing) must clear its high-precedence ssa_function_*
+    // rows.  Otherwise phantom functions keep resolving cross-file via
+    // resolve step 0.5 (SSA outranks coarse FuncSummary).
+    use crate::labels::Cap;
+    use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};
+
+    let td = tempfile::tempdir().unwrap();
+    let db = td.path().join("nyx.sqlite");
+    let f = td.path().join("lib.py");
+    std::fs::write(&f, "v1").unwrap();
+
+    let pool = index::Indexer::init(&db).unwrap();
+    let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
+
+    let hash_v1 = index::Indexer::digest_bytes(b"v1");
+    let ssa_sums = vec![(
+        "old_func".to_string(),
+        1_usize,
+        "python".to_string(),
+        "lib.py".to_string(),
+        String::new(),
+        None,
+        crate::symbol::FuncKind::Function,
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::Identity)],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+            receiver_to_return: None,
+            receiver_to_sink: Cap::empty(),
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            typed_call_receivers: vec![],
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+        },
+    )];
+
+    // Pass 1: file has one SSA summary.
+    idx.replace_all_for_file(&f, &hash_v1, &[], &ssa_sums, &[], &[], None, &[], None)
+        .unwrap();
+    assert_eq!(
+        idx.load_all_ssa_summaries().unwrap().len(),
+        1,
+        "SSA summary should persist on first write"
+    );
+
+    // Pass 2: file gutted — new hash, empty SSA summaries/bodies.  The old
+    // row must be deleted, not left behind.
+    let hash_v2 = index::Indexer::digest_bytes(b"v2");
+    idx.replace_all_for_file(&f, &hash_v2, &[], &[], &[], &[], None, &[], None)
+        .unwrap();
+    assert!(
+        idx.load_all_ssa_summaries().unwrap().is_empty(),
+        "stale SSA summary rows must be cleared when the new set is empty"
+    );
+    assert!(
+        idx.load_all_ssa_bodies().unwrap().is_empty(),
+        "stale SSA body rows must be cleared when the new set is empty"
+    );
 }
 
 #[test]
@@ -3037,6 +3764,11 @@ fn clear_drops_ssa_summaries_table() {
             return_path_facts: smallvec::SmallVec::new(),
             typed_call_receivers: vec![],
             validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
             param_to_gate_filters: vec![],
             entry_kind: None,
         },
@@ -3052,7 +3784,7 @@ fn clear_drops_ssa_summaries_table() {
 // ── CalleeSsaBody persistence tests ──────────────────────────────────────
 
 /// Helper: build a minimal CalleeSsaBody for DB tests.
-#[allow(dead_code)] // used by tests below
+#[cfg(test)]
 fn make_test_callee_body(
     num_blocks: usize,
     param_count: usize,
@@ -3091,15 +3823,15 @@ fn make_test_callee_body(
             blocks,
             entry: BlockId(0),
             value_defs,
-            cfg_node_map: std::collections::HashMap::new(),
+            cfg_node_map: Default::default(),
             exception_edges: vec![],
             field_interner: crate::ssa::ir::FieldInterner::new(),
-            field_writes: std::collections::HashMap::new(),
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            field_writes: Default::default(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         },
         opt: crate::ssa::OptimizeResult {
-            const_values: std::collections::HashMap::new(),
+            const_values: crate::ssa::const_prop::ConstValues::default(),
             type_facts: crate::ssa::type_facts::TypeFactResult {
                 facts: std::collections::HashMap::new(),
             },
@@ -3134,19 +3866,29 @@ fn cross_package_imports_round_trip_via_replace_all_for_file() {
     let mut imports: std::collections::HashMap<String, FuncKey> = std::collections::HashMap::new();
     imports.insert(
         "escape".to_string(),
-        FuncKey {
-            lang: Lang::TypeScript,
-            namespace: "packages/util/src/escape.ts".to_string(),
-            container: String::new(),
-            name: "escape".to_string(),
-            arity: None,
-            disambig: None,
-            kind: FuncKind::Function,
-        },
+        FuncKey::from_parts(
+            Lang::TypeScript,
+            "packages/util/src/escape.ts",
+            String::new(),
+            "escape",
+            None,
+            None,
+            FuncKind::Function,
+        ),
     );
 
-    idx.replace_all_for_file(&f, &hash, &[], &[], &[], &[], Some(("caller.ts", &imports)))
-        .unwrap();
+    idx.replace_all_for_file(
+        &f,
+        &hash,
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(("caller.ts", &imports)),
+        &[],
+        None,
+    )
+    .unwrap();
 
     let loaded = idx.load_all_cross_package_imports().unwrap();
     assert_eq!(loaded.len(), 1);
@@ -3162,9 +3904,112 @@ fn cross_package_imports_round_trip_via_replace_all_for_file() {
     assert_eq!(key.lang, Lang::TypeScript);
 
     // Empty input on rescan should drop the row.
-    idx.replace_all_for_file(&f, &hash, &[], &[], &[], &[], None)
+    idx.replace_all_for_file(&f, &hash, &[], &[], &[], &[], None, &[], None)
         .unwrap();
     assert!(idx.load_all_cross_package_imports().unwrap().is_empty());
+}
+
+/// Persisted caller-scope edges must rebuild the SAME accumulator that folding
+/// the in-memory edges directly produces.
+///
+/// This is the property the indexed path depends on: it never stores a folded
+/// `CalleeCallerAcc`, only the raw per-file edges, and rebuilds the fold on
+/// every scan.  If the round trip were lossy in either direction, an indexed
+/// scan would lift route auth onto a helper the non-indexed scan refuses to
+/// lift (silencing a real finding) or vice versa.
+#[test]
+fn caller_scope_edges_round_trip_and_reproduce_the_fold() {
+    use crate::auth_analysis::caller_scope::CallerScopeEdge;
+    use crate::auth_analysis::model::{AuthCheck, AuthCheckKind};
+    use crate::auth_analysis::persist::CallerScopeEdgeRow;
+    use crate::symbol::Lang;
+
+    let td = tempfile::tempdir().unwrap();
+    let db = td.path().join("nyx.sqlite");
+    let f = td.path().join("routes.py");
+    std::fs::write(&f, "def route(): return helper()").unwrap();
+
+    let pool = index::Indexer::init(&db).unwrap();
+    let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
+    let hash = index::Indexer::digest_bytes(b"routes content");
+
+    let route_check = AuthCheck {
+        kind: AuthCheckKind::Ownership,
+        callee: "requires_access_dag".into(),
+        subjects: vec![],
+        span: (0, 10),
+        line: 1,
+        args: vec![],
+        condition_text: None,
+        is_route_level: true,
+    };
+    // One authorized caller and one unauthorized caller of the same leaf: the
+    // AND in `all_authorized` must refuse the lift.
+    let edges = vec![
+        CallerScopeEdge {
+            lang: Lang::Python,
+            callee_leaf: "fetch_row".into(),
+            caller_authorized: true,
+            route_checks: vec![route_check.clone()],
+        },
+        CallerScopeEdge {
+            lang: Lang::Python,
+            callee_leaf: "purge_row".into(),
+            caller_authorized: true,
+            route_checks: vec![route_check],
+        },
+        CallerScopeEdge {
+            lang: Lang::Python,
+            callee_leaf: "purge_row".into(),
+            caller_authorized: false,
+            route_checks: vec![],
+        },
+    ];
+
+    let rows: Vec<CallerScopeEdgeRow> = edges.iter().map(CallerScopeEdgeRow::from).collect();
+    idx.replace_all_for_file(&f, &hash, &[], &[], &[], &[], None, &rows, None)
+        .unwrap();
+
+    // Fold the in-memory edges (what `--index off` does)...
+    let mut direct = crate::summary::GlobalSummaries::new();
+    for e in edges {
+        direct.fold_caller_scope_edge(e);
+    }
+    // ...and the reloaded ones (what `--index auto` does).
+    let mut reloaded = crate::summary::GlobalSummaries::new();
+    for row in idx.load_all_caller_scope_edges().unwrap() {
+        reloaded.fold_caller_scope_edge(row.into());
+    }
+
+    for leaf in ["fetch_row", "purge_row"] {
+        let a = direct.resolve_caller_scope(Lang::Python, leaf);
+        let b = reloaded.resolve_caller_scope(Lang::Python, leaf);
+        assert_eq!(
+            a.map(|acc| acc.should_lift()),
+            b.map(|acc| acc.should_lift()),
+            "lift decision for {leaf} must not depend on the scan path"
+        );
+    }
+    assert_eq!(
+        reloaded
+            .resolve_caller_scope(Lang::Python, "fetch_row")
+            .map(|acc| acc.should_lift()),
+        Some(true),
+        "single authorized caller lifts"
+    );
+    assert_eq!(
+        reloaded
+            .resolve_caller_scope(Lang::Python, "purge_row")
+            .map(|acc| acc.should_lift()),
+        Some(false),
+        "one unauthorized caller must refuse the lift"
+    );
+
+    // Emptied input on rescan clears the rows, so a file that lost its route
+    // handler stops contributing its authorized edges.
+    idx.replace_all_for_file(&f, &hash, &[], &[], &[], &[], None, &[], None)
+        .unwrap();
+    assert!(idx.load_all_caller_scope_edges().unwrap().is_empty());
 }
 
 #[test]
@@ -3364,6 +4209,11 @@ fn make_test_ssa_summary() -> crate::summary::ssa_summary::SsaFuncSummary {
         return_path_facts: smallvec::SmallVec::new(),
         typed_call_receivers: vec![],
         validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
         param_to_gate_filters: vec![],
         entry_kind: None,
     }
@@ -3619,6 +4469,77 @@ fn fresh_db_no_migration_needed() {
     assert!(idx.load_all_ssa_summaries().unwrap().is_empty());
     assert!(idx.load_all_ssa_bodies().unwrap().is_empty());
     assert!(idx.get_files("proj").unwrap().is_empty());
+}
+
+#[test]
+fn init_applies_busy_timeout_to_every_pooled_connection() {
+    let td = tempfile::tempdir().unwrap();
+    let db = td.path().join("nyx.sqlite");
+    let pool = index::Indexer::init(&db).unwrap();
+
+    // Hold several connections at once so r2d2 must hand out distinct pooled
+    // handles. The timeout is connection-local, so configuring only the schema
+    // setup connection would leave later worker connections at rusqlite's
+    // default.
+    let conns: Vec<_> = (0..4).map(|_| pool.get().unwrap()).collect();
+    for conn in &conns {
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 60_000);
+    }
+}
+
+#[test]
+fn index_write_queue_serializes_parallel_writes() {
+    let td = tempfile::tempdir().unwrap();
+    let db = td.path().join("nyx.sqlite");
+    let pool = index::Indexer::init(&db).unwrap();
+    let project = "proj";
+    let writer =
+        index::IndexWriteQueue::start_with_capacity(project, std::sync::Arc::clone(&pool), 2);
+    let tx = writer.sender();
+
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let path = td.path().join(format!("file_{i}.rs"));
+        let source = format!("fn f_{i}() {{}}\n");
+        std::fs::write(&path, &source).unwrap();
+        let hash = index::Indexer::digest_bytes(source.as_bytes());
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            tx.enqueue(move |idx| {
+                let file_id = idx.upsert_file_with_hash(&path, &hash)?;
+                let issue_rows = [(String::from("test-rule"), String::from("LOW"), 1_i64, 0_i64)];
+                idx.replace_issues(
+                    file_id,
+                    issue_rows
+                        .iter()
+                        .map(|(rule_id, severity, line, col)| index::IssueRow {
+                            rule_id: rule_id.as_str(),
+                            severity: severity.as_str(),
+                            line: *line,
+                            col: *col,
+                        }),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    drop(tx);
+    writer.finish("test").unwrap();
+
+    let idx = index::Indexer::from_pool(project, &pool).unwrap();
+    let files = idx.get_files(project).unwrap();
+    assert_eq!(files.len(), 16);
+    for path in files {
+        assert_eq!(idx.get_issues_from_file(&path).unwrap().len(), 1);
+    }
 }
 
 #[test]

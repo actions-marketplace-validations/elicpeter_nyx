@@ -193,8 +193,8 @@ impl SeverityFilter {
 
 /// Pattern confidence tier.
 ///
-/// * **A** – Structural presence alone is high-signal (e.g. `gets()`, `eval()`).
-/// * **B** – Requires a simple heuristic guard in the query (e.g. SQL with
+/// * **A**: structural presence alone is high-signal (e.g. `gets()`, `eval()`).
+/// * **B**: requires a simple heuristic guard in the query (e.g. SQL with
 ///   concatenated arg, file-open with non-literal path).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PatternTier {
@@ -216,6 +216,46 @@ impl std::fmt::Display for FindingCategory {
             FindingCategory::Security => write!(f, "Security"),
             FindingCategory::Reliability => write!(f, "Reliability"),
             FindingCategory::Quality => write!(f, "Quality"),
+        }
+    }
+}
+
+impl FindingCategory {
+    /// Category for a structural / state-machine finding identified by its
+    /// rule id.
+    ///
+    /// Resource and error-handling defects split on the **must / may** line the
+    /// analyses themselves already draw, rather than being demoted wholesale:
+    ///
+    /// * `state-resource-leak` is a *must*-leak.  `state::facts` only emits it
+    ///   when the resource is acquired on every path and reaches no release
+    ///   call, out-parameter, or field escape (anything weaker is downgraded to
+    ///   `state-resource-leak-possible` at the emit site).  An unbounded handle
+    ///   leak on an attacker-reachable path is resource exhaustion — CWE-401 /
+    ///   CWE-404 — so it stays `Security`.
+    /// * `state-resource-leak-possible` and `cfg-resource-leak` are *may*
+    ///   analyses ("not all exit paths release it").  `cfg-error-fallthrough`
+    ///   is likewise a robustness signal.  These are the shapes that flood a
+    ///   security report with non-exploitable noise, so they stay
+    ///   `Reliability`.
+    ///
+    /// An earlier revision demoted all four together.  Because a leak fixture's
+    /// only finding is a leak, that erased must-leaks from the security stream
+    /// entirely and silently swallowed the resource-lifecycle recall guards:
+    /// the rule still fired, but every consumer that filters on
+    /// `FindingCategory::Security` — the benchmark scorer included — saw
+    /// nothing at all.
+    ///
+    /// Everything else routed through the structural/state pipeline — taint
+    /// sinks (`cfg-unguarded-sink`), authorization gaps (`cfg-auth-gap`,
+    /// `state-unauthed-access`) and memory-safety state errors
+    /// (`state-use-after-close`, `state-double-close`) — stays `Security`.
+    pub fn for_structural_rule(rule_id: &str) -> FindingCategory {
+        match rule_id {
+            "state-resource-leak-possible" | "cfg-resource-leak" | "cfg-error-fallthrough" => {
+                FindingCategory::Reliability
+            }
+            _ => FindingCategory::Security,
         }
     }
 }

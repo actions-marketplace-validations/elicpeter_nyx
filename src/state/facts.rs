@@ -1,4 +1,4 @@
-#![allow(clippy::collapsible_if, clippy::unnecessary_map_or)]
+#![allow(clippy::unnecessary_map_or)]
 
 use super::domain::{AuthLevel, ProductState, ResourceLifecycle};
 use super::engine::DataflowResult;
@@ -249,6 +249,73 @@ pub fn extract_findings(
                 }
             }
 
+            // Suppress leaks for a JDBC `ResultSet` whose lifecycle is owned
+            // by the `Statement` that produced it (see
+            // `is_jdbc_resultset_acquire`).  A standalone `ResultSet` leak is
+            // never a *unique* true positive: closing the owning `Statement`
+            // (via try-with-resources / explicit close) transitively closes
+            // the `ResultSet`, and if the `Statement` itself leaks that leak
+            // already covers the `ResultSet`.  Scoped to Java (the
+            // `executeQuery` acquire pair is Java-only).  Use-after-close /
+            // double-close on the `ResultSet` still fire — those come from
+            // transfer events, not this exit-time leak scan.
+            if lang == Lang::Java
+                && let Some(acq) = acquire_node
+                && is_jdbc_resultset_acquire(cfg[acq].call.callee.as_deref())
+            {
+                continue;
+            }
+
+            // Suppress leaks for a JDBC `Connection` BORROWED from a managed
+            // session / DB abstraction (Liquibase `Database`, Hibernate
+            // `Session`, MyBatis `SqlSession`, JPA `EntityManager`).  The
+            // owner closes the connection as part of its own lifecycle, so
+            // the borrowing body must not — closing it would break the
+            // framework's transaction.  The `borrowed_resource` flag is set
+            // at CFG build by receiver-type discrimination
+            // (`cfg::java_getconnection_receiver_is_borrowed`), so
+            // `DataSource` / static `DriverManager` connections (OWNED) still
+            // fire.  Twin of the suppression in `cfg_analysis::resources`.
+            if lang == Lang::Java
+                && let Some(acq) = acquire_node
+                && cfg[acq].borrowed_resource
+            {
+                continue;
+            }
+
+            // Suppress leaks for a JDBC `Statement` (`PreparedStatement` /
+            // `Statement` / `CallableStatement`) whose owning `Connection` is
+            // itself a resource tracked in THIS body.  Per JDBC, closing a
+            // `Connection` closes every `Statement` it produced, so a
+            // statement derived from a locally-acquired connection — whether
+            // the connection is closed in-body, borrowed/managed, or itself a
+            // leaking local (its own leak is the actionable root) — is never a
+            // unique true positive.  The derivation edge `ps -> con` is read
+            // off the acquire callee (`con.prepareStatement`); the owner is
+            // confirmed to be a locally-acquired `Connection` via its own
+            // acquire node.  A statement on a long-lived / field / parameter
+            // connection this body does not track is KEPT (it genuinely
+            // accumulates).  Java-only; twin of the suppression in
+            // `cfg_analysis::resources`.  Interior-node sibling of the
+            // `ResultSet` leaf suppression above.
+            if lang == Lang::Java
+                && let Some(acq) = acquire_node
+                && let Some(owner) = crate::cfg_analysis::rules::jdbc_statement_owning_connection(
+                    cfg[acq].call.callee.as_deref(),
+                )
+            {
+                let owner_scope = cfg[acq].ast.enclosing_func.as_deref();
+                if let Some(owner_sym) = interner.get_scoped(owner_scope, owner)
+                    && let Some(owner_acq) =
+                        find_acquire_node(cfg, owner_sym, interner, owner_scope)
+                    && crate::cfg_analysis::rules::is_jdbc_connection_acquire(
+                        cfg[owner_acq].call.callee.as_deref(),
+                    )
+                {
+                    continue;
+                }
+            }
+
             // Suppress leaks for variables with a deferred close call
             // (Go `defer f.Close()`). The deferred call guarantees cleanup
             // at function exit even though transfer didn't mark it CLOSED.
@@ -407,8 +474,23 @@ pub fn extract_findings(
                 if !lifecycle.contains(ResourceLifecycle::CLOSED) {
                     continue;
                 }
-                // Check if there are intervening Call nodes between acquire and release
-                // in the CFG (these could throw and bypass the release)
+                // Check if there are intervening Call nodes between acquire and
+                // release in the CFG (these could throw and bypass the release).
+                //
+                // NOTE: a stricter variant (audit #59) tried to exclude the
+                // resource's own lifecycle ops (the acquire/release proxy
+                // calls) and require reachability from the acquire node, to
+                // suppress spurious findings on correctly open/close-paired
+                // proxies.  That over-suppressed a *tested* true positive: a
+                // class-field resource (`this.fd = fs.openSync(...)` in `open()`
+                // with `close()` in a separate method — see
+                // `tests/fixtures/real_world/typescript/cfg/try_catch_typed.ts`)
+                // has only its own acquire call in scope, so excluding it left
+                // zero intervening calls and dropped the must-match leak
+                // finding.  Distinguishing a clean same-scope open/close pair
+                // from a cross-method field leak needs proper inter-method
+                // lifecycle modelling (deep-fix queue), so we keep the original
+                // span-based exclusion here.
                 let has_intervening_calls = cfg.node_references().any(|(_, ni)| {
                     ni.kind == StmtKind::Call
                         && ni.ast.enclosing_func == info.ast.enclosing_func
@@ -493,6 +575,32 @@ pub fn extract_findings(
 }
 
 /// Find the CFG node where a variable was acquired (defined via Call node).
+/// Whether an acquire-site callee produces a JDBC `ResultSet`
+/// (`stmt.executeQuery()` / `stmt.getResultSet()`).
+///
+/// A `ResultSet` is a leaf resource owned by the `Statement` that produced
+/// it.  Per the JDBC contract, closing a `Statement` closes its current
+/// `ResultSet`, and closing a `Connection` closes its `Statement`s — so the
+/// `ResultSet`'s close is always the statement's responsibility.  This makes
+/// a standalone `ResultSet` leak reported at function exit either a false
+/// positive (statement closed → result set transitively closed) or redundant
+/// (statement also leaks → that leak already covers the result set), never a
+/// unique true positive.  Real-repo drivers: openmrs
+/// `DatabaseUpdater.java:288` (`ResultSet resultSet = ps.executeQuery();`
+/// inside a try-with-resources on `ps`), sonarqube
+/// `ExportLineHashesStep.java:75`.
+///
+/// The `.getResultSet` form is future-proofing: it is not currently a
+/// tracked acquire pair, so the check is dormant for it today.
+fn is_jdbc_resultset_acquire(callee: Option<&str>) -> bool {
+    let Some(callee) = callee else { return false };
+    let callee = callee.to_ascii_lowercase();
+    callee == "executequery"
+        || callee.ends_with(".executequery")
+        || callee == "getresultset"
+        || callee.ends_with(".getresultset")
+}
+
 fn find_acquire_node(
     cfg: &Cfg,
     sym: super::symbol::SymbolId,
@@ -567,11 +675,23 @@ fn is_web_entrypoint_simple(
         _ => &["request", "req"],
     };
 
-    let has_web_params = func_summaries.values().any(|s| {
-        s.param_names
-            .iter()
-            .any(|p| web_params.contains(&p.to_ascii_lowercase().as_str()))
-    });
+    // Confirm web parameters against THIS candidate handler only, not any
+    // function in the file.  Scanning every summary made an unrelated
+    // function's `req`/`r`/`ctx` parameter promote every
+    // `process_*`/`api_*`/`serve_*` function in the file to a web
+    // entrypoint, firing High-severity state-unauthed-access on batch/CLI
+    // code.  Filter the file-level summary map down to the named function
+    // via `FuncKey.name` (matches `info.ast.enclosing_func`); summary
+    // `entry` NodeIndexes are not valid in the per-body CFG, so the name
+    // is the safe selector here.
+    let has_web_params = func_summaries
+        .iter()
+        .filter(|(key, _)| key.name == func_name)
+        .any(|(_, s)| {
+            s.param_names
+                .iter()
+                .any(|p| web_params.contains(&p.to_ascii_lowercase().as_str()))
+        });
 
     // Only handle_* and route_* are strong enough to skip param confirmation.
     // api_*, serve_*, process_* require web parameter evidence.
@@ -597,6 +717,25 @@ mod tests {
             kind,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn jdbc_resultset_acquire_recognises_execute_query_and_get_result_set() {
+        // Receiver-qualified and (defensively) bare forms, case-insensitive.
+        assert!(is_jdbc_resultset_acquire(Some("ps.executeQuery")));
+        assert!(is_jdbc_resultset_acquire(Some("stmt.executeQuery")));
+        assert!(is_jdbc_resultset_acquire(Some("EXECUTEQUERY")));
+        assert!(is_jdbc_resultset_acquire(Some("rs.getResultSet")));
+        assert!(is_jdbc_resultset_acquire(Some(
+            "conn.prepareStatement().executeQuery"
+        )));
+        // Not a ResultSet producer: the owning statement / update path / a
+        // method that merely ends in a different verb.
+        assert!(!is_jdbc_resultset_acquire(Some("con.prepareStatement")));
+        assert!(!is_jdbc_resultset_acquire(Some("stmt.executeUpdate")));
+        assert!(!is_jdbc_resultset_acquire(Some("con.getConnection")));
+        assert!(!is_jdbc_resultset_acquire(Some("myExecuteQueryHelper")));
+        assert!(!is_jdbc_resultset_acquire(None));
     }
 
     #[test]
@@ -632,6 +771,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -693,6 +833,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -828,6 +969,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -894,6 +1036,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -915,5 +1058,69 @@ mod tests {
             findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
         );
         assert_eq!(findings[0].rule_id, "state-resource-leak");
+    }
+
+    /// Finding #64: `is_web_entrypoint_simple` must confirm web parameters
+    /// against the *candidate* handler only, not any function in the file.
+    /// Before the fix, an unrelated `read_stream(req)` in the same file
+    /// promoted every `process_*` function to a web entrypoint, firing
+    /// High-severity `state-unauthed-access` on batch/CLI code.
+    #[test]
+    fn web_entrypoint_param_confirmation_is_per_function() {
+        use crate::cfg::LocalFuncSummary;
+        use crate::symbol::FuncKey;
+        use petgraph::graph::NodeIndex;
+
+        fn summary(name: &str, params: &[&str]) -> (FuncKey, LocalFuncSummary) {
+            let key = FuncKey::new_function(Lang::Python, "f.py", name, Some(params.len()));
+            let s = LocalFuncSummary {
+                entry: NodeIndex::new(0),
+                source_caps: Cap::empty(),
+                sanitizer_caps: Cap::empty(),
+                sink_caps: Cap::empty(),
+                param_count: params.len(),
+                param_names: params.iter().map(|p| p.to_string()).collect(),
+                propagating_params: Vec::new(),
+                tainted_sink_params: Vec::new(),
+                callees: Vec::new(),
+                container: String::new(),
+                disambig: None,
+                kind: crate::symbol::FuncKind::Function,
+            };
+            (key, s)
+        }
+
+        // `process_data` has NO web-like parameters; `read_stream` does.
+        let mut summaries: crate::cfg::FuncSummaries = HashMap::new();
+        let (k1, s1) = summary("process_data", &["data"]);
+        let (k2, s2) = summary("read_stream", &["req"]);
+        summaries.insert(k1, s1);
+        summaries.insert(k2, s2);
+
+        let cfg: Cfg = Graph::new();
+
+        // The unrelated `read_stream(req)` must NOT promote `process_data`.
+        assert!(
+            !is_web_entrypoint_simple("process_data", Lang::Python, &summaries, &cfg),
+            "process_data has no web params and must not be a web entrypoint just \
+             because an unrelated function in the file does"
+        );
+
+        // `read_stream` is not a handler-prefixed name, so even though it
+        // carries the `req` param it is NOT an entrypoint — confirms the
+        // name gate still stands independently of the param check.
+        assert!(
+            !is_web_entrypoint_simple("read_stream", Lang::Python, &summaries, &cfg),
+            "read_stream lacks a handler-prefixed name and must not be an entrypoint"
+        );
+
+        // Positive control: give `process_data` its own `req` param.
+        let mut summaries2: crate::cfg::FuncSummaries = HashMap::new();
+        let (k3, s3) = summary("process_data", &["req"]);
+        summaries2.insert(k3, s3);
+        assert!(
+            is_web_entrypoint_simple("process_data", Lang::Python, &summaries2, &cfg),
+            "process_data with its own web param must be a web entrypoint"
+        );
     }
 }

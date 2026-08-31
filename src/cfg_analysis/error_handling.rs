@@ -108,9 +108,20 @@ fn branch_terminates(cfg: &crate::cfg::Cfg, if_node: NodeIndex) -> bool {
         return false;
     }
 
-    // Check if any path through the true branch terminates
+    // The join point of the if statement is its immediate post-dominator:
+    // the first node every branch reconverges on.  The true-branch walk
+    // must stop there — reaching the join means the body fell through
+    // *past* the if without terminating, so any `return` in the function
+    // tail past the join must NOT count as the error branch terminating.
+    // Without this bound, a trailing `return nil` (present in essentially
+    // every Go `func(...) error`) makes the walk report "all paths
+    // terminate" and silently suppresses the rule.
+    let join = super::dominators::compute_post_dominators(cfg)
+        .and_then(|pd| pd.immediate_dominator(if_node));
+
+    // Check if any path through the true branch terminates before the join.
     for &start in &true_successors {
-        if terminates_on_all_paths(cfg, start, if_node) {
+        if terminates_on_all_paths(cfg, start, join) {
             return true;
         }
     }
@@ -206,11 +217,18 @@ fn call_never_returns(info: &crate::cfg::NodeInfo) -> bool {
 }
 
 /// Check if all paths from `node` reach a Return/Break/Continue (or a
-/// known never-returning call) before exiting scope.
+/// known never-returning call) before reaching the if's join point.
+///
+/// `join` is the if statement's immediate post-dominator (`None` if it
+/// could not be computed — e.g. no Exit node).  The walk stops at the
+/// join: reaching it means the true branch fell through past the if
+/// without terminating, so that path does NOT terminate and the rule
+/// should fire.  This prevents a `return` in the function tail (after the
+/// join) from being mis-attributed to the error branch.
 fn terminates_on_all_paths(
     cfg: &crate::cfg::Cfg,
     node: NodeIndex,
-    _scope_entry: NodeIndex,
+    join: Option<NodeIndex>,
 ) -> bool {
     use std::collections::HashSet;
 
@@ -220,6 +238,12 @@ fn terminates_on_all_paths(
     while let Some(current) = stack.pop() {
         if !visited.insert(current) {
             continue;
+        }
+
+        // Reaching the if's join point means this path fell through past
+        // the if without terminating inside the branch.
+        if join == Some(current) {
+            return false;
         }
 
         let info = &cfg[current];
@@ -305,13 +329,85 @@ fn find_post_if_sinks(cfg: &crate::cfg::Cfg, if_node: NodeIndex) -> Vec<NodeInde
     sinks_after
 }
 
-impl CfgAnalysis for IncompleteErrorHandling {
-    fn name(&self) -> &'static str {
-        "incomplete-error-handling"
+/// Collect the variable names DEFINED (assigned / re-bound) anywhere in
+/// the if's TRUE branch, bounded at the if's post-dominator `join`.
+///
+/// This recognises the **default-on-error recovery idiom** — the single
+/// most common `cfg-error-fallthrough` false positive on real Go code
+/// (minio `interval, err := time.ParseDuration(...); if err != nil ||
+/// interval < time.Second { interval = defaultMetricsInterval }`,
+/// portainer `cmd, err := lookup(r); if err != nil { cmd = "all" }`):
+///
+/// ```go
+/// name, err := lookup(r)
+/// if err != nil {
+///     name = "default"   // recovery: re-bind the failed value
+/// }
+/// os.Open(name)          // consumes the recovered default, not the failure
+/// ```
+///
+/// The rule's premise is "an error occurred → the values produced by the
+/// failing call are invalid → a downstream dangerous op consuming them is
+/// risky".  When the error branch re-assigns the very value the sink
+/// consumes, that premise no longer holds — on the error path the sink
+/// sees the recovered default, not the failed result.  The caller
+/// suppresses the finding only when EVERY dangerous post-if sink consumes
+/// a recovered variable (a sink reading a non-recovered failed value still
+/// fires — see the `handleUnrelated` / `vuln_error_log_then_sink` shapes).
+///
+/// The walk is bounded at the if's join (post-dominator) so assignments in
+/// the function tail past the if are not attributed to the error branch.
+fn collect_true_branch_defines(
+    cfg: &crate::cfg::Cfg,
+    if_node: NodeIndex,
+    join: Option<NodeIndex>,
+) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+
+    let mut defs: HashSet<String> = HashSet::new();
+    let mut visited: HashSet<NodeIndex> = HashSet::new();
+    let mut stack: Vec<NodeIndex> = cfg
+        .edges(if_node)
+        .filter(|e| matches!(e.weight(), EdgeKind::True))
+        .map(|e| e.target())
+        .collect();
+
+    while let Some(current) = stack.pop() {
+        // Reaching the join means we walked past the if body; stop.
+        if join == Some(current) {
+            continue;
+        }
+        if !visited.insert(current) {
+            continue;
+        }
+
+        let info = &cfg[current];
+        if let Some(d) = info.taint.defines.as_deref() {
+            defs.insert(d.to_string());
+        }
+        for d in &info.taint.extra_defines {
+            defs.insert(d.clone());
+        }
+
+        for edge in cfg.edges(current) {
+            if matches!(edge.weight(), EdgeKind::Back | EdgeKind::Exception) {
+                continue;
+            }
+            stack.push(edge.target());
+        }
     }
 
+    defs
+}
+
+impl CfgAnalysis for IncompleteErrorHandling {
     fn run(&self, ctx: &AnalysisContext) -> Vec<CfgFinding> {
         let mut findings = Vec::new();
+
+        // Post-dominators are needed both to bound `branch_terminates`'s
+        // walk and to bound the recovery-idiom true-branch walk; compute
+        // once per CFG and reuse for the recovery check below.
+        let post_doms = super::dominators::compute_post_dominators(ctx.cfg);
 
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
@@ -364,22 +460,47 @@ impl CfgAnalysis for IncompleteErrorHandling {
 
             // Check: are there dangerous calls/sinks after this error check?
             let post_sinks = find_post_if_sinks(ctx.cfg, idx);
-            let has_dangerous_successor = post_sinks.iter().any(|&s| is_sink(&ctx.cfg[s]));
+            let dangerous: Vec<NodeIndex> = post_sinks
+                .iter()
+                .copied()
+                .filter(|&s| is_sink(&ctx.cfg[s]))
+                .collect();
 
-            if has_dangerous_successor {
-                findings.push(CfgFinding {
-                    rule_id: "cfg-error-fallthrough".to_string(),
-                    title: "Error check without return".to_string(),
-                    severity: Severity::Medium,
-                    confidence: Confidence::Medium,
-                    span: info.ast.span,
-                    message: "Error check does not terminate on error; \
-                              execution falls through to dangerous operations"
-                        .to_string(),
-                    evidence: vec![idx],
-                    score: None,
-                });
+            if dangerous.is_empty() {
+                continue;
             }
+
+            // Default-on-error recovery idiom: the error branch re-binds
+            // the value(s) the post-if sink consumes
+            // (`if err != nil { name = "default" }; os.Open(name)`), so on
+            // the error path the sink sees the recovered value, not the
+            // failed result.  Suppress only when EVERY dangerous sink
+            // consumes a recovered variable — a sink reading a
+            // non-recovered failed value (`if err != nil { log(err) };
+            // sink(failed)`) still fires.
+            let join = post_doms
+                .as_ref()
+                .and_then(|pd| pd.immediate_dominator(idx));
+            let recovered = collect_true_branch_defines(ctx.cfg, idx, join);
+            if !recovered.is_empty()
+                && dangerous
+                    .iter()
+                    .all(|&s| ctx.cfg[s].taint.uses.iter().any(|u| recovered.contains(u)))
+            {
+                continue;
+            }
+
+            findings.push(CfgFinding {
+                rule_id: "cfg-error-fallthrough".to_string(),
+                severity: Severity::Medium,
+                confidence: Confidence::Medium,
+                span: info.ast.span,
+                message: "Error check does not terminate on error; \
+                          execution falls through to dangerous operations"
+                    .to_string(),
+                evidence: vec![idx],
+                score: None,
+            });
         }
 
         findings
@@ -462,6 +583,91 @@ mod err_ident_tests {
         assert!(!is_error_var_ident("user"));
         assert!(!is_error_var_ident("merry"));
         assert!(!is_error_var_ident("perform"));
+    }
+}
+
+#[cfg(test)]
+mod join_boundary_tests {
+    use super::branch_terminates;
+    use crate::cfg::{CallMeta, Cfg, EdgeKind, NodeInfo, StmtKind};
+    use petgraph::graph::NodeIndex;
+
+    fn node(kind: StmtKind) -> NodeInfo {
+        NodeInfo {
+            kind,
+            ..Default::default()
+        }
+    }
+
+    fn call_node(callee: &str) -> NodeInfo {
+        NodeInfo {
+            kind: StmtKind::Call,
+            call: CallMeta {
+                callee: Some(callee.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Build the canonical `if err != nil { <body> } <tail>; return`
+    /// shape and return (cfg, if_node).  `body_terminates` selects whether
+    /// the true branch body itself returns (terminates) or falls through
+    /// to the join.
+    fn build_if_cfg(body_terminates: bool) -> (Cfg, NodeIndex) {
+        let mut cfg = Cfg::new();
+        let entry = cfg.add_node(node(StmtKind::Entry));
+        let if_n = cfg.add_node(node(StmtKind::If));
+        // true-branch body
+        let body = if body_terminates {
+            cfg.add_node(node(StmtKind::Return))
+        } else {
+            cfg.add_node(call_node("log"))
+        };
+        // join point where both branches reconverge: a downstream use
+        let join = cfg.add_node(call_node("use"));
+        // function tail: an explicit `return nil` (present in every Go
+        // value-returning function) followed by exit.
+        let ret = cfg.add_node(node(StmtKind::Return));
+        let exit = cfg.add_node(node(StmtKind::Exit));
+
+        cfg.add_edge(entry, if_n, EdgeKind::Seq);
+        cfg.add_edge(if_n, body, EdgeKind::True);
+        cfg.add_edge(if_n, join, EdgeKind::False);
+        if !body_terminates {
+            cfg.add_edge(body, join, EdgeKind::Seq);
+        } else {
+            cfg.add_edge(body, exit, EdgeKind::Seq);
+        }
+        cfg.add_edge(join, ret, EdgeKind::Seq);
+        cfg.add_edge(ret, exit, EdgeKind::Seq);
+
+        (cfg, if_n)
+    }
+
+    #[test]
+    fn fallthrough_body_does_not_terminate_despite_trailing_return() {
+        // True branch falls through to the join; the function tail has a
+        // `return nil`.  Before the join-boundary fix the walk reached
+        // that trailing return and reported "terminates", suppressing the
+        // rule.  The fix bounds the walk at the join, so this is correctly
+        // reported as NOT terminating.
+        let (cfg, if_n) = build_if_cfg(false);
+        assert!(
+            !branch_terminates(&cfg, if_n),
+            "fall-through error branch must not count as terminating"
+        );
+    }
+
+    #[test]
+    fn returning_body_terminates() {
+        // True branch returns directly: the error is handled, so the rule
+        // must stay suppressed.
+        let (cfg, if_n) = build_if_cfg(true);
+        assert!(
+            branch_terminates(&cfg, if_n),
+            "error branch with an explicit return must count as terminating"
+        );
     }
 }
 

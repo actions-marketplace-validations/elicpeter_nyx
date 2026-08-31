@@ -19,6 +19,9 @@ export interface ScanProgress {
   files_skipped: number;
   batches_total: number;
   batches_completed: number;
+  dynamic_enabled?: boolean;
+  dynamic_total: number;
+  dynamic_completed: number;
   current_file: string;
   elapsed_ms: number;
   timing: TimingBreakdown;
@@ -58,6 +61,7 @@ export function SSEProvider({ children }: { children: ReactNode }) {
     es.addEventListener('scan_started', () => {
       setIsScanRunning(true);
       queryClient.invalidateQueries({ queryKey: ['scans'] });
+      queryClient.invalidateQueries({ queryKey: ['targets'] });
     });
 
     es.addEventListener('scan_progress', (e) => {
@@ -75,12 +79,14 @@ export function SSEProvider({ children }: { children: ReactNode }) {
       queryClient.invalidateQueries({ queryKey: ['scans'] });
       queryClient.invalidateQueries({ queryKey: ['overview'] });
       queryClient.invalidateQueries({ queryKey: ['findings'] });
+      queryClient.invalidateQueries({ queryKey: ['targets'] });
     });
 
     es.addEventListener('scan_failed', () => {
       setScanProgress(null);
       setIsScanRunning(false);
       queryClient.invalidateQueries({ queryKey: ['scans'] });
+      queryClient.invalidateQueries({ queryKey: ['targets'] });
     });
 
     es.addEventListener('config_changed', () => {

@@ -6,14 +6,10 @@
 //! Cross-file symbolic summary modeling: when a callee has an
 //! `SsaFuncSummary` available via `GlobalSummaries`, the Call instruction's
 //! return value is modeled symbolically instead of being treated as opaque.
-#![allow(
-    clippy::collapsible_if,
-    clippy::if_same_then_else,
-    clippy::too_many_arguments
-)]
+#![allow(clippy::if_same_then_else, clippy::too_many_arguments)]
 
 use crate::cfg::Cfg;
-use crate::ssa::const_prop::ConstLattice;
+use crate::ssa::const_prop::{ConstLattice, ConstValues};
 use crate::ssa::heap::PointsToResult;
 use crate::ssa::ir::{BlockId, SsaBlock, SsaBody, SsaInst, SsaOp, SsaValue};
 use crate::ssa::pointsto::{ContainerOp, classify_container_op};
@@ -54,7 +50,7 @@ pub struct SymexHeapCtx<'a> {
     pub points_to: &'a PointsToResult,
     pub ssa: &'a SsaBody,
     pub lang: Lang,
-    pub const_values: &'a std::collections::HashMap<SsaValue, ConstLattice>,
+    pub const_values: &'a ConstValues,
 }
 
 /// Result of resolving a callee symbolically via its summary.
@@ -422,9 +418,7 @@ pub fn transfer_inst(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Heap helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Record a field store in the symbolic heap when the instruction defines
 /// a dotted path (e.g., `user.name`).
@@ -685,9 +679,7 @@ pub fn transfer_block(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  String method dispatch
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Attempt to model a callee as a recognized string operation.
 ///
@@ -809,9 +801,7 @@ fn try_transform_method(
     Some(SymbolicCallResult { value, tainted })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Cross-file symbolic summary resolution
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Model a callee's return value from its SSA summary.
 ///
@@ -969,9 +959,7 @@ fn resolve_callee_symbolically(
     model_from_summary(summary, arg_syms, all_operands, state, result_value)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1008,13 +996,13 @@ mod tests {
             blocks: vec![],
             entry: BlockId(0),
             value_defs: vec![],
-            cfg_node_map: std::collections::HashMap::new(),
+            cfg_node_map: Default::default(),
             exception_edges: vec![],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         }
     }
 
@@ -1522,13 +1510,15 @@ mod tests {
     }
 
     fn make_func_key(name: &str, arity: usize) -> FuncKey {
-        FuncKey {
-            lang: Lang::JavaScript,
-            namespace: "helper.js".into(),
-            name: name.into(),
-            arity: Some(arity),
-            ..Default::default()
-        }
+        FuncKey::from_parts(
+            Lang::JavaScript,
+            "helper.js",
+            String::new(),
+            name,
+            Some(arity),
+            None,
+            crate::symbol::FuncKind::Function,
+        )
     }
 
     /// Insert both a regular FuncSummary (for resolve_callee_key lookup) and
@@ -1595,6 +1585,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -1666,6 +1661,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -1737,6 +1737,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -1803,6 +1808,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -1869,6 +1879,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -1999,13 +2014,15 @@ mod tests {
         arity: usize,
         ssa: SsaFuncSummary,
     ) {
-        let key = FuncKey {
-            lang: Lang::Java,
-            namespace: namespace.into(),
-            name: name.into(),
-            arity: Some(arity),
-            ..Default::default()
-        };
+        let key = FuncKey::from_parts(
+            Lang::Java,
+            namespace,
+            String::new(),
+            name,
+            Some(arity),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert(
             key.clone(),
             FuncSummary {
@@ -2069,6 +2086,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2150,6 +2172,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2232,6 +2259,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2264,6 +2296,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2296,6 +2333,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2377,6 +2419,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2460,6 +2507,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },
@@ -2491,6 +2543,11 @@ mod tests {
                 return_path_facts: smallvec::SmallVec::new(),
                 typed_call_receivers: vec![],
                 validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
             },

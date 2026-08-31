@@ -60,21 +60,21 @@ pub mod unreachable;
 use crate::cfg::{FuncSummaries, NodeInfo, StmtKind};
 use crate::labels::{DataLabel, LangAnalysisRules};
 use crate::patterns::Severity;
-use crate::ssa::const_prop::ConstLattice;
+use crate::ssa::SsaBody;
+use crate::ssa::const_prop::ConstValues;
 use crate::ssa::type_facts::TypeFactResult;
-use crate::ssa::{SsaBody, SsaValue};
 use crate::summary::GlobalSummaries;
 use crate::symbol::Lang;
 use crate::taint;
 use petgraph::graph::NodeIndex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Per-body SSA facts used by structural analyses for finer-grained
 /// constancy checks.  Produced once per body in `run_cfg_analyses` and
 /// passed via `AnalysisContext::body_const_facts`.
 pub struct BodyConstFacts {
     pub ssa: SsaBody,
-    pub const_values: HashMap<SsaValue, ConstLattice>,
+    pub const_values: ConstValues,
     pub type_facts: TypeFactResult,
     /// Field-sensitive Steensgaard points-to facts.
     ///
@@ -140,8 +140,6 @@ pub enum Confidence {
 #[derive(Debug, Clone)]
 pub struct CfgFinding {
     pub rule_id: String,
-    #[allow(dead_code)]
-    pub title: String,
     pub severity: Severity,
     pub confidence: Confidence,
     pub span: (usize, usize),
@@ -154,12 +152,8 @@ pub struct AnalysisContext<'a> {
     pub cfg: &'a crate::cfg::Cfg,
     pub entry: NodeIndex,
     pub lang: Lang,
-    #[allow(dead_code)]
-    pub file_path: &'a str,
-    #[allow(dead_code)]
     pub source_bytes: &'a [u8],
     pub func_summaries: &'a FuncSummaries,
-    #[allow(dead_code)]
     pub global_summaries: Option<&'a GlobalSummaries>,
     /// Per-file SSA summaries map produced by
     /// `lower_all_functions_from_bodies` (after both the augment pass
@@ -170,7 +164,6 @@ pub struct AnalysisContext<'a> {
     /// suppress structural findings whose taint flow has been proven
     /// validated through helper summaries (CVE-2026-25544 patched
     /// counterpart).
-    #[allow(dead_code)]
     pub ssa_summaries: Option<
         &'a std::collections::HashMap<
             crate::symbol::FuncKey,
@@ -218,8 +211,6 @@ pub struct AnalysisContext<'a> {
 }
 
 pub trait CfgAnalysis {
-    #[allow(dead_code)]
-    fn name(&self) -> &'static str;
     fn run(&self, ctx: &AnalysisContext) -> Vec<CfgFinding>;
 }
 
@@ -297,7 +288,11 @@ pub(crate) fn is_guard_call(
                         if callee_lower.starts_with(&ml) {
                             return true;
                         }
-                    } else if callee_lower.ends_with(&ml) {
+                    } else if guards::suffix_matches_at_leaf_boundary(&callee_lower, &ml) {
+                        // Leaf-boundary match, not a bare `ends_with`: otherwise
+                        // `invalidate` matches the `validate` guard and `unquote`
+                        // matches `quote`, registering cache-invalidation /
+                        // URL-decode calls as guards and suppressing real sinks.
                         return true;
                     }
                 }
@@ -314,7 +309,7 @@ pub(crate) fn is_guard_call(
                     if callee_lower.starts_with(&ml) {
                         return true;
                     }
-                } else if callee_lower.ends_with(&ml) {
+                } else if guards::suffix_matches_at_leaf_boundary(&callee_lower, &ml) {
                     return true;
                 }
             }

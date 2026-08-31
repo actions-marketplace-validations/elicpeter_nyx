@@ -20,16 +20,13 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Types
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Metadata attached to each call-graph edge.
 #[derive(Debug, Clone)]
 pub struct CallEdge {
     /// The raw callee string as it appeared in source (e.g. `"env::var"`).
     /// Preserved for diagnostics, **not** the normalized form used for resolution.
-    #[allow(dead_code)] // used for future diagnostics and path display
     pub call_site: String,
 }
 
@@ -52,10 +49,10 @@ pub struct AmbiguousCallee {
 ///
 /// Nodes are [`FuncKey`]s (one per function definition across all files).
 /// Edges represent call-site relationships resolved after pass 1.
+#[derive(Debug)]
 pub struct CallGraph {
     pub graph: DiGraph<FuncKey, CallEdge>,
     /// `FuncKey → NodeIndex` for quick lookup.
-    #[allow(dead_code)] // used for future topo-ordered analysis and call-graph queries
     pub index: HashMap<FuncKey, NodeIndex>,
     /// Callee strings that could not be resolved to any [`FuncKey`].
     pub unresolved_not_found: Vec<UnresolvedCallee>,
@@ -77,9 +74,7 @@ pub struct CallGraphAnalysis {
     pub topo_scc_callee_first: Vec<usize>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Callee-name normalization
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Extract the last segment of a qualified callee name for resolution.
 ///
@@ -165,9 +160,29 @@ pub(crate) fn callee_container_hint(raw: &str) -> &str {
     ""
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+/// Strip the optional `"<pkg>::"` package prefix from a call-graph
+/// namespace, yielding the plain project-relative path.
+///
+/// `crate::symbol::namespace_with_package` produces package-qualified
+/// namespaces of the form `format!("{pkg}::{rel}")` for any file that
+/// lives inside a resolved [`crate::resolve::PackageEntry`] (e.g. any
+/// repo with a named `package.json`). The package name never contains
+/// `::` and project-relative file paths never contain `::`, so the
+/// **first** `::` is unambiguously the package separator and everything
+/// after it is the plain `normalize_namespace` form.
+///
+/// Used to align two keying conventions that would otherwise never
+/// match: call-graph [`FuncKey::namespace`]s (package-qualified) versus
+/// file paths normalised via plain `normalize_namespace`. Returns the
+/// input unchanged when no `::` is present.
+pub(crate) fn strip_package_prefix(ns: &str) -> &str {
+    match ns.split_once("::") {
+        Some((_pkg, rel)) => rel,
+        None => ns,
+    }
+}
+
 //  Class / container → method index
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Per-language `(container, method_name)` → candidate [`FuncKey`] index.
 ///
@@ -260,20 +275,6 @@ impl ClassMethodIndex {
                 .unwrap_or_default(),
         }
     }
-
-    /// Number of distinct `(lang, container, method)` keys.  Exposed
-    /// for diagnostics / tests; production code uses [`Self::resolve`].
-    #[allow(dead_code)]
-    pub fn container_keys_len(&self) -> usize {
-        self.by_container.len()
-    }
-
-    /// Number of distinct `(lang, method)` keys.  Exposed for
-    /// diagnostics / tests.
-    #[allow(dead_code)]
-    pub fn name_keys_len(&self) -> usize {
-        self.by_name.len()
-    }
 }
 
 // ── Type hierarchy index ────────────────────────────────────────────────
@@ -293,11 +294,6 @@ impl ClassMethodIndex {
 pub struct TypeHierarchyIndex {
     /// `(lang, super_type)` → distinct sub-type / impl container names.
     by_super: HashMap<(Lang, String), SmallVec<[String; 4]>>,
-    /// `(lang, sub_type)` → super-types this type extends / implements.
-    /// Future use for `super.method()` resolution; populated for
-    /// completeness today.
-    #[allow(dead_code)]
-    by_sub: HashMap<(Lang, String), SmallVec<[String; 2]>>,
 }
 
 impl TypeHierarchyIndex {
@@ -308,7 +304,6 @@ impl TypeHierarchyIndex {
     /// summary) collapse via the membership check.
     pub fn build(summaries: &GlobalSummaries) -> Self {
         let mut by_super: HashMap<(Lang, String), SmallVec<[String; 4]>> = HashMap::new();
-        let mut by_sub: HashMap<(Lang, String), SmallVec<[String; 2]>> = HashMap::new();
 
         for (key, summary) in summaries.iter() {
             let lang = key.lang;
@@ -320,14 +315,10 @@ impl TypeHierarchyIndex {
                 if !subs.iter().any(|s| s == sub) {
                     subs.push(sub.clone());
                 }
-                let sups = by_sub.entry((lang, sub.clone())).or_default();
-                if !sups.iter().any(|s| s == sup) {
-                    sups.push(sup.clone());
-                }
             }
         }
 
-        TypeHierarchyIndex { by_super, by_sub }
+        TypeHierarchyIndex { by_super }
     }
 
     /// Return the distinct sub-type / impl container names for
@@ -337,16 +328,6 @@ impl TypeHierarchyIndex {
     pub fn subs_of(&self, lang: Lang, super_type: &str) -> &[String] {
         self.by_super
             .get(&(lang, super_type.to_string()))
-            .map(|v| v.as_slice())
-            .unwrap_or_default()
-    }
-
-    /// Return the recorded super-types of `sub_type`.  Empty when
-    /// `sub_type` has no recorded super-types in this language.
-    #[allow(dead_code)]
-    pub fn supers_of(&self, lang: Lang, sub_type: &str) -> &[String] {
-        self.by_sub
-            .get(&(lang, sub_type.to_string()))
             .map(|v| v.as_slice())
             .unwrap_or_default()
     }
@@ -409,9 +390,7 @@ impl TypeHierarchyIndex {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Call-graph construction
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Build the whole-program call graph from merged summaries.
 ///
@@ -777,9 +756,7 @@ fn resolve_via_interop(
     None
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  SCC / topological analysis
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Compute SCC decomposition and topological ordering of the call graph.
 ///
@@ -807,9 +784,7 @@ pub fn analyse(cg: &CallGraph) -> CallGraphAnalysis {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  File-level batch ordering
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A batch of files at a single topological position, annotated with whether
 /// any contributing SCC contains mutual recursion (len > 1) and whether any
@@ -862,6 +837,155 @@ pub fn callers_of(cg: &CallGraph, callee: &FuncKey) -> Vec<FuncKey> {
         .collect()
 }
 
+/// Reverse-edge BFS: return every [`FuncKey`] that *transitively* calls
+/// `callee`, i.e. the union of [`callers_of`] applied recursively until
+/// the reverse frontier is exhausted.
+///
+/// Used by the chain composer to widen file-scoped reach: a sink inside
+/// `internal_helper.py` whose enclosing function is reached only through
+/// `routes.py` is *reachable* in the chain sense, but the file-local
+/// match in `chain::edges::locate_reach` / `chain::search::compose_chain`
+/// misses it.  This helper produces the closure once so callers can
+/// resolve reach in O(1) afterwards.
+///
+/// Excludes `callee` itself from the returned set, matching the
+/// "strictly upstream" semantics callers want.  Empty when `callee` is
+/// unknown to the graph.
+///
+/// Cost: O(V + E) BFS from `callee`'s reverse frontier; bounded by the
+/// connected component size.
+pub fn callers_transitive(cg: &CallGraph, callee: &FuncKey) -> std::collections::HashSet<FuncKey> {
+    let mut seen: std::collections::HashSet<FuncKey> = std::collections::HashSet::new();
+    let Some(&start) = cg.index.get(callee) else {
+        return seen;
+    };
+    let mut frontier: Vec<NodeIndex> = cg
+        .graph
+        .neighbors_directed(start, petgraph::Direction::Incoming)
+        .collect();
+    while let Some(node) = frontier.pop() {
+        let key = cg.graph[node].clone();
+        if !seen.insert(key) {
+            continue;
+        }
+        for next in cg
+            .graph
+            .neighbors_directed(node, petgraph::Direction::Incoming)
+        {
+            if !seen.contains(&cg.graph[next]) {
+                frontier.push(next);
+            }
+        }
+    }
+    seen
+}
+
+/// File-level transitive reach map built from a [`CallGraph`].
+///
+/// For each `namespace` (file path) in the graph, records every other
+/// namespace that contains at least one transitive caller.  Built once
+/// per scan so the chain composer can widen a finding's
+/// `Reach::Reachable` decision beyond the file-local heuristic in
+/// `chain::edges::locate_reach` without re-running BFS per
+/// finding.
+///
+/// Map shape: `callee_namespace → { caller_namespace, … }`.  A file
+/// always appears in its own caller set so intra-file recursion stays
+/// reachable.
+///
+/// `scan_root` is optional path-normalisation context.  Callers that
+/// build the map without a scan root must pass project-relative POSIX
+/// paths to [`FileReachMap::reaches`] directly.  When a root is set
+/// (typical in production scans), [`FileReachMap::reaches`] applies
+/// [`crate::symbol::normalize_namespace`] to its arguments before
+/// lookup so absolute host paths (the convention on
+/// [`crate::commands::scan::Diag`]'s `path`) and project-relative paths
+/// (the convention on call-graph [`FuncKey::namespace`] and
+/// [`crate::surface::SourceLocation::file`]) both resolve to the
+/// stored keys.
+#[derive(Debug, Default, Clone)]
+pub struct FileReachMap {
+    by_callee_ns: HashMap<String, std::collections::HashSet<String>>,
+    scan_root: Option<String>,
+}
+
+impl FileReachMap {
+    /// Build the map from every function's reverse transitive closure.
+    ///
+    /// O(V × (V + E)) worst case, but the per-function BFS is sparse on
+    /// real call graphs (median in-degree < 4 on the eval corpus).
+    ///
+    /// The returned map has no scan root configured; pair with
+    /// [`FileReachMap::with_scan_root`] when callers may pass absolute
+    /// paths.
+    pub fn build(cg: &CallGraph) -> Self {
+        // Call-graph namespaces are package-qualified (`pkg::rel`) for any
+        // file inside a resolved package, but `reaches` normalises its
+        // arguments via plain `normalize_namespace` (`rel`). Strip the
+        // package prefix on both keys and caller-set entries so the stored
+        // form matches the lookup form; otherwise `reaches` always returns
+        // false for package-resident files and chain reach widening /
+        // surface transitive-exposure detection silently never fire.
+        let mut by_callee_ns: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        for callee in cg.index.keys() {
+            let callee_ns = strip_package_prefix(&callee.namespace).to_string();
+            let entry = by_callee_ns.entry(callee_ns.clone()).or_default();
+            entry.insert(callee_ns);
+            for caller in callers_transitive(cg, callee) {
+                entry.insert(strip_package_prefix(&caller.namespace).to_string());
+            }
+        }
+        FileReachMap {
+            by_callee_ns,
+            scan_root: None,
+        }
+    }
+
+    /// Attach a scan root so [`FileReachMap::reaches`] can normalise
+    /// absolute host paths back to the project-relative POSIX form the
+    /// map keys use.  Pass `None` to clear an existing root.
+    pub fn with_scan_root<P: AsRef<std::path::Path>>(mut self, root: Option<P>) -> Self {
+        self.scan_root = root.map(|p| p.as_ref().to_string_lossy().into_owned());
+        self
+    }
+
+    /// True when `caller` transitively reaches at least one function
+    /// defined in `callee`.  Inputs may be either project-relative
+    /// POSIX paths (matching the call-graph namespace convention) or
+    /// absolute host paths when a scan root was set via
+    /// [`FileReachMap::with_scan_root`].  False when either path is
+    /// unknown to the graph (conservative: chain composer falls back
+    /// to the file-local heuristic).
+    pub fn reaches(&self, caller: &str, callee: &str) -> bool {
+        let lookup_callee = self.normalize(callee);
+        let lookup_caller = self.normalize(caller);
+        self.by_callee_ns
+            .get(lookup_callee.as_ref())
+            .is_some_and(|set| set.contains(lookup_caller.as_ref()))
+    }
+
+    /// Number of distinct callee namespaces tracked.  Exposed for
+    /// diagnostics / tests.
+    pub fn callee_ns_len(&self) -> usize {
+        self.by_callee_ns.len()
+    }
+
+    fn normalize<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        // Reduce both path-normalisation (absolute → project-relative) and
+        // package-qualification (`pkg::rel` → `rel`) so lookups match the
+        // package-stripped keys stored by `build`. Inputs may arrive as
+        // absolute host paths, plain project-relative paths, or
+        // package-qualified call-graph namespaces.
+        match self.scan_root.as_deref() {
+            Some(root) => {
+                let normalized = crate::symbol::normalize_namespace(path, Some(root));
+                std::borrow::Cow::Owned(strip_package_prefix(&normalized).to_string())
+            }
+            None => std::borrow::Cow::Borrowed(strip_package_prefix(path)),
+        }
+    }
+}
+
 /// Compute the set of file namespaces that must be re-analysed when a
 /// given set of callee [`FuncKey`]s have had their summaries refined.
 ///
@@ -905,10 +1029,36 @@ pub fn scc_spans_files(cg: &CallGraph, scc: &[NodeIndex]) -> bool {
     iter.any(|n| cg.graph[*n].namespace.as_str() != first_ns)
 }
 
-/// Like [`scc_file_batches`] but annotates each batch with whether any
-/// contributing SCC has mutual recursion (`len > 1`).
+/// True when an SCC requires the run_topo_batches fixed-point loop.
 ///
-/// Returns `(ordered_batches, orphan_files)`.
+/// A multi-node SCC is mutually recursive by definition. A **single**-node
+/// SCC is recursive only when the function calls itself directly: petgraph's
+/// `tarjan_scc` places a directly self-recursive function (`f` calls `f`) in
+/// its own singleton SCC with a self-loop edge, so `scc.len() > 1` alone
+/// misses it. Self-recursion (tree walkers, retry wrappers, recursive-descent
+/// parsers) is far more common than mutual recursion and needs the same
+/// fixed-point treatment so its summary converges against its own refined
+/// summary rather than being analysed exactly once.
+pub fn scc_is_recursive(cg: &CallGraph, scc: &[NodeIndex]) -> bool {
+    if scc.len() > 1 {
+        return true;
+    }
+    match scc.first() {
+        Some(&n) => cg.graph.contains_edge(n, n),
+        None => false,
+    }
+}
+
+/// Map SCC topological order to an ordered sequence of file-path batches
+/// annotated with whether any contributing SCC is mutually recursive
+/// (`len > 1`) or cross-file.
+///
+/// A file is placed in the earliest batch where any of its functions appear
+/// (min topo index), so leaf callees become available before the callers
+/// that depend on them.
+///
+/// Returns `(ordered_batches, orphan_files)`. Orphans are paths from
+/// `all_files` that have no functions in the call graph.
 pub fn scc_file_batches_with_metadata<'a>(
     cg: &CallGraph,
     analysis: &CallGraphAnalysis,
@@ -928,14 +1078,22 @@ pub fn scc_file_batches_with_metadata<'a>(
     // 2. Build file relative-path → (min topo index, has_mutual_recursion, cross_file).
     //    `cross_file` is set whenever the file participates in an SCC whose
     //    nodes span more than one namespace, the cross-file signal.
+    //
+    //    Call-graph namespaces are package-qualified (`pkg::rel`) for any
+    //    file inside a resolved package, while `rel_to_path` above keys by
+    //    the plain `normalize_namespace` form (`rel`). Strip the package
+    //    prefix here so both conventions agree; otherwise every
+    //    package-resident file misses `file_topo` and lands in `orphans`,
+    //    silently disabling the topo/SCC machinery for exactly the repos it
+    //    was built for (any project with a named package.json).
     let mut file_topo: HashMap<&str, (usize, bool, bool)> = HashMap::new();
     for (topo_pos, &scc_idx) in analysis.topo_scc_callee_first.iter().enumerate() {
-        let scc_recursive = analysis.sccs[scc_idx].len() > 1;
+        let scc_recursive = scc_is_recursive(cg, &analysis.sccs[scc_idx]);
         let scc_cross_file = scc_spans_files(cg, &analysis.sccs[scc_idx]);
         for &node in &analysis.sccs[scc_idx] {
-            let ns = &cg.graph[node].namespace;
+            let ns = strip_package_prefix(&cg.graph[node].namespace);
             file_topo
-                .entry(ns.as_str())
+                .entry(ns)
                 .and_modify(|(min_pos, recursive, cross_file)| {
                     if topo_pos < *min_pos {
                         *min_pos = topo_pos;
@@ -989,8 +1147,8 @@ pub fn scc_file_batches_with_metadata<'a>(
 ///
 /// Returns `(ordered_batches, orphan_files)` where orphan_files are paths
 /// from `all_files` that have no functions in the call graph.
-#[allow(dead_code)] // kept for tests; production callers use scc_file_batches_with_metadata
-pub fn scc_file_batches<'a>(
+#[cfg(test)]
+pub(super) fn scc_file_batches<'a>(
     cg: &CallGraph,
     analysis: &CallGraphAnalysis,
     all_files: &'a [PathBuf],
@@ -1033,9 +1191,7 @@ pub fn scc_file_batches<'a>(
     (batches, orphans)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1122,20 +1278,24 @@ mod tests {
         assert_eq!(cg.graph.node_count(), 3);
 
         // Caller is in src/a.rs, so "helper" resolves to src/a.rs::helper
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/a.rs".into(),
-            name: "caller".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let helper_a_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/a.rs".into(),
-            name: "helper".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/a.rs",
+            String::new(),
+            "caller",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let helper_a_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/a.rs",
+            String::new(),
+            "helper",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
 
         let caller_node = cg.index[&caller_key];
         let helper_a_node = cg.index[&helper_a_key];
@@ -1165,20 +1325,24 @@ mod tests {
 
         assert_eq!(cg.graph.node_count(), 3);
 
-        let py_foo_key = FuncKey {
-            lang: Lang::Python,
-            namespace: "handler.py".into(),
-            name: "foo".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let caller_key = FuncKey {
-            lang: Lang::Python,
-            namespace: "app.py".into(),
-            name: "main".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let py_foo_key = FuncKey::from_parts(
+            Lang::Python,
+            "handler.py",
+            String::new(),
+            "foo",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let caller_key = FuncKey::from_parts(
+            Lang::Python,
+            "app.py",
+            String::new(),
+            "main",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
 
         let caller_node = cg.index[&caller_key];
         let py_foo_node = cg.index[&py_foo_key];
@@ -1202,20 +1366,24 @@ mod tests {
         // Two separate nodes (different arity → different FuncKey)
         assert_eq!(cg.graph.node_count(), 2);
 
-        let key1 = FuncKey {
-            lang: Lang::Rust,
-            namespace: "lib.rs".into(),
-            name: "helper".into(),
-            arity: Some(1),
-            ..Default::default()
-        };
-        let key2 = FuncKey {
-            lang: Lang::Rust,
-            namespace: "lib.rs".into(),
-            name: "helper".into(),
-            arity: Some(2),
-            ..Default::default()
-        };
+        let key1 = FuncKey::from_parts(
+            Lang::Rust,
+            "lib.rs",
+            String::new(),
+            "helper",
+            Some(1),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let key2 = FuncKey::from_parts(
+            Lang::Rust,
+            "lib.rs",
+            String::new(),
+            "helper",
+            Some(2),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         assert!(cg.index.contains_key(&key1));
         assert!(cg.index.contains_key(&key2));
     }
@@ -1235,20 +1403,24 @@ mod tests {
         let analysis = analyse(&cg);
 
         // Both nodes should be in the same SCC
-        let key_a = FuncKey {
-            lang: Lang::Rust,
-            namespace: "lib.rs".into(),
-            name: "a".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let key_b = FuncKey {
-            lang: Lang::Rust,
-            namespace: "lib.rs".into(),
-            name: "b".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let key_a = FuncKey::from_parts(
+            Lang::Rust,
+            "lib.rs",
+            String::new(),
+            "a",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let key_b = FuncKey::from_parts(
+            Lang::Rust,
+            "lib.rs",
+            String::new(),
+            "b",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
 
         let scc_a = analysis.node_to_scc[&cg.index[&key_a]];
         let scc_b = analysis.node_to_scc[&cg.index[&key_b]];
@@ -1308,12 +1480,16 @@ mod tests {
 
         let analysis = analyse(&cg);
 
-        let key = |name: &str| FuncKey {
-            lang: Lang::Rust,
-            namespace: "lib.rs".into(),
-            name: name.into(),
-            arity: Some(0),
-            ..Default::default()
+        let key = |name: &str| {
+            FuncKey::from_parts(
+                Lang::Rust,
+                "lib.rs",
+                String::new(),
+                name,
+                Some(0),
+                None,
+                crate::symbol::FuncKind::Function,
+            )
         };
 
         let scc_of = |name: &str| analysis.node_to_scc[&cg.index[&key(name)]];
@@ -1349,31 +1525,37 @@ mod tests {
                 callee_symbol: "js_func".into(),
                 ordinal: 0,
             },
-            to: FuncKey {
-                lang: Lang::JavaScript,
-                namespace: "util.js".into(),
-                name: "js_func".into(),
-                arity: Some(1),
-                ..Default::default()
-            },
+            to: FuncKey::from_parts(
+                Lang::JavaScript,
+                "util.js",
+                String::new(),
+                "js_func",
+                Some(1),
+                None,
+                crate::symbol::FuncKind::Function,
+            ),
         }];
 
         let cg = build_call_graph(&gs, &interop);
 
-        let caller_key = FuncKey {
-            lang: Lang::Python,
-            namespace: "handler.py".into(),
-            name: "process".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let target_key = FuncKey {
-            lang: Lang::JavaScript,
-            namespace: "util.js".into(),
-            name: "js_func".into(),
-            arity: Some(1),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Python,
+            "handler.py",
+            String::new(),
+            "process",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let target_key = FuncKey::from_parts(
+            Lang::JavaScript,
+            "util.js",
+            String::new(),
+            "js_func",
+            Some(1),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
 
         let caller_node = cg.index[&caller_key];
         let target_node = cg.index[&target_key];
@@ -1430,13 +1612,15 @@ mod tests {
         let gs = merge_summaries(vec![source, caller], None);
         let cg = build_call_graph(&gs, &[]);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "util.rs".into(),
-            name: "main".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "util.rs",
+            String::new(),
+            "main",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         let caller_node = cg.index[&caller_key];
 
         let edges: Vec<_> = cg.graph.edges(caller_node).collect();
@@ -1690,6 +1874,110 @@ mod tests {
         }
     }
 
+    // ── package-prefix namespace alignment (finding #35) ──────────────
+
+    #[test]
+    fn strip_package_prefix_handles_qualified_and_plain() {
+        // Package-qualified: prefix stripped at the first "::".
+        assert_eq!(strip_package_prefix("myapp::src/a.js"), "src/a.js");
+        assert_eq!(strip_package_prefix("@scope/name::src/a.ts"), "src/a.ts");
+        // Plain relative path with no package prefix is returned verbatim.
+        assert_eq!(strip_package_prefix("src/a.js"), "src/a.js");
+        assert_eq!(strip_package_prefix("a.rs"), "a.rs");
+        assert_eq!(strip_package_prefix(""), "");
+    }
+
+    /// A call graph whose namespaces are package-qualified (the normal case
+    /// for any repo with a named package.json) must still match the plain
+    /// `normalize_namespace` file paths in `all_files`, so files land in
+    /// topo batches rather than `orphans`.
+    #[test]
+    fn scc_file_batches_with_metadata_matches_package_qualified_ns() {
+        let root = Path::new("/proj");
+        // file_path values are NOT prefixed by root, so func_key keeps them
+        // verbatim → simulates package-qualified call-graph namespaces.
+        let a = make_summary("ping", "myapp::a.rs", "rust", 0, vec!["pong"]);
+        let b = make_summary("pong", "myapp::b.rs", "rust", 0, vec!["ping"]);
+
+        // all_files are absolute paths under root → normalize to "a.rs"/"b.rs".
+        let files: Vec<PathBuf> = vec![PathBuf::from("/proj/a.rs"), PathBuf::from("/proj/b.rs")];
+
+        let (batches, orphans) = build_metadata_batches(vec![a, b], &files, root);
+
+        assert!(
+            orphans.is_empty(),
+            "package-qualified files must not be orphaned: {orphans:?}"
+        );
+        assert_eq!(batches.len(), 1, "mutual recursion → single batch");
+        assert!(batches[0].has_mutual_recursion);
+    }
+
+    /// FileReachMap built from a package-qualified call graph must resolve
+    /// plain-relative `reaches` lookups.
+    #[test]
+    fn file_reach_map_matches_package_qualified_ns() {
+        let handle = make_summary("handle", "myapp::routes.rs", "rust", 0, vec!["sink"]);
+        let sink = make_summary("sink", "myapp::helper.rs", "rust", 0, vec![]);
+        let gs = merge_summaries(vec![handle, sink], None);
+        let cg = build_call_graph(&gs, &[]);
+        let reach = FileReachMap::build(&cg);
+
+        // Plain-relative lookups resolve even though graph keys are qualified.
+        assert!(reach.reaches("routes.rs", "helper.rs"));
+        // A package-qualified caller string also resolves (normalize strips it).
+        assert!(reach.reaches("myapp::routes.rs", "helper.rs"));
+    }
+
+    // ── self-recursion fixed-point flag (finding #39) ─────────────────
+
+    /// A directly self-recursive function forms a singleton SCC with a
+    /// self-loop edge. `scc_is_recursive` must flag it so run_topo_batches
+    /// applies the fixed-point loop, matching the mutual-recursion path.
+    #[test]
+    fn scc_is_recursive_flags_self_loop_singleton() {
+        let root = Path::new("/proj");
+        let f = make_summary("f", "/proj/a.rs", "rust", 0, vec!["f"]);
+        let gs = merge_summaries(vec![f], Some(&root.to_string_lossy()));
+        let cg = build_call_graph(&gs, &[]);
+        let analysis = analyse(&cg);
+
+        // The single SCC is a self-loop singleton.
+        assert_eq!(analysis.sccs.len(), 1);
+        assert!(
+            scc_is_recursive(&cg, &analysis.sccs[0]),
+            "self-recursive singleton must be flagged recursive"
+        );
+        // scc_spans_files correctly stays false for singletons.
+        assert!(!scc_spans_files(&cg, &analysis.sccs[0]));
+    }
+
+    /// A non-recursive singleton (no self-edge) must NOT be flagged.
+    #[test]
+    fn scc_is_recursive_ignores_plain_singleton() {
+        let root = Path::new("/proj");
+        let f = make_summary("f", "/proj/a.rs", "rust", 0, vec![]);
+        let gs = merge_summaries(vec![f], Some(&root.to_string_lossy()));
+        let cg = build_call_graph(&gs, &[]);
+        let analysis = analyse(&cg);
+        assert_eq!(analysis.sccs.len(), 1);
+        assert!(!scc_is_recursive(&cg, &analysis.sccs[0]));
+    }
+
+    /// The self-recursive flag propagates through to the FileBatch metadata.
+    #[test]
+    fn scc_file_batches_with_metadata_marks_self_recursive() {
+        let root = Path::new("/proj");
+        let f = make_summary("f", "/proj/a.rs", "rust", 0, vec!["f"]);
+        let files: Vec<PathBuf> = vec![PathBuf::from("/proj/a.rs")];
+        let (batches, orphans) = build_metadata_batches(vec![f], &files, root);
+        assert!(orphans.is_empty());
+        assert_eq!(batches.len(), 1);
+        assert!(
+            batches[0].has_mutual_recursion,
+            "self-recursive file must be flagged for the fixed-point loop"
+        );
+    }
+
     // ── qualified disambiguation resolves ambiguous common names ──────
 
     #[test]
@@ -1704,20 +1992,24 @@ mod tests {
         let gs = merge_summaries(vec![send_http, send_mail, caller], None);
         let cg = build_call_graph(&gs, &[]);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "caller".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let send_http_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/http.rs".into(),
-            name: "send".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "caller",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let send_http_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/http.rs",
+            String::new(),
+            "send",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
 
         let caller_node = cg.index[&caller_key];
         let send_http_node = cg.index[&send_http_key];
@@ -1743,13 +2035,15 @@ mod tests {
         let gs = merge_summaries(vec![send_http, send_mail, caller], None);
         let cg = build_call_graph(&gs, &[]);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "caller".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "caller",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         let caller_node = cg.index[&caller_key];
 
         // Unqualified "send" → still ambiguous (no edge)
@@ -1826,20 +2120,24 @@ mod tests {
         let gs = merge_summaries(vec![encode1, encode2, caller], None);
         let cg = build_call_graph(&gs, &[]);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "driver".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let encode2_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/codec.rs".into(),
-            name: "encode".into(),
-            arity: Some(2),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "driver",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let encode2_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/codec.rs",
+            String::new(),
+            "encode",
+            Some(2),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         let caller_node = cg.index[&caller_key];
         let encode2_node = cg.index[&encode2_key];
         let edges: Vec<_> = cg.graph.edges(caller_node).collect();
@@ -1897,21 +2195,24 @@ mod tests {
         let gs = merge_summaries(vec![fs_order, fs_user, caller], None);
         let cg = build_call_graph(&gs, &[]);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "main".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let order_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/app.rs".into(),
-            container: "OrderService".into(),
-            name: "process".into(),
-            arity: Some(1),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "main",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let order_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/app.rs",
+            "OrderService",
+            "process",
+            Some(1),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         let caller_node = cg.index[&caller_key];
         let order_node = cg.index[&order_key];
         let edges: Vec<_> = cg.graph.edges(caller_node).collect();
@@ -1946,20 +2247,24 @@ mod tests {
         let gs = merge_summaries(vec![var_env, var_local, caller], None);
         let cg = build_call_graph(&gs, &[]);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "main".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
-        let env_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/env.rs".into(),
-            name: "var".into(),
-            arity: Some(1),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "main",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let env_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/env.rs",
+            String::new(),
+            "var",
+            Some(1),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         let caller_node = cg.index[&caller_key];
         let env_node = cg.index[&env_key];
         let edges: Vec<_> = cg.graph.edges(caller_node).collect();
@@ -2158,13 +2463,15 @@ mod tests {
 
         let mut gs = merge_summaries(vec![repo, cache, caller], None);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "lookup".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "lookup",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2175,14 +2482,15 @@ mod tests {
 
         let cg = build_call_graph(&gs, &[]);
 
-        let repo_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/repo.rs".into(),
-            container: "Repository".into(),
-            name: "findById".into(),
-            arity: Some(1),
-            ..Default::default()
-        };
+        let repo_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/repo.rs",
+            "Repository",
+            "findById",
+            Some(1),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         let caller_node = cg.index[&caller_key];
         let repo_node = cg.index[&repo_key];
 
@@ -2229,13 +2537,15 @@ mod tests {
 
         let mut gs = merge_summaries(vec![worker, caller], None);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "drive".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "drive",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2360,13 +2670,15 @@ mod tests {
         );
 
         let mut gs = merge_summaries(vec![user_repo, cache_repo, iface_marker, caller], None);
-        let caller_key = FuncKey {
-            lang: Lang::Java,
-            namespace: "src/main.java".into(),
-            name: "lookup".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Java,
+            "src/main.java",
+            String::new(),
+            "lookup",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2415,13 +2727,15 @@ mod tests {
         );
 
         let mut gs = merge_summaries(vec![base, derived, caller], None);
-        let caller_key = FuncKey {
-            lang: Lang::Java,
-            namespace: "src/main.java".into(),
-            name: "go".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Java,
+            "src/main.java",
+            String::new(),
+            "go",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2476,13 +2790,15 @@ mod tests {
         );
 
         let mut gs = merge_summaries(vec![user_repo, cache_repo, hierarchy_carrier, caller], None);
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "lookup".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "lookup",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2531,13 +2847,15 @@ mod tests {
         let mut gs = merge_summaries(vec![repo, cache, caller], None);
         // No hierarchy_edges set anywhere, Repository has no
         // sub-types, so devirtualisation collapses to direct match.
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "lookup".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "lookup",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2587,13 +2905,15 @@ mod tests {
         );
 
         let mut gs = merge_summaries(vec![user_repo, cache_repo, h, caller], None);
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/main.rs".into(),
-            name: "lookup".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/main.rs",
+            String::new(),
+            "lookup",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         // Caller types the receiver as `UserRepo` (concrete).
         // `subs_of(Lang::Rust, "UserRepo")` returns `[]` so the
         // hierarchy expansion is a no-op and only `UserRepo::findById`
@@ -2656,13 +2976,15 @@ mod tests {
         );
 
         let mut gs = merge_summaries(vec![a, b, h1, h2, caller], None);
-        let caller_key = FuncKey {
-            lang: Lang::Java,
-            namespace: "src/main.java".into(),
-            name: "go".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Java,
+            "src/main.java",
+            String::new(),
+            "go",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2717,13 +3039,15 @@ mod tests {
         );
 
         let mut gs = merge_summaries(vec![base, h, caller], None);
-        let caller_key = FuncKey {
-            lang: Lang::Java,
-            namespace: "src/main.java".into(),
-            name: "go".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Java,
+            "src/main.java",
+            String::new(),
+            "go",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         gs.insert_ssa(
             caller_key.clone(),
             SsaFuncSummary {
@@ -2775,13 +3099,15 @@ mod tests {
 
         let mut gs = merge_summaries(vec![helper, caller], None);
 
-        let caller_key = FuncKey {
-            lang: Lang::Rust,
-            namespace: "src/lib.rs".into(),
-            name: "main".into(),
-            arity: Some(0),
-            ..Default::default()
-        };
+        let caller_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/lib.rs",
+            String::new(),
+            "main",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
         // A typed_call_receivers entry with ordinal=0, but since the
         // site has receiver=None, this MUST be ignored.
         gs.insert_ssa(
@@ -2797,5 +3123,132 @@ mod tests {
         assert_eq!(cg.graph.edge_count(), 1);
         assert!(cg.unresolved_not_found.is_empty());
         assert!(cg.unresolved_ambiguous.is_empty());
+    }
+
+    // ── callers_transitive + FileReachMap ───────────────────────────────
+
+    /// Three-hop chain across three files:
+    /// `routes.py::handle -> service.py::process -> helper.py::sink`
+    /// `callers_transitive(sink)` must return both `process` and `handle`.
+    /// `FileReachMap` must record `routes.py` and `service.py` as callers
+    /// of `helper.py`.
+    #[test]
+    fn callers_transitive_walks_multi_hop_chain() {
+        let handle = make_summary("handle", "routes.py", "python", 0, vec!["process"]);
+        let process = make_summary("process", "service.py", "python", 0, vec!["sink"]);
+        let sink = make_summary("sink", "helper.py", "python", 0, vec![]);
+        let gs = merge_summaries(vec![handle, process, sink], None);
+        let cg = build_call_graph(&gs, &[]);
+
+        let sink_key = FuncKey::from_parts(
+            Lang::Python,
+            "helper.py",
+            String::new(),
+            "sink",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        let transitive = callers_transitive(&cg, &sink_key);
+        let caller_names: std::collections::HashSet<String> =
+            transitive.iter().map(|k| k.name.clone()).collect();
+        assert!(
+            caller_names.contains("process"),
+            "process should reach sink"
+        );
+        assert!(caller_names.contains("handle"), "handle should reach sink");
+        assert_eq!(transitive.len(), 2, "sink itself must be excluded");
+
+        let reach = FileReachMap::build(&cg);
+        assert!(reach.reaches("routes.py", "helper.py"));
+        assert!(reach.reaches("service.py", "helper.py"));
+        assert!(reach.reaches("helper.py", "helper.py"), "self-reach");
+        assert!(!reach.reaches("helper.py", "routes.py"));
+    }
+
+    #[test]
+    fn callers_transitive_empty_for_unknown_key() {
+        let leaf = make_summary("leaf", "a.py", "python", 0, vec![]);
+        let gs = merge_summaries(vec![leaf], None);
+        let cg = build_call_graph(&gs, &[]);
+        let ghost = FuncKey::from_parts(
+            Lang::Python,
+            "nowhere.py",
+            String::new(),
+            "ghost",
+            Some(0),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+        assert!(callers_transitive(&cg, &ghost).is_empty());
+    }
+
+    #[test]
+    fn file_reach_map_handles_disconnected_components() {
+        let a_caller = make_summary("a_caller", "a.py", "python", 0, vec!["a_sink"]);
+        let a_sink = make_summary("a_sink", "a.py", "python", 0, vec![]);
+        let b_caller = make_summary("b_caller", "b.py", "python", 0, vec!["b_sink"]);
+        let b_sink = make_summary("b_sink", "b.py", "python", 0, vec![]);
+        let gs = merge_summaries(vec![a_caller, a_sink, b_caller, b_sink], None);
+        let cg = build_call_graph(&gs, &[]);
+        let reach = FileReachMap::build(&cg);
+
+        assert!(reach.reaches("a.py", "a.py"));
+        assert!(reach.reaches("b.py", "b.py"));
+        // Disconnected: a.py does not reach b.py.
+        assert!(!reach.reaches("a.py", "b.py"));
+        assert!(!reach.reaches("b.py", "a.py"));
+        assert_eq!(reach.callee_ns_len(), 2);
+    }
+
+    /// `with_scan_root` normalises absolute host paths to the
+    /// project-relative POSIX form the map keys carry, so
+    /// `reaches("/abs/scan/routes.py", "/abs/scan/helper.py")` finds
+    /// the same entry as the project-relative
+    /// `reaches("routes.py", "helper.py")` call.  Mirrors the
+    /// production wire-up in `src/commands/scan.rs`: the call-graph
+    /// uses project-relative namespaces while `Diag.path` (from
+    /// `src/ast.rs`) is the absolute walker path.
+    #[test]
+    fn file_reach_map_with_scan_root_normalises_absolute_paths() {
+        let handle = make_summary("handle", "routes.py", "python", 0, vec!["sink"]);
+        let sink = make_summary("sink", "helper.py", "python", 0, vec![]);
+        let gs = merge_summaries(vec![handle, sink], None);
+        let cg = build_call_graph(&gs, &[]);
+        let scan_root = std::path::Path::new("/abs/scan");
+        let reach = FileReachMap::build(&cg).with_scan_root(Some(scan_root));
+
+        // Mixed conventions: surface (project-relative) caller,
+        // Diag (absolute) callee.  Pre-fix this returned false.
+        assert!(reach.reaches("routes.py", "/abs/scan/helper.py"));
+        // Both absolute: also resolves.
+        assert!(reach.reaches("/abs/scan/routes.py", "/abs/scan/helper.py"));
+        // Trailing-slash root works.
+        let reach_trail =
+            FileReachMap::build(&cg).with_scan_root(Some(std::path::Path::new("/abs/scan/")));
+        assert!(reach_trail.reaches("/abs/scan/routes.py", "/abs/scan/helper.py"));
+        // Both project-relative: still resolves (legacy behaviour).
+        assert!(reach.reaches("routes.py", "helper.py"));
+        // Path outside the root falls through normalize_namespace
+        // unchanged and does not collide with a project-relative key.
+        assert!(!reach.reaches("/other/root/routes.py", "/other/root/helper.py"));
+    }
+
+    /// `with_scan_root(None)` clears a previously set root and
+    /// restores strict project-relative lookup semantics.
+    #[test]
+    fn file_reach_map_with_scan_root_none_clears_root() {
+        let handle = make_summary("handle", "routes.py", "python", 0, vec!["sink"]);
+        let sink = make_summary("sink", "helper.py", "python", 0, vec![]);
+        let gs = merge_summaries(vec![handle, sink], None);
+        let cg = build_call_graph(&gs, &[]);
+        let reach: FileReachMap = FileReachMap::build(&cg)
+            .with_scan_root(Some(std::path::Path::new("/abs/scan")))
+            .with_scan_root::<&std::path::Path>(None);
+
+        // Absolute lookup no longer resolves once root is cleared.
+        assert!(!reach.reaches("/abs/scan/routes.py", "/abs/scan/helper.py"));
+        // Project-relative still works.
+        assert!(reach.reaches("routes.py", "helper.py"));
     }
 }

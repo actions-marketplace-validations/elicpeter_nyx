@@ -97,11 +97,15 @@ fn make_diag(
         evidence: Some(make_evidence(source_kind, verdict)),
         rank_score: None,
         rank_reason: None,
+        exposure: None,
         suppressed: false,
         suppression: None,
+        triage_state: "open".to_string(),
+        triage_note: String::new(),
         rollup: None,
         finding_id: String::new(),
         alternative_finding_ids: vec![],
+        stable_hash: 0,
     }
 }
 

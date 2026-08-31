@@ -88,7 +88,7 @@ pub const PATTERNS: &[Pattern] = &[
                      function: (member_expression
                        property: (property_identifier) @prop (#eq? @prop "createHash"))
                      arguments: (arguments
-                       (string) @alg (#match? @alg "\"(md5|sha1)\"")))
+                       (string) @alg (#match? @alg "^[\"'](md5|sha1)[\"']$")))
                    @vuln"#,
         severity: Severity::Low,
         tier: PatternTier::A,
@@ -131,6 +131,22 @@ pub const PATTERNS: &[Pattern] = &[
         severity: Severity::Low,
         tier: PatternTier::A,
         category: PatternCategory::Secrets,
+        confidence: Confidence::Medium,
+    },
+    // ── Tier A: Hardcoded cryptographic key/secret config ──────────────
+    // Crypto-key-shaped keys the anchored `hardcoded_secret` regex misses;
+    // emits a `crypto`-bucketing rule id.  See javascript.rs for rationale.
+    Pattern {
+        id: "ts.crypto.hardcoded_key",
+        description: "Hardcoded cryptographic key/secret in source config",
+        query: r#"(pair
+                     key: (property_identifier) @key
+                       (#match? @key "(?i)^([a-z0-9]+secret|(crypto|cookie|session|signing|encryption|encrypt|private|master|jwt|hmac|secret)key|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|signing[_-]?key)$")
+                     value: (string) @val (#match? @val "[^\"']{3,}"))
+                   @vuln"#,
+        severity: Severity::Low,
+        tier: PatternTier::A,
+        category: PatternCategory::Crypto,
         confidence: Confidence::Medium,
     },
     // ── Tier A: TypeScript-specific type-safety escapes ────────────────

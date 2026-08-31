@@ -14,7 +14,7 @@
 //! termination. Verdict aggregation is sound: `Infeasible` is only returned
 //! when the entire relevant search space was explored without budget exhaustion.
 
-#![allow(clippy::collapsible_if, clippy::unnecessary_map_or)]
+#![allow(clippy::unnecessary_map_or)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -23,7 +23,7 @@ use smallvec::SmallVec;
 use crate::cfg::Cfg;
 use crate::constraint;
 use crate::evidence::{SymbolicVerdict, Verdict};
-use crate::ssa::const_prop::ConstLattice;
+use crate::ssa::const_prop::ConstValues;
 use crate::ssa::ir::{BlockId, SsaBody, SsaValue, Terminator};
 use crate::taint::Finding;
 
@@ -33,9 +33,7 @@ use super::state::{PathConstraint, SymbolicState};
 use super::transfer::{self, SymexHeapCtx, SymexSummaryCtx};
 use super::value::SymbolicValue;
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Budget constants
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Maximum branch forks per finding before falling back to single-path.
 const MAX_FORKS_PER_FINDING: usize = 3;
@@ -47,9 +45,7 @@ const MAX_PATHS_PER_FINDING: usize = 8;
 /// ALL paths for one finding. Global, not per-path.
 const MAX_TOTAL_STEPS: usize = 500;
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Types
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A single exploration path in flight.
 ///
@@ -103,9 +99,7 @@ pub(super) struct ExplorationResult {
     pub interproc_cutoffs: Vec<super::interproc::CutoffReason>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Reachability
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Compute the set of blocks on some CFG path from source to sink.
 ///
@@ -172,9 +166,7 @@ fn compute_source_sink_reachable(
     forward.intersection(&backward).copied().collect()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Exploration engine
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Run multi-path symbolic exploration for a single finding.
 ///
@@ -390,7 +382,7 @@ fn run_path(
     state: &mut ExplorationState,
     ssa: &SsaBody,
     cfg: &Cfg,
-    const_values: &HashMap<SsaValue, ConstLattice>,
+    const_values: &ConstValues,
     reachable: &HashSet<BlockId>,
     on_path: &HashSet<BlockId>,
     loop_info: &LoopInfo,
@@ -409,7 +401,9 @@ fn run_path(
         // Global step budget
         if *total_steps >= MAX_TOTAL_STEPS {
             *search_exhausted = false;
-            return Some(record_outcome(state, finding, ssa, cfg));
+            // Budget cut mid-walk: constraints beyond this point are unchecked,
+            // so feasibility is unproven → Inconclusive, not Confirmed.
+            return Some(record_cutoff(state, finding, ssa, cfg));
         }
 
         let block_id = state.current_block;
@@ -462,8 +456,9 @@ fn run_path(
                     continue;
                 }
             }
-            // Stuck (infinite loop / nested loops with no exit)
-            return Some(record_outcome(state, finding, ssa, cfg));
+            // Stuck (infinite loop / nested loops with no exit): the path never
+            // reached a terminal, so feasibility is unproven → Inconclusive.
+            return Some(record_cutoff(state, finding, ssa, cfg));
         }
 
         // Move exception context into sym_state before block transfer
@@ -903,7 +898,7 @@ fn apply_branch_constraint(
     state: &mut ExplorationState,
     cfg: &Cfg,
     ssa: &SsaBody,
-    const_values: &HashMap<SsaValue, ConstLattice>,
+    const_values: &ConstValues,
     block_id: BlockId,
     cond: petgraph::graph::NodeIndex,
     pre_lowered: &Option<Box<constraint::ConditionExpr>>,
@@ -969,7 +964,7 @@ fn fork_at_branch(
     state: &mut ExplorationState,
     cfg: &Cfg,
     ssa: &SsaBody,
-    const_values: &HashMap<SsaValue, ConstLattice>,
+    const_values: &ConstValues,
     block_id: BlockId,
     cond: petgraph::graph::NodeIndex,
     pre_lowered: &Option<Box<constraint::ConditionExpr>>,
@@ -1122,6 +1117,30 @@ fn record_outcome(
     }
 }
 
+/// Record the outcome for a path cut short by a budget/loop cutoff.
+///
+/// Unlike [`record_outcome`], the path did NOT reach a normal terminal: it was
+/// abandoned mid-walk (global step budget exhausted, or a loop with no
+/// reachable exit). Constraints beyond the cutoff point were never checked, so
+/// feasibility is unproven and the verdict must be `Inconclusive` (which
+/// contributes 0 to confidence), not `Confirmed`. A best-effort witness is
+/// still extracted for diagnostics. Mirrors `analyse_finding_path`, which
+/// already returns `Inconclusive` for the over-budget (`>MAX_PATH_BLOCKS`)
+/// case.
+fn record_cutoff(
+    state: &ExplorationState,
+    finding: &Finding,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+) -> PathOutcome {
+    let witness = try_extract_witness(state, finding, ssa, cfg);
+    PathOutcome {
+        verdict: Verdict::Inconclusive,
+        constraints_checked: state.constraints_checked,
+        witness,
+    }
+}
+
 /// Best-effort witness extraction from the current symbolic state.
 ///
 /// Used by both `record_outcome` (Confirmed paths) and inconclusive exits
@@ -1138,9 +1157,7 @@ fn try_extract_witness(
         .or_else(|| state.sym_state.get_sink_witness(finding, ssa))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Verdict aggregation
-// ─────────────────────────────────────────────────────────────────────────────
 
 impl ExplorationResult {
     /// Aggregate per-path outcomes into a single [`SymbolicVerdict`].
@@ -1221,9 +1238,7 @@ impl ExplorationResult {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Witness enrichment
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Append interprocedural context to a witness string.
 ///
@@ -1269,9 +1284,7 @@ fn append_interproc_context(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 //  Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1378,13 +1391,13 @@ mod tests {
             ],
             entry: b0,
             value_defs: vec![],
-            cfg_node_map: HashMap::new(),
+            cfg_node_map: Default::default(),
             exception_edges: vec![],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         let empty_succs = HashMap::new();
@@ -1440,13 +1453,13 @@ mod tests {
             ],
             entry: b0,
             value_defs: vec![],
-            cfg_node_map: HashMap::new(),
+            cfg_node_map: Default::default(),
             exception_edges: vec![],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         let empty_succs = HashMap::new();
@@ -1531,6 +1544,77 @@ mod tests {
     }
 
     #[test]
+    fn record_cutoff_is_inconclusive_not_confirmed() {
+        // A path abandoned at a budget/loop cutoff has unchecked constraints
+        // beyond the cutoff point, so its outcome must be Inconclusive (which
+        // contributes 0 to confidence), NOT Confirmed. record_outcome (used
+        // only at genuine terminal states) still yields Confirmed.
+        let n0 = NodeIndex::new(0);
+        let n1 = NodeIndex::new(1);
+        let b0 = BlockId(0);
+        let b1 = BlockId(1);
+        let ssa = SsaBody {
+            blocks: vec![
+                SsaBlock {
+                    id: b0,
+                    phis: vec![],
+                    body: vec![],
+                    terminator: Terminator::Goto(b1),
+                    preds: smallvec![],
+                    succs: smallvec![b1],
+                },
+                SsaBlock {
+                    id: b1,
+                    phis: vec![],
+                    body: vec![],
+                    terminator: Terminator::Return(None),
+                    preds: smallvec![b0],
+                    succs: smallvec![],
+                },
+            ],
+            entry: b0,
+            value_defs: vec![make_value_def(b0, n0), make_value_def(b1, n1)],
+            cfg_node_map: Default::default(),
+            exception_edges: vec![],
+            field_interner: crate::ssa::ir::FieldInterner::default(),
+            field_writes: Default::default(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
+        };
+        let cfg = Cfg::new();
+        let finding = make_finding(n0, n1);
+        let state = ExplorationState {
+            sym_state: SymbolicState::new(),
+            env: constraint::PathEnv::empty(),
+            current_block: b0,
+            predecessor: None,
+            forks_used: 0,
+            steps_taken: 0,
+            constraints_checked: 3,
+            visit_counts: HashMap::new(),
+            exception_context: None,
+        };
+
+        let cutoff = record_cutoff(&state, &finding, &ssa, &cfg);
+        assert_eq!(cutoff.verdict, Verdict::Inconclusive);
+        assert_eq!(cutoff.constraints_checked, 3);
+
+        let terminal = record_outcome(&state, &finding, &ssa, &cfg);
+        assert_eq!(terminal.verdict, Verdict::Confirmed);
+
+        // A lone budget-cut path must NOT aggregate to Confirmed.
+        let result = ExplorationResult {
+            paths_completed: vec![cutoff],
+            paths_pruned: 1,
+            total_steps: MAX_TOTAL_STEPS,
+            search_exhausted: false,
+            interproc_findings: Vec::new(),
+            interproc_cutoffs: Vec::new(),
+        };
+        assert_eq!(result.aggregate_verdict().verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
     fn aggregate_empty_is_inconclusive() {
         let result = ExplorationResult {
             paths_completed: vec![],
@@ -1578,17 +1662,17 @@ mod tests {
             cfg_node_map: [(n0, SsaValue(0)), (n1, SsaValue(1))].into_iter().collect(),
             exception_edges: vec![],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         let finding = make_finding(n0, n1);
         let ctx = super::SymexContext {
             ssa: &ssa,
             cfg: &Cfg::new(),
-            const_values: &HashMap::new(),
+            const_values: &ConstValues::default(),
             type_facts: &empty_type_facts(),
             global_summaries: None,
             lang: crate::symbol::Lang::JavaScript,
@@ -1688,10 +1772,10 @@ mod tests {
             .collect(),
             exception_edges: vec![],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         // Finding path goes through B0 → B1 → B3
@@ -1736,7 +1820,7 @@ mod tests {
         let ctx = super::SymexContext {
             ssa: &ssa,
             cfg: &cfg_graph,
-            const_values: &HashMap::new(),
+            const_values: &ConstValues::default(),
             type_facts: &empty_type_facts(),
             global_summaries: None,
             lang: crate::symbol::Lang::JavaScript,
@@ -1837,10 +1921,10 @@ mod tests {
                 .collect(),
             exception_edges: vec![],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         let finding = Finding {
@@ -1884,7 +1968,7 @@ mod tests {
         let ctx = super::SymexContext {
             ssa: &ssa,
             cfg: &cfg_graph,
-            const_values: &HashMap::new(),
+            const_values: &ConstValues::default(),
             type_facts: &empty_type_facts(),
             global_summaries: None,
             lang: crate::symbol::Lang::JavaScript,
@@ -1949,13 +2033,13 @@ mod tests {
             ],
             entry: b0,
             value_defs: vec![],
-            cfg_node_map: HashMap::new(),
+            cfg_node_map: Default::default(),
             exception_edges: vec![(b0, b2)],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         let mut exc_succs: HashMap<BlockId, SmallVec<[BlockId; 2]>> = HashMap::new();
@@ -2018,13 +2102,13 @@ mod tests {
             ],
             entry: b0,
             value_defs: vec![],
-            cfg_node_map: HashMap::new(),
+            cfg_node_map: Default::default(),
             exception_edges: vec![(b0, b2)],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         let mut exc_succs: HashMap<BlockId, SmallVec<[BlockId; 2]>> = HashMap::new();
@@ -2131,10 +2215,10 @@ mod tests {
             .collect(),
             exception_edges: vec![(b1, b2)],
             field_interner: crate::ssa::ir::FieldInterner::default(),
-            field_writes: std::collections::HashMap::new(),
+            field_writes: Default::default(),
 
-            synthetic_externals: std::collections::HashSet::new(),
-            slot_scoped_assigns: std::collections::HashSet::new(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
         };
 
         let finding = Finding {
@@ -2174,7 +2258,7 @@ mod tests {
         let ctx = super::SymexContext {
             ssa: &ssa,
             cfg: &cfg_graph,
-            const_values: &HashMap::new(),
+            const_values: &ConstValues::default(),
             type_facts: &empty_type_facts(),
             global_summaries: None,
             lang: crate::symbol::Lang::JavaScript,

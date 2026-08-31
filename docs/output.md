@@ -19,27 +19,27 @@ Human-readable, color-coded output to stdout. Status messages go to stderr.
 
 | Tag | Color | Meaning |
 |-----|-------|---------|
-| `[HIGH]` | Red, bold | Critical -- likely exploitable |
-| `[MEDIUM]` | Orange, bold | Important -- may be exploitable |
-| `[LOW]` | Muted blue-gray | Informational -- code quality or weak signal |
+| `[HIGH]` | Red, bold | Critical, likely exploitable |
+| `[MEDIUM]` | Orange, bold | Important, may be exploitable |
+| `[LOW]` | Muted blue-gray | Informational: code quality or weak signal |
 
 ### Evidence fields
 
-Taint and state findings include structured evidence:
+Taint and state findings carry structured evidence:
 
 | Label | Meaning |
 |-------|---------|
-| **Source** | Where tainted data originated (function name + location) |
-| **Sink** | Where the dangerous operation happens |
-| **Path guard** | Type of validation predicate protecting the path |
+| Source | Where tainted data originated (function name + location) |
+| Sink | Where the dangerous operation happens |
+| Path guard | Type of validation predicate protecting the path |
 
 ### Score
 
-When attack-surface ranking is enabled (default), each finding shows a `Score` value. Higher scores indicate greater exploitability. See [Detector Overview](detectors.md) for the scoring formula.
+With attack-surface ranking enabled (the default), each finding shows a `Score`; higher scores mean greater exploitability. Scoring formula: [Detector Overview](detectors.md).
 
 ### Rollup findings
 
-High-frequency LOW Quality findings (e.g. `rs.quality.unwrap`) are grouped into rollup findings by `(file, rule)`:
+High-frequency LOW Quality findings (e.g. `rs.quality.unwrap`) are grouped by `(file, rule)`:
 
 ```
   21:10  ● [LOW]   rs.quality.unwrap
@@ -48,11 +48,11 @@ High-frequency LOW Quality findings (e.g. `rs.quality.unwrap`) are grouped into 
       Run: nyx scan --show-instances rs.quality.unwrap
 ```
 
-Rollups count as **one finding** for LOW budget enforcement. Use `--show-instances <RULE>` to expand a specific rule or `--all` to disable rollups entirely.
+A rollup counts as **one finding** for LOW budget enforcement. `--show-instances <RULE>` expands a specific rule; `--all` disables rollups entirely.
 
 ### Suppression footer
 
-When findings are suppressed by the prioritization pipeline, a footer is shown:
+When the prioritization pipeline suppresses findings, a footer is shown:
 
 ```
 Suppressed 195 LOW/Quality findings.
@@ -69,48 +69,71 @@ Use --include-quality, --max-low, or --all to adjust.
 
 ## JSON
 
-Machine-readable JSON array. Each finding is an object:
+Machine-readable JSON object. The main keys are:
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `findings` | array | Finding objects |
+| `chains` | array | Composed exploit chains, when emitted |
+| `dynamic_verification` | object | Count of attached dynamic verdicts |
+| `verdict_diff` | object | Baseline comparison, only when `--baseline` is used |
 
 ```json
-[
-  {
-    "path": "src/handler.rs",
-    "line": 12,
-    "col": 5,
-    "severity": "High",
-    "id": "taint-unsanitised-flow (source 5:11)",
-    "path_validated": false,
-    "labels": [
-      ["Source", "env::var(\"CMD\") at 5:11"],
-      ["Sink", "Command::new(\"sh\").arg(\"-c\")"]
-    ],
-    "confidence": "High",
-    "evidence": {
-      "source": {
-        "path": "src/handler.rs",
-        "line": 5,
-        "col": 11,
-        "kind": "source",
-        "snippet": "env::var(\"CMD\")"
+{
+  "findings": [
+    {
+      "path": "src/handler.rs",
+      "line": 12,
+      "col": 5,
+      "severity": "High",
+      "id": "taint-unsanitised-flow (source 5:11)",
+      "path_validated": false,
+      "labels": [
+        ["Source", "env::var(\"CMD\") at 5:11"],
+        ["Sink", "Command::new(\"sh\").arg(\"-c\")"]
+      ],
+      "confidence": "High",
+      "evidence": {
+        "source": {
+          "path": "src/handler.rs",
+          "line": 5,
+          "col": 11,
+          "kind": "source",
+          "snippet": "env::var(\"CMD\")"
+        },
+        "sink": {
+          "path": "src/handler.rs",
+          "line": 12,
+          "col": 5,
+          "kind": "sink",
+          "snippet": "Command::new(\"sh\")"
+        },
+        "notes": ["source_kind:EnvironmentConfig"],
+        "dynamic_verdict": {
+          "finding_id": "a3b12f0c91e04420",
+          "status": "Confirmed",
+          "triggered_payload": "cmdi-echo-marker"
+        }
       },
-      "sink": {
-        "path": "src/handler.rs",
-        "line": 12,
-        "col": 5,
-        "kind": "sink",
-        "snippet": "Command::new(\"sh\")"
-      },
-      "notes": ["source_kind:EnvironmentConfig"]
-    },
-    "rank_score": 76.0,
-    "rank_reason": [
-      ["severity_base", "60"],
-      ["analysis_kind", "10"],
-      ["source_kind", "5"],
-      ["evidence_count", "1"]
-    ]
+      "rank_score": 76.0,
+      "rank_reason": [
+        ["severity_base", "60"],
+        ["analysis_kind", "10"],
+        ["source_kind", "5"],
+        ["evidence_count", "1"]
+      ]
+    }
+  ],
+  "chains": [],
+  "dynamic_verification": {
+    "total": 1,
+    "confirmed": 1,
+    "partially_confirmed": 0,
+    "not_confirmed": 0,
+    "inconclusive": 0,
+    "unsupported": 0
   }
-]
+}
 ```
 
 ### Field descriptions
@@ -132,6 +155,7 @@ Machine-readable JSON array. Each finding is an object:
 | `rank_score` | float | no | Attack-surface score (omitted when ranking disabled) |
 | `rank_reason` | array | no | Score breakdown (omitted when ranking disabled) |
 | `rollup` | object | no | Rollup data when findings are grouped (see below) |
+| `chain_member_of` | int | no | Stable hash of the emitted chain this finding belongs to |
 
 Fields marked "no" are omitted when empty/null/false to keep output compact.
 
@@ -139,13 +163,13 @@ Fields marked "no" are omitted when empty/null/false to keep output compact.
 
 | Level | Meaning |
 |-------|---------|
-| `High` | Strong signal -- taint-confirmed flow, definite state violation |
-| `Medium` | Moderate signal -- resource leak, path-validated taint, CFG structural |
-| `Low` | Weak signal -- AST pattern match, possible resource leak, degraded analysis |
+| `High` | Strong signal: taint-confirmed flow, definite state violation |
+| `Medium` | Moderate signal: resource leak, path-validated taint, CFG structural |
+| `Low` | Weak signal: AST pattern match, possible resource leak, degraded analysis |
 
 ### Evidence object
 
-The `evidence` field provides structured provenance data:
+`evidence` carries structured provenance data:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -155,12 +179,43 @@ The `evidence` field provides structured provenance data:
 | `sanitizers` | array | Sanitizer spans |
 | `state` | object | State-machine evidence (machine, subject, from_state, to_state) |
 | `notes` | array | Free-form notes (e.g. `"source_kind:UserInput"`, `"path_validated"`) |
+| `dynamic_verdict` | object | Dynamic verification result, when verification ran or was skipped for a typed reason |
 
 All fields are omitted when empty/null.
 
+### Dynamic verdict object
+
+`evidence.dynamic_verdict` uses this shape:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `finding_id` | string | Stable 16-character hex finding id |
+| `status` | string | `Confirmed`, `PartiallyConfirmed`, `NotConfirmed`, `Inconclusive`, or `Unsupported` |
+| `triggered_payload` | string | Payload label for `Confirmed` verdicts |
+| `reason` | object/string | Typed reason for `Unsupported` |
+| `inconclusive_reason` | object/string | Typed reason for `Inconclusive` |
+| `detail` | string | Extra build, sandbox, or policy detail |
+| `attempts` | array | Per-payload attempt summaries |
+| `toolchain_match` | string | `exact` or `drift` |
+| `differential` | object | Vulnerable versus benign control result, when both ran |
+| `hardening_outcome` | object | Process-backend hardening result, when recorded |
+
+The top-level `dynamic_verification` object counts verdict statuses across the emitted findings:
+
+```json
+{
+  "total": 4,
+  "confirmed": 2,
+  "partially_confirmed": 0,
+  "not_confirmed": 1,
+  "inconclusive": 0,
+  "unsupported": 1
+}
+```
+
 ### Rollup object
 
-When a finding is a rollup (grouped from multiple occurrences), the `rollup` field is present:
+Findings grouped from multiple occurrences carry a `rollup` field:
 
 ```json
 {
@@ -190,14 +245,14 @@ SARIF 2.1.0 JSON, suitable for GitHub Code Scanning and other SARIF-compatible t
 nyx scan . --format sarif > results.sarif
 ```
 
-The SARIF output includes:
-
-- **Tool metadata** -- Nyx name and version
-- **Rules** -- Rule ID, description, severity mapping
-- **Results** -- One result per finding with location, message, and properties
-- **Properties** -- Each result includes `category` and optionally `confidence` and `rollup.count`
-- **Related locations** -- Rollup findings include example locations in `relatedLocations`
-- **Artifacts** -- File paths referenced by findings
+The output carries tool metadata (Nyx name and version), a rule entry per rule
+ID with description and severity mapping, and one result per finding with
+location, message, and properties. Result properties include `category` and
+optionally `confidence`, `rollup.count`, and `nyx_dynamic_verdict`. A dynamic
+verdict status, when present, is added as
+`partialFingerprints.dynamic_verdict_status`. Rollup findings list example
+locations in `relatedLocations`, and file paths referenced by findings are
+emitted as artifacts.
 
 ### GitHub Code Scanning integration
 
@@ -219,9 +274,29 @@ The SARIF output includes:
 |------|---------|
 | `0` | Scan completed successfully; no findings matched `--fail-on` threshold |
 | `1` | `--fail-on` threshold breached (at least one finding meets or exceeds the specified severity) |
-| Non-zero | Error (I/O, config, database, parse error) |
+| `2` | `--gate` policy tripped (e.g. `no-new-confirmed` saw a new Confirmed finding, or `resolve-all-confirmed` saw a previously Confirmed finding still open) |
+| Other non-zero | Error (I/O, config, database, parse error) |
 
-Without `--fail-on`, Nyx always exits `0` on a successful scan regardless of findings count.
+Without `--fail-on` or `--gate`, Nyx always exits `0` on a successful scan regardless of findings count.
+
+---
+
+## Repository Triage
+
+`nyx scan` and `nyx serve` share `.nyx/triage.json` in the scan root. Its
+fingerprints are portable, so committed triage decisions survive different
+checkout paths in local runs and CI.
+
+When the file exists, CLI scans apply it automatically:
+
+- `open` and `investigating` findings remain active.
+- `false_positive`, `accepted_risk`, `suppressed`, and `fixed` findings are
+  excluded from output and `--fail-on` checks by default.
+- `--show-suppressed` includes terminal triage findings and emits
+  `triage_state` plus `triage_note` when present.
+
+`nyx serve` reads and writes the same file when triage sync is enabled, so
+browser triage and CI gating use the same decisions.
 
 ---
 
@@ -229,9 +304,9 @@ Without `--fail-on`, Nyx always exits `0` on a successful scan regardless of fin
 
 | Level | Description | Typical rules |
 |-------|-------------|---------------|
-| **High** | Critical vulnerabilities -- likely exploitable | Command injection, unsafe deserialization, banned C functions, taint-confirmed flows with user input sources |
-| **Medium** | Important issues -- may be exploitable with additional context | SQL concatenation, XSS sinks, reflection, unguarded sinks, resource leaks |
-| **Low** | Informational -- code quality or weak signals | Weak crypto algorithms, insecure randomness, `unwrap()`/`panic!()`, type-safety escapes |
+| **High** | Critical vulnerabilities, likely exploitable | Command injection, unsafe deserialization, banned C functions, taint-confirmed flows with user input sources |
+| **Medium** | Important issues, may be exploitable with additional context | SQL concatenation, XSS sinks, reflection, unguarded sinks, resource leaks |
+| **Low** | Informational: code quality or weak signals | Weak crypto algorithms, insecure randomness, `unwrap()`/`panic!()`, type-safety escapes |
 
 ### Non-production severity downgrade
 
@@ -247,7 +322,7 @@ Use `--keep-nonprod-severity` to disable this behavior.
 
 ## Inline Suppressions
 
-Suppress specific findings directly in source code using `nyx:ignore` comments. Suppressed findings are excluded from output, severity counts, and `--fail-on` checks by default.
+Suppress specific findings in source with `nyx:ignore` comments. Suppressed findings are excluded from output, severity counts, and `--fail-on` checks by default.
 
 ### Comment syntax
 
@@ -260,31 +335,30 @@ Suppress specific findings directly in source code using `nyx:ignore` comments. 
 ### Directive forms
 
 ```python
-x = dangerous()  # nyx:ignore taint-unsanitised-flow     ← suppresses this line
+x = dangerous()  # nyx:ignore taint-unsanitised-flow     (suppresses this line)
 # nyx:ignore-next-line taint-unsanitised-flow
-x = dangerous()                                           ← suppresses this line
+x = dangerous()                                           (suppressed by the comment above)
 ```
 
-- `nyx:ignore <RULE_ID>` -- suppresses findings on the **same line** as the comment.
-- `nyx:ignore-next-line <RULE_ID>` -- suppresses findings on the **next line**.
+- `nyx:ignore <RULE_ID>` suppresses findings on the **same line** as the comment.
+- `nyx:ignore-next-line <RULE_ID>` suppresses findings on the **next line**.
 - For taint findings, the primary line is the **sink line** (the `line` field in output).
 
 ### Rule ID matching
 
-- **Case-sensitive**, exact match after canonicalization.
+Matching is case-sensitive and exact after canonicalization.
+
 - Comma-separated: `nyx:ignore rule-a, rule-b`
 - Wildcard suffix: `nyx:ignore rs.quality.*` matches any ID starting with `rs.quality.`
 - Taint IDs are canonicalized: `nyx:ignore taint-unsanitised-flow` matches `taint-unsanitised-flow (source 5:1)` (parenthetical suffix stripped).
 
 ### Console behavior
 
-- **Default**: suppressed findings are hidden entirely.
-- **`--show-suppressed`**: suppressed findings appear dimmed with `[SUPPRESSED]` tag. Summary shows `"N issues (M suppressed)"`.
+Suppressed findings are hidden entirely by default. With `--show-suppressed` they appear dimmed with a `[SUPPRESSED]` tag, and the summary shows `"N issues (M suppressed)"`.
 
 ### JSON / SARIF behavior
 
-- **Default**: suppressed findings are excluded from JSON/SARIF output.
-- **`--show-suppressed`**: suppressed findings are included with additional fields:
+Suppressed findings are excluded from JSON/SARIF output by default. `--show-suppressed` includes them with these additional fields:
 
 ```json
 {

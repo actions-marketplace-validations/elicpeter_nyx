@@ -9,6 +9,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -98,7 +99,7 @@ impl JobManager {
         db_pool: Option<Arc<Pool<SqliteConnectionManager>>>,
         database_dir: PathBuf,
     ) -> Result<String, &'static str> {
-        let mut active = self.active_job_id.lock().unwrap();
+        let mut active = self.active_job_id.lock().unwrap_or_else(|p| p.into_inner());
         if active.is_some() {
             return Err("A scan is already running");
         }
@@ -107,6 +108,10 @@ impl JobManager {
         let progress = Arc::new(ScanProgress::new());
         let metrics = Arc::new(ScanMetrics::new());
         let log_collector = Arc::new(ScanLogCollector::default());
+        #[cfg(feature = "dynamic")]
+        if config.scanner.verify {
+            progress.expect_dynamic_verification();
+        }
 
         let engine_version = env!("CARGO_PKG_VERSION").to_string();
 
@@ -129,8 +134,8 @@ impl JobManager {
         };
 
         {
-            let mut jobs = self.jobs.lock().unwrap();
-            let mut order = self.job_order.lock().unwrap();
+            let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
 
             // Evict oldest if at capacity.
             while order.len() >= self.max_jobs {
@@ -184,11 +189,12 @@ impl JobManager {
         let progress_for_sse = Arc::clone(&progress);
         let event_tx_sse = event_tx.clone();
         let jid_sse = job_id.clone();
+        let progress_done = Arc::new(AtomicBool::new(false));
+        let progress_done_sse = Arc::clone(&progress_done);
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let snap = progress_for_sse.snapshot();
-                let is_complete = snap.stage == "complete";
                 let _ = event_tx_sse.send(ServerEvent::ScanProgress {
                     job_id: jid_sse.clone(),
                     stage: snap.stage,
@@ -198,11 +204,14 @@ impl JobManager {
                     files_skipped: snap.files_skipped,
                     batches_total: snap.batches_total,
                     batches_completed: snap.batches_completed,
+                    dynamic_enabled: snap.dynamic_enabled,
+                    dynamic_total: snap.dynamic_total,
+                    dynamic_completed: snap.dynamic_completed,
                     current_file: snap.current_file,
                     elapsed_ms: snap.elapsed_ms,
                     timing: snap.timing,
                 });
-                if is_complete {
+                if progress_done_sse.load(Ordering::Relaxed) {
                     break;
                 }
             }
@@ -239,7 +248,7 @@ impl JobManager {
                         Some(&log_collector),
                     )?;
                     let pool = Indexer::init(&db_path)?;
-                    scan::scan_with_index_parallel_observer(
+                    let mut diags = scan::scan_with_index_parallel_observer(
                         &project_name,
                         pool,
                         &config,
@@ -249,9 +258,33 @@ impl JobManager {
                         Some(&metrics),
                         Some(&log_collector),
                         None,
-                    )
+                        None,
+                    )?;
+                    for diag in &mut diags {
+                        diag.stable_hash = scan::compute_stable_hash(diag);
+                    }
+                    #[cfg(feature = "dynamic")]
+                    {
+                        let _verify_opts = scan::verify_findings_for_scan(
+                            &mut diags,
+                            &project_name,
+                            &db_path,
+                            &scan_root,
+                            &config,
+                            false,
+                            true,
+                            Some(&progress),
+                        );
+                    }
+                    Ok(diags)
                 });
+            #[cfg(feature = "dynamic")]
+            crate::dynamic::sandbox::cleanup_docker_containers();
             let elapsed = start.elapsed().as_secs_f64();
+            if result.is_ok() {
+                progress.finish_dynamic_verification();
+            }
+            progress_done.store(true, Ordering::Relaxed);
 
             // Collect snapshots and do expensive work (post-processing,
             // JSON serialization) BEFORE acquiring the jobs mutex.
@@ -266,7 +299,36 @@ impl JobManager {
 
             // Prepare the final state outside the lock.
             let (status, diags, error_str) = match result {
-                Ok(diags) => {
+                Ok(mut diags) => {
+                    // Compute stable_hash for every finding (§M6.5 cross-commit identity).
+                    // The CLI handler does this in commands/scan.rs::handle, but the
+                    // server scan path bypasses handle, so do it here.
+                    for d in &mut diags {
+                        d.stable_hash = scan::compute_stable_hash(d);
+                    }
+                    if config.server.triage_sync
+                        && let Some(ref pool) = db_pool
+                    {
+                        match crate::server::triage_sync::sync_from_file(pool, &diags, &scan_root) {
+                            Some(applied) if applied > 0 => log_collector.info(
+                                format!(
+                                    "Imported {applied} triage decisions from .nyx/triage.json"
+                                ),
+                                None,
+                            ),
+                            _ => {}
+                        }
+                    }
+                    let dynamic_summary = scan::DynamicVerificationSummary::from_diags(&diags);
+                    if !dynamic_summary.is_empty() {
+                        log_collector.info(
+                            format!(
+                                "Dynamic verification: {}",
+                                scan::format_dynamic_verification_summary(&dynamic_summary)
+                            ),
+                            None,
+                        );
+                    }
                     log_collector.info(format!("Scan completed: {} findings", diags.len()), None);
                     (JobStatus::Completed, Some(Arc::new(diags)), None)
                 }
@@ -288,7 +350,7 @@ impl JobManager {
 
             // Brief lock: just update in-memory job state.
             {
-                let mut jobs = manager.jobs.lock().unwrap();
+                let mut jobs = manager.jobs.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(job) = jobs.get_mut(&jid) {
                     job.finished_at = Some(finished_at);
                     job.duration_secs = Some(elapsed);
@@ -303,7 +365,10 @@ impl JobManager {
 
             // Clear active flag.
             {
-                let mut active = manager.active_job_id.lock().unwrap();
+                let mut active = manager
+                    .active_job_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 if active.as_deref() == Some(&jid) {
                     *active = None;
                 }
@@ -361,13 +426,17 @@ impl JobManager {
 
     /// Get a specific job.
     pub fn get_job(&self, id: &str) -> Option<ScanJob> {
-        self.jobs.lock().unwrap().get(id).cloned()
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned()
     }
 
     /// List all jobs, most recent first.
     pub fn list_jobs(&self) -> Vec<ScanJob> {
-        let jobs = self.jobs.lock().unwrap();
-        let order = self.job_order.lock().unwrap();
+        let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
         order
             .iter()
             .rev()
@@ -377,16 +446,20 @@ impl JobManager {
 
     /// Get the currently active (running) job.
     pub fn active_job(&self) -> Option<ScanJob> {
-        let active = self.active_job_id.lock().unwrap();
-        active
-            .as_ref()
-            .and_then(|id| self.jobs.lock().unwrap().get(id).cloned())
+        let active = self.active_job_id.lock().unwrap_or_else(|p| p.into_inner());
+        active.as_ref().and_then(|id| {
+            self.jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(id)
+                .cloned()
+        })
     }
 
     /// Get the latest completed job.
     pub fn get_latest_completed(&self) -> Option<ScanJob> {
-        let jobs = self.jobs.lock().unwrap();
-        let order = self.job_order.lock().unwrap();
+        let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
         order
             .iter()
             .rev()
@@ -397,17 +470,17 @@ impl JobManager {
 
     /// Remove a job from in-memory state. Rejects if the scan is currently running.
     pub fn remove_job(&self, id: &str) -> Result<(), &'static str> {
-        let active = self.active_job_id.lock().unwrap();
+        let active = self.active_job_id.lock().unwrap_or_else(|p| p.into_inner());
         if active.as_deref() == Some(id) {
             return Err("Cannot delete a running scan");
         }
         drop(active);
 
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if jobs.remove(id).is_none() {
             return Err("Scan not found");
         }
-        let mut order = self.job_order.lock().unwrap();
+        let mut order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
         order.retain(|x| x != id);
         Ok(())
     }

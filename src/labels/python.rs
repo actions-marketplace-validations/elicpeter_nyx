@@ -288,6 +288,11 @@ pub static RULES: &[LabelRule] = &[
         case_sensitive: true,
     },
     // SQL injection: sqlite3 / SQLAlchemy / generic DB connection execute.
+    // `cur` / `cursor` are the canonical psycopg2 / aiopg / aiosqlite cursor
+    // aliases; `cur.execute(q)` on a DB cursor is unambiguous and was a recall
+    // gap (dvpwa blind-SQLi uses `cur.execute`). `match_suffix_cs` is
+    // word-boundary anchored, so `cur.execute` does not collide with
+    // `cursor.execute`.
     LabelRule {
         matchers: &[
             "conn.execute",
@@ -295,6 +300,10 @@ pub static RULES: &[LabelRule] = &[
             "session.execute",
             "engine.execute",
             "db.execute",
+            "cur.execute",
+            "cur.executemany",
+            "cursor.executescript",
+            "cur.executescript",
         ],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: false,
@@ -1634,6 +1643,11 @@ pub static PARAM_CONFIG: ParamConfig = ParamConfig {
         "typed_parameter",
         "default_parameter",
         "typed_default_parameter",
+        // `*args` / `**kwargs`: without these the splat params are dropped,
+        // registering wrong arity and never seeding caller taint into the
+        // variadic positions.
+        "list_splat_pattern",
+        "dictionary_splat_pattern",
     ],
     self_param_kinds: &[],
     ident_fields: &["name"],
@@ -1658,8 +1672,25 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
 
 #[cfg(test)]
 mod tests {
-    use super::KINDS;
+    use super::{KINDS, PARAM_CONFIG};
     use crate::labels::Kind;
+
+    #[test]
+    fn splat_params_are_extracted() {
+        // `*args` (list_splat_pattern) and `**kwargs` (dictionary_splat_pattern)
+        // must be recognised param nodes so arity registers correctly and the
+        // variadic positions are seeded with caller taint.
+        assert!(
+            PARAM_CONFIG
+                .param_node_kinds
+                .contains(&"list_splat_pattern")
+        );
+        assert!(
+            PARAM_CONFIG
+                .param_node_kinds
+                .contains(&"dictionary_splat_pattern")
+        );
+    }
 
     #[test]
     fn lambda_classified_as_function() {

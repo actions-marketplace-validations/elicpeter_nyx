@@ -1,4 +1,8 @@
-#![allow(clippy::collapsible_if)]
+//! Predicate tracking for path-sensitive taint.
+//!
+//! Classifies if-conditions (`PredicateKind` / `classify_condition`) and narrows
+//! validation to specific targets, so branch outcomes can validate or contradict
+//! tainted values during the SSA taint solve.
 
 // ─── PredicateKind ───────────────────────────────────────────────────────────
 
@@ -50,6 +54,19 @@ pub enum PredicateKind {
     /// [`crate::labels::Cap::OPEN_REDIRECT`] only on the validated branch so
     /// non-redirect sinks downstream still fire on residual taint.
     HostAllowlistValidated,
+    /// C path-prefix confinement: `strncmp(x, prefix, strlen(prefix))` /
+    /// `strncmp(x, prefix, N)` (also `strncasecmp`).  `strncmp` returns 0 when
+    /// `x` begins with `prefix`, so the idiomatic guard
+    /// `if (strncmp(x, prefix, strlen(prefix))) reject;` rejects paths that do
+    /// **not** start with the fixed prefix — a directory-confinement check.
+    /// Inverted polarity like [`ShellMetaValidated`](Self::ShellMetaValidated):
+    /// the TRUE (non-zero) branch is the reject path, the FALSE (starts-with)
+    /// branch is confined.  Cap-aware: clears
+    /// [`crate::labels::Cap::FILE_IO`] only on the confined branch so
+    /// non-file sinks downstream still fire on residual taint.  Surfaced by
+    /// CVE-2020-5221 (uftpd), whose fix moved the check from the unresolved
+    /// `dir` onto the `realpath()`-resolved `rpath`.
+    PathPrefixConfined,
     /// Bounded-length rejection: `x.len() > N` / `x.length < N` with N >= 2.
     ///
     /// Commonly paired with `ShellMetaValidated` in OR-chain rejection
@@ -87,6 +104,10 @@ const SHELL_METACHARS: &[&str] = &[";", "|", "&", "`", "$", ">", "<", "\n", "\r"
 /// Returns `false` if the needle is a non-metachar literal or cannot be
 /// extracted, falls through to broader classification.
 fn is_shell_metachar_rejection(text: &str) -> bool {
+    if is_dash_prefix_rejection(text) {
+        return true;
+    }
+
     // Method-call form: `.contains(…)` / `.includes(…)` / `.include?(…)`
     for method in [".contains(", ".includes(", ".include?("] {
         if let Some(idx) = text.find(method) {
@@ -109,6 +130,18 @@ fn is_shell_metachar_rejection(text: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Detect the C/C++ argv-injection guard used before exec-family calls:
+/// `host[0] == '-'` means the true branch rejects an argv element that would
+/// be interpreted as an option by ssh/git/etc., while the false branch is
+/// safe for shell/argv execution.
+fn is_dash_prefix_rejection(text: &str) -> bool {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("[0]=='-'")
+        || compact.contains("[0]==\"-\"")
+        || compact.contains("'-'==")
+        || compact.contains("\"-\"==")
 }
 
 /// Extract the first string literal argument from a slice starting just after
@@ -210,6 +243,94 @@ fn is_metachar_regex_class(text: &str) -> bool {
 /// Negation prefixes (`!`, `not`) are NOT stripped, the caller's
 /// classification path handles those uniformly via the predicate
 /// polarity inversion machinery.
+/// Recognise a C prefix-containment guard and return the confined subject.
+///
+/// Matches `strncmp(subject, prefix, strlen(prefix))` / `strncmp(subject,
+/// prefix, <numeric>)` (and the `strncasecmp` variant), the canonical C
+/// idiom for "does `subject` begin with `prefix`".  The length argument must
+/// tie the comparison to the prefix (`strlen(prefix)` or a numeric literal),
+/// which is what distinguishes a genuine prefix check from an arbitrary
+/// `strncmp(a, b, n)` byte comparison.  `subject` must be a bare identifier so
+/// the caller can name-clear its taint.  Best-effort text analysis; scans for
+/// the call anywhere in the (possibly compound) condition text.
+///
+/// Returns `None` when the shape does not match, keeping the classifier out of
+/// this branch for unrelated `strncmp` uses.
+fn path_prefix_confinement_subject(text: &str) -> Option<String> {
+    for fname in ["strncmp(", "strncasecmp("] {
+        let Some(pos) = text.find(fname) else {
+            continue;
+        };
+        let args_part = &text[pos + fname.len()..];
+        let args = split_top_level_args(args_part);
+        if args.len() < 3 {
+            continue;
+        }
+        let subject = args[0].trim();
+        let prefix = args[1].trim();
+        let length = args[2].trim();
+
+        // The length must anchor the comparison to the prefix: `strlen(prefix)`
+        // (the uftpd form), or a bare numeric constant.  Reject `sizeof(x)` and
+        // arbitrary expressions so a plain `strncmp(a, b, n)` does not confine.
+        let expected_strlen = format!("strlen({prefix})");
+        let len_anchored = length == expected_strlen
+            || (!length.is_empty() && length.bytes().all(|b| b.is_ascii_digit()));
+        if !len_anchored {
+            continue;
+        }
+
+        if is_identifier(subject) {
+            return Some(subject.to_string());
+        }
+    }
+    None
+}
+
+/// Split the top-level comma-separated arguments of a call, starting from the
+/// substring immediately after its open paren.  Stops at the matching close
+/// paren, respects nested paren/bracket/brace depth, and skips quoted strings.
+fn split_top_level_args(args_part: &str) -> Vec<&str> {
+    let bytes = args_part.as_bytes();
+    let mut out = Vec::new();
+    let mut depth: usize = 1;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(args_part[start..i].trim());
+                    return out;
+                }
+            }
+            b',' if depth == 1 => {
+                out.push(args_part[start..i].trim());
+                start = i + 1;
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 fn is_leading_slash_check(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     // Method-call form: `.startswith("/")` covers JS/TS/Java (`startsWith`
@@ -584,6 +705,41 @@ pub(crate) fn to_snake_lower(s: &str) -> String {
     out
 }
 
+/// Negative-polarity validation predicate: a call whose callee name asserts
+/// the input is *bad* (`isInvalidUrl`, `is_invalid`, `isNotValid`,
+/// `not_valid`), so the **truthy** branch is the reject/early-return path and
+/// the **false** branch is the validated path.
+///
+/// [`classify_condition`] routes these to [`PredicateKind::ValidationCall`]
+/// via the broad `bare.contains("valid")` match (every `…invalid…` name
+/// contains the substring `valid`).  ValidationCall applies non-inverted
+/// polarity (truthy ⇒ validated), which lands the validation on the *reject*
+/// branch — exactly backwards.  Callers flip `effective_negated` when this
+/// returns true, reusing the same polarity-inversion path as `not in` /
+/// `!==`.  Motivated by CVE-2024-39954 (Apache EventMesh): the patched
+/// `if (isInvalidUrl(targetUrl)) { return false; }` guard validates
+/// `targetUrl` on the surviving (false) branch.
+///
+/// Language-agnostic: matches on the bare callee name after stripping
+/// receiver / namespace qualifiers and any leading `!` / `not`.
+pub fn is_negative_polarity_validation_callee(text: &str) -> bool {
+    if !text.contains('(') {
+        return false;
+    }
+    let trimmed = text.trim_start_matches(['(', '!', ' ', '\t']);
+    let trimmed = trimmed.strip_prefix("not ").unwrap_or(trimmed).trim();
+    let callee_part = trimmed.split('(').next().unwrap_or("");
+    let bare = callee_part
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(callee_part)
+        .trim();
+    let snake = to_snake_lower(bare);
+    // The callee classified as ValidationCall because it contains `valid`.
+    // The negative sense is precisely the `…invalid…` / `…not_valid…` form.
+    snake.contains("invalid") || snake.contains("not_valid") || snake.contains("notvalid")
+}
+
 /// Parse a leading non-negative integer literal (decimal only).
 fn parse_leading_uint(s: &str) -> Option<u64> {
     let mut n: u64 = 0;
@@ -597,6 +753,141 @@ fn parse_leading_uint(s: &str) -> Option<u64> {
         }
     }
     any.then_some(n)
+}
+
+/// Detect a substring-REJECTION idiom dressed up as a membership method:
+/// `x.includes("..")`, `x.contains("<script>")`, `x.indexOf("..")`, etc., where
+/// the needle is a **string literal**.
+///
+/// Genuine allowlist membership has the form `ALLOWED.includes(value)`, the
+/// argument is the variable under test and the TRUE branch proves membership.
+/// When the argument is a string literal, the receiver is the value under test
+/// and the call asks "does this user string contain a dangerous substring?",
+/// the TRUE branch is the dangerous/reject path, not a validated path.
+///
+/// Returning `true` keeps such conditions out of [`PredicateKind::AllowlistCheck`]
+/// (which marks every condition var validated on the TRUE branch with the wrong
+/// polarity). The shell-metachar form is handled earlier by
+/// [`is_shell_metachar_rejection`]; this covers the broader literal-needle case
+/// (`..`, `<script>`, etc.) that the shell-metachar carve-out deliberately
+/// excludes. Conservative: only fires when the first argument parses as a
+/// string literal, so `ALLOWED.includes(value)` (identifier arg) is untouched.
+fn is_literal_needle_membership(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for method in [
+        ".includes(",
+        ".include?(",
+        ".contains(",
+        ".indexof(",
+        ".has(",
+    ] {
+        if let Some(idx) = lower.find(method) {
+            let args_start = idx + method.len();
+            // Index into the original (case-preserving) text so quoted needle
+            // characters stay accurate; the byte offset matches because the
+            // method tokens are ASCII.
+            if extract_first_string_arg(&text[args_start..]).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect the *negated* `indexOf`/`search`/`find` membership idiom whose TRUE
+/// branch is the NOT-in-list (reject) path:
+///
+/// * `ALLOWED.indexOf(x) === -1` / `== -1` (JS/TS — not found)
+/// * `ALLOWED.indexOf(x) < 0` (not found)
+/// * `s.find(x) == -1` (Python `str.find` / C++ `std::string::find` use
+///   `npos`/`-1` for absent; `< 0` covers the common int form)
+///
+/// Genuine allowlist membership classifies as [`PredicateKind::AllowlistCheck`]
+/// whose generic mechanic marks the receiver/arg validated on the TRUE branch.
+/// That polarity is only correct for the *positive* form
+/// (`indexOf(x) !== -1` / `>= 0` — found ⇒ in list ⇒ validated). For the
+/// `=== -1` / `< 0` form the TRUE branch means NOT-in-list, so marking the var
+/// validated there is inverted: it suppresses a genuine finding on the
+/// reject-then-sink shape and an FP on the correctly-guarded `=== -1; return`
+/// shape. The polarity-inversion machinery in `apply_branch_predicates`
+/// (mod.rs) only flips for Python `not in` / TypeCheck `!=`, not for indexOf
+/// result comparisons, so we conservatively drop these to
+/// [`PredicateKind::Unknown`] — neither branch is over-validated and the sink
+/// finding survives. The positive `!== -1` / `>= 0` form is intentionally left
+/// to fall through to `AllowlistCheck`, where the existing polarity is correct.
+fn is_negated_indexof_membership(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    // Require an index-of / find-style search method whose result is being
+    // compared.  `.indexof(` covers JS/TS `indexOf` and Java `indexOf`;
+    // `.find(` / `.search(` cover Python/C++/JS string searches.
+    let has_index_search =
+        lower.contains(".indexof(") || lower.contains(".search(") || lower.contains(".find(");
+    if !has_index_search {
+        return false;
+    }
+    // Strip whitespace so spacing variants (`=== -1`, `===-1`, `< 0`) collapse
+    // to a single canonical form.
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    // Positive (found ⇒ in list) forms keep correct AllowlistCheck polarity —
+    // do NOT claim them here.
+    if compact.contains("!==-1")
+        || compact.contains("!=-1")
+        || compact.contains(">=0")
+        || compact.contains(">-1")
+    {
+        return false;
+    }
+    // Negated (not-found ⇒ reject) forms: inverted polarity, drop to Unknown.
+    compact.contains("===-1")
+        || compact.contains("==-1")
+        || compact.contains("<0")
+        || compact.contains("<=-1")
+}
+
+/// Value-first membership predicate free functions: `f(value, collection)`
+/// whose TRUE branch proves `value ∈ collection`.  Names are matched case- and
+/// underscore-insensitively (see [`membership_fn_leaf_normalised`]) so the PHP
+/// `in_array`, Go `InArray` / `stringInSlice`, and JS lodash `inArray`
+/// spellings all resolve to the same membership concept.  The existing
+/// `in_array(` / ` in ` / `.contains(` recognisers cover the underscore, `in`
+/// operator, and method spellings; this closes the camelCase free-function
+/// spelling.  Motivated by CVE-2026-21859 (Mailpit `tools.InArray(uri, links)`
+/// SSRF allowlist).
+const VALUE_FIRST_MEMBERSHIP_FNS: &[&str] = &["inarray", "stringinslice", "stringinlist"];
+
+/// If `text` is a bare call to a free function (`InArray(x, list)`,
+/// `!in_array($x, $y)`, `tools.InArray(x, list)`, `not stringInSlice(x, l)`),
+/// return the function's leaf name lowercased with underscores stripped.
+/// Returns `None` for method calls with a value receiver, operators, indexing,
+/// or non-call text, so only simple membership free functions are considered.
+fn membership_fn_leaf_normalised(text: &str) -> Option<String> {
+    let t = text.trim().trim_start_matches(['(', '!', ' ', '\t']);
+    let t = t.strip_prefix("not ").unwrap_or(t).trim();
+    let open = t.find('(')?;
+    let callee = t[..open].trim();
+    // Callee must be a plain identifier or a dotted / scoped path
+    // (`tools.InArray`, `pkg::in_array`) — reject anything with spaces,
+    // operators, or brackets so this never fires on comparisons or receiver
+    // method chains that happen to contain a paren.
+    if callee.is_empty()
+        || !callee
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':')
+    {
+        return None;
+    }
+    let leaf = callee.rsplit(['.', ':']).next().unwrap_or(callee);
+    if leaf.is_empty() || !leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(leaf.to_ascii_lowercase().replace('_', ""))
+}
+
+/// True when `text` is a call to a recognised value-first membership free
+/// function (see [`VALUE_FIRST_MEMBERSHIP_FNS`]).
+fn is_value_first_membership_fn(text: &str) -> bool {
+    membership_fn_leaf_normalised(text)
+        .is_some_and(|leaf| VALUE_FIRST_MEMBERSHIP_FNS.contains(&leaf.as_str()))
 }
 
 /// Classify a raw condition text into a [`PredicateKind`].
@@ -690,6 +981,45 @@ pub fn classify_condition(text: &str) -> PredicateKind {
         return PredicateKind::HostAllowlistValidated;
     }
 
+    // ── C path-prefix confinement ───────────────────────────────────────
+    //
+    // `strncmp(x, prefix, strlen(prefix))` guarding a reject branch confines
+    // `x` to a fixed directory prefix (uftpd CVE-2020-5221).  Matched here so
+    // the bare `strncmp(...)` call isn't captured by any later comparison /
+    // membership branch.
+    if path_prefix_confinement_subject(text).is_some() {
+        return PredicateKind::PathPrefixConfined;
+    }
+
+    // ── Substring-REJECTION with a literal needle (not an allowlist) ─────
+    //
+    // `x.includes("..")` / `x.contains("<script>")` / `x.indexOf("..")` test
+    // the *receiver* against a fixed literal — a rejection idiom whose TRUE
+    // branch is the dangerous path.  Classifying these as `AllowlistCheck`
+    // (below) would mark the receiver validated on the TRUE branch with the
+    // wrong polarity, silencing a genuine finding.  Drop to `Unknown` so
+    // neither branch is over-validated and the sink finding survives.
+    // (The shell-metachar form was already caught earlier; this covers the
+    // broader literal-needle case.)
+    if is_literal_needle_membership(text) {
+        return PredicateKind::Unknown;
+    }
+
+    // ── Negated indexOf/find membership (inverted polarity) ──────────────
+    //
+    // `ALLOWED.indexOf(x) === -1` / `< 0` means NOT-in-list, so the TRUE
+    // branch is the reject path.  Classifying as `AllowlistCheck` (below)
+    // would mark `x` validated on the TRUE branch with the wrong polarity —
+    // suppressing a genuine finding on `if (!FOUND) sink(x)` and producing an
+    // FP on the correctly-guarded `if (!FOUND) return; sink(x)` shape.  The
+    // polarity-inversion machinery does not cover indexOf result comparisons,
+    // so drop to `Unknown` and let neither branch over-validate.  The positive
+    // `!== -1` / `>= 0` form is excluded by `is_negated_indexof_membership`
+    // and still classifies as `AllowlistCheck` with correct polarity.
+    if is_negated_indexof_membership(text) {
+        return PredicateKind::Unknown;
+    }
+
     // ── Allowlist / membership checks ────────────────────────────────────
     if lower.contains(".includes(")
         || lower.contains(".include?(")
@@ -698,7 +1028,8 @@ pub fn classify_condition(text: &str) -> PredicateKind {
         || lower.contains(".has(")
         || lower.contains("in_array(")
         || lower.contains(" in ")
-        || (lower.contains('[') && !lower.contains('('))
+        || is_index_membership_check(text)
+        || is_value_first_membership_fn(text)
     {
         return PredicateKind::AllowlistCheck;
     }
@@ -889,12 +1220,20 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
 
     match kind {
         PredicateKind::ValidationCall | PredicateKind::SanitizerCall => {
-            if let Some(target) = extract_validation_target(text) {
-                (kind, Some(target))
-            } else if count_call_args(text).map(|n| n > 1).unwrap_or(false) {
-                (PredicateKind::Unknown, None)
-            } else {
-                (kind, None)
+            // A dotted target (`a.field`, `req.body.x`) is a member expression.
+            // `condition_vars` only ever contains bare identifier tokens
+            // (collect_idents pushes single identifiers), so a dotted target
+            // can never match and the consumer falls back to validating EVERY
+            // condition var, the exact over-validation the multi-arg Unknown
+            // guard was written to prevent.  Treat dotted extraction the same
+            // as a failed extraction so multi-arg validators degrade to
+            // Unknown instead of silently validating unrelated arguments.
+            match extract_validation_target(text) {
+                Some(target) if !target.contains('.') => (kind, Some(target)),
+                _ if count_call_args(text).map(|n| n > 1).unwrap_or(false) => {
+                    (PredicateKind::Unknown, None)
+                }
+                _ => (kind, None),
             }
         }
         PredicateKind::AllowlistCheck => {
@@ -923,6 +1262,14 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
             // Argument of the parse call: `new URL(x).host` → `x`,
             // `urlparse(x).netloc` → `x`.
             let target = extract_host_allowlist_target(text);
+            (kind, target)
+        }
+        PredicateKind::PathPrefixConfined => {
+            // Subject (arg 0) of `strncmp(x, prefix, strlen(prefix))`.  Scoping
+            // the FILE_IO clear to just the subject is what distinguishes the
+            // uftpd fix (`strncmp(rpath, …)`, confines the returned value) from
+            // the bug (`strncmp(dir, …)`, confines an unrelated local).
+            let target = path_prefix_confinement_subject(text);
             (kind, target)
         }
         PredicateKind::Comparison => {
@@ -1221,16 +1568,33 @@ fn extract_allowlist_target(text: &str) -> Option<String> {
         }
     }
 
+    // Value-first membership free function: `InArray(value, coll)` /
+    // `stringInSlice(value, list)` — the value under test is the first arg.
+    // Matches the camelCase / package-qualified spellings the `in_array(`
+    // branch above misses (CVE-2026-21859 Mailpit `tools.InArray(uri, links)`).
+    if is_value_first_membership_fn(trimmed) {
+        let t = trimmed.trim_start_matches(['(', '!', ' ', '\t']);
+        let t = t.strip_prefix("not ").unwrap_or(t).trim();
+        if let Some(open) = t.find('(') {
+            let args_part = &t[open + 1..];
+            if let Some(first_arg) = first_call_arg(args_part) {
+                let first_arg = first_arg.strip_prefix('$').unwrap_or(first_arg);
+                if !first_arg.is_empty() && is_identifier(first_arg) {
+                    return Some(first_arg.to_string());
+                }
+            }
+        }
+    }
+
     // Python `in` operator: `cmd in ALLOWED` / `cmd not in ALLOWED`
     if lower.contains(" in ") {
         // Find the leftmost ` in `, everything before it is the target expression
         // Handle `not in` by looking for ` not in ` first
         let target_part = if let Some(pos) = lower.find(" not in ") {
             &trimmed[..pos]
-        } else if let Some(pos) = lower.find(" in ") {
-            &trimmed[..pos]
         } else {
-            return None;
+            let pos = lower.find(" in ")?;
+            &trimmed[..pos]
         };
         let target = target_part.trim();
         let target = target.strip_prefix('!').unwrap_or(target).trim();
@@ -1254,6 +1618,40 @@ fn extract_allowlist_target(text: &str) -> Option<String> {
     }
 
     None
+}
+
+/// Detect map-membership style indexing such as `allowed[cmd]` without
+/// treating ordinary array indexing/comparisons (`buf[len - 1] == '\n'`) as
+/// allowlist validation.
+fn is_index_membership_check(text: &str) -> bool {
+    let mut trimmed = text.trim();
+    while let Some(inner) = trimmed
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        trimmed = inner.trim();
+    }
+    trimmed = trimmed.strip_prefix('!').unwrap_or(trimmed).trim();
+    if trimmed.contains('(') {
+        return false;
+    }
+    let Some(open) = trimmed.find('[') else {
+        return false;
+    };
+    let Some(close_rel) = trimmed[open + 1..].find(']') else {
+        return false;
+    };
+    let close = open + 1 + close_rel;
+    let base = trimmed[..open].trim();
+    let inner = trimmed[open + 1..close].trim();
+    let after = trimmed[close + 1..].trim();
+    is_identifier(base)
+        && is_identifier(inner)
+        && (after.is_empty()
+            || after.starts_with("==")
+            || after.starts_with("!=")
+            || after.starts_with("===")
+            || after.starts_with("!=="))
 }
 
 /// Extract the target variable from a type-check guard.
@@ -1651,6 +2049,47 @@ mod tests {
     }
 
     #[test]
+    fn target_multi_arg_dotted_first_arg_is_unknown() {
+        // `validate(a.field, limit)` extracts the dotted target `a.field`,
+        // which can never match a bare-identifier condition var, so the
+        // consumer would fall back to validating EVERY condition var
+        // (including `limit`, which the validator never inspected).  A dotted
+        // multi-arg target must degrade to Unknown, exactly like a failed
+        // extraction, so no unrelated argument is wrongly validated.
+        let (kind, target) = classify_condition_with_target("validate(a.field, limit)");
+        assert_eq!(kind, PredicateKind::Unknown);
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn target_multi_arg_dotted_receiver_is_unknown() {
+        // `req.session.verify(sig, opts)` resolves to the dotted receiver
+        // `req.session`; same non-matching-target hazard on a multi-arg call.
+        let (kind, target) = classify_condition_with_target("req.session.verify(sig, opts)");
+        assert_eq!(kind, PredicateKind::Unknown);
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn target_single_arg_dotted_preserves_kind_no_dotted_target() {
+        // Single-arg dotted-receiver validator: over-validation of all
+        // condition vars is pre-existing/intentional for single-arg calls, but
+        // the returned target must NOT be a dotted member expression (which
+        // can never match condition_vars).  Preserve the kind with None.
+        let (kind, target) = classify_condition_with_target("req.session.verify(sig)");
+        assert_eq!(kind, PredicateKind::ValidationCall);
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn target_bare_identifier_still_extracted() {
+        // Regression guard: a bare-identifier multi-arg target still narrows.
+        let (kind, target) = classify_condition_with_target("validate(x, limit)");
+        assert_eq!(kind, PredicateKind::ValidationCall);
+        assert_eq!(target.as_deref(), Some("x"));
+    }
+
+    #[test]
     fn count_call_args_basic() {
         assert_eq!(super::count_call_args("f(a, b, c)"), Some(3));
         assert_eq!(super::count_call_args("f(a)"), Some(1));
@@ -1699,6 +2138,14 @@ mod tests {
             classify_condition("allowed[cmd]"),
             PredicateKind::AllowlistCheck
         );
+        assert_eq!(
+            classify_condition("!allowed[cmd]"),
+            PredicateKind::AllowlistCheck
+        );
+        assert_eq!(
+            classify_condition("(!allowed[cmd])"),
+            PredicateKind::AllowlistCheck
+        );
     }
 
     #[test]
@@ -1714,6 +2161,109 @@ mod tests {
         assert_eq!(
             classify_condition("allowedSet.has(key)"),
             PredicateKind::AllowlistCheck
+        );
+    }
+
+    // ── Literal-needle substring rejection is NOT an allowlist ─────────
+    //
+    // `x.includes("..")` / `x.contains("<script>")` test the receiver
+    // against a literal needle (a rejection idiom whose TRUE branch is the
+    // dangerous path), so they must NOT classify as AllowlistCheck (which
+    // would mark `x` validated on the TRUE branch with inverted polarity and
+    // silence the finding).  They drop to Unknown so neither branch is
+    // over-validated.
+    #[test]
+    fn classify_literal_needle_dotdot_not_allowlist() {
+        assert_eq!(
+            classify_condition("p.includes(\"..\")"),
+            PredicateKind::Unknown
+        );
+        assert_eq!(
+            classify_condition("p.contains(\"..\")"),
+            PredicateKind::Unknown
+        );
+    }
+
+    #[test]
+    fn classify_literal_needle_html_not_allowlist() {
+        assert_eq!(
+            classify_condition("input.includes(\"<script>\")"),
+            PredicateKind::Unknown
+        );
+    }
+
+    #[test]
+    fn classify_literal_needle_indexof_not_allowlist() {
+        assert_eq!(
+            classify_condition("path.indexOf(\"..\")"),
+            PredicateKind::Unknown
+        );
+    }
+
+    // ── Negated indexOf membership has inverted polarity ──────────────
+    //
+    // `ALLOWED.indexOf(x) === -1` / `< 0` means NOT-in-list, so the TRUE
+    // branch is the reject path.  Must NOT classify as AllowlistCheck (which
+    // would mark `x` validated on the TRUE branch with inverted polarity,
+    // silencing a real reject-then-sink finding and producing an FP on the
+    // correctly-guarded `=== -1; return; sink` shape).  Drop to Unknown.
+    #[test]
+    fn classify_negated_indexof_eq_minus_one_not_allowlist() {
+        assert_eq!(
+            classify_condition("ALLOWED.indexOf(cmd) === -1"),
+            PredicateKind::Unknown
+        );
+        assert_eq!(
+            classify_condition("ALLOWED.indexOf(cmd) == -1"),
+            PredicateKind::Unknown
+        );
+    }
+
+    #[test]
+    fn classify_negated_indexof_lt_zero_not_allowlist() {
+        assert_eq!(
+            classify_condition("allowed.indexOf(x) < 0"),
+            PredicateKind::Unknown
+        );
+    }
+
+    #[test]
+    fn classify_positive_indexof_membership_stays_allowlist() {
+        // `!== -1` / `>= 0` mean found ⇒ in list ⇒ TRUE branch is validated.
+        // The existing AllowlistCheck polarity is correct here, so these must
+        // remain AllowlistCheck (NOT dropped to Unknown).
+        assert_eq!(
+            classify_condition("ALLOWED.indexOf(cmd) !== -1"),
+            PredicateKind::AllowlistCheck
+        );
+        assert_eq!(
+            classify_condition("ALLOWED.indexOf(cmd) >= 0"),
+            PredicateKind::AllowlistCheck
+        );
+    }
+
+    #[test]
+    fn classify_genuine_allowlist_identifier_arg_unchanged() {
+        // Identifier argument (the value under test) is a real membership
+        // check and must remain AllowlistCheck.
+        assert_eq!(
+            classify_condition("ALLOWED.includes(cmd)"),
+            PredicateKind::AllowlistCheck
+        );
+        assert_eq!(
+            classify_condition("whitelist.contains(value)"),
+            PredicateKind::AllowlistCheck
+        );
+    }
+
+    #[test]
+    fn classify_literal_needle_shell_metachar_still_inverted() {
+        // A shell-metachar literal needle is caught by the earlier
+        // shell-metachar branch (inverted-polarity SHELL_ESCAPE clear) and
+        // must NOT be swallowed by the literal-needle carve-out.
+        assert_eq!(
+            classify_condition("cmd.includes(\";\")"),
+            PredicateKind::ShellMetaValidated
         );
     }
 
@@ -1741,6 +2291,43 @@ mod tests {
         let (kind, target) = classify_condition_with_target("(!in_array($cmd, $allowed))");
         assert_eq!(kind, PredicateKind::AllowlistCheck);
         assert_eq!(target.as_deref(), Some("cmd"));
+    }
+
+    #[test]
+    fn classify_value_first_membership_camelcase_in_array() {
+        // CVE-2026-21859: Mailpit's SSRF fix guards with `tools.InArray(uri,
+        // links)`.  The camelCase spelling lowercases to `inarray(` which the
+        // PHP-style `in_array(` (underscore) recogniser misses; the value-first
+        // membership-fn recogniser must classify it as an AllowlistCheck and
+        // extract the value under test (`uri`, arg 0).
+        let (kind, target) = classify_condition_with_target("!InArray(uri, links)");
+        assert_eq!(kind, PredicateKind::AllowlistCheck);
+        assert_eq!(target.as_deref(), Some("uri"));
+    }
+
+    #[test]
+    fn classify_value_first_membership_package_qualified_and_go_idioms() {
+        // Package-qualified callee (`tools.InArray`) resolves on the leaf name.
+        let (k1, t1) = classify_condition_with_target("!tools.InArray(uri, links)");
+        assert_eq!(k1, PredicateKind::AllowlistCheck);
+        assert_eq!(t1.as_deref(), Some("uri"));
+        // Common Go membership idiom `stringInSlice(value, list)`.
+        let (k2, t2) = classify_condition_with_target("!stringInSlice(host, allowed)");
+        assert_eq!(k2, PredicateKind::AllowlistCheck);
+        assert_eq!(t2.as_deref(), Some("host"));
+    }
+
+    #[test]
+    fn value_first_membership_does_not_capture_unrelated_calls() {
+        // `.contains(` is handled by the dedicated method branch, not the
+        // value-first free-function recogniser (its leaf isn't in the set).
+        assert!(!is_value_first_membership_fn("arr.contains(x)"));
+        // An unrelated free function must not classify as membership.
+        assert!(!is_value_first_membership_fn("compute(a, b)"));
+        // A plain comparison is not a membership call.
+        assert!(!is_value_first_membership_fn("x == y"));
+        // Indexing is not a free-function call.
+        assert!(!is_value_first_membership_fn("allowed[cmd]"));
     }
 
     // ── TypeCheck classification ──────────────────────────────────────
@@ -1823,6 +2410,10 @@ mod tests {
     #[test]
     fn target_allowlist_map_lookup() {
         let (kind, target) = classify_condition_with_target("allowed[cmd]");
+        assert_eq!(kind, PredicateKind::AllowlistCheck);
+        assert_eq!(target.as_deref(), Some("cmd"));
+
+        let (kind, target) = classify_condition_with_target("!allowed[cmd]");
         assert_eq!(kind, PredicateKind::AllowlistCheck);
         assert_eq!(target.as_deref(), Some("cmd"));
     }
@@ -1989,20 +2580,41 @@ mod tests {
     }
 
     #[test]
-    fn classify_non_metachar_contains_stays_allowlist() {
+    fn classify_dash_prefix_rejection_for_argv_injection() {
+        assert_eq!(
+            classify_condition("ssh_host[0] == '-'"),
+            PredicateKind::ShellMetaValidated
+        );
+        assert_eq!(
+            classify_condition("\"-\" == argv0[0]"),
+            PredicateKind::ShellMetaValidated
+        );
+    }
+
+    #[test]
+    fn classify_non_metachar_contains_is_unknown_not_allowlist() {
         // `x.contains("foo")` must NOT be credited as a shell-metachar
-        // rejection.  It falls back to the existing AllowlistCheck behavior.
+        // rejection, AND must NOT be classified as `AllowlistCheck`: the
+        // argument is a string literal, so this is a substring presence/
+        // rejection test on the receiver, not membership of the receiver in a
+        // collection.  Classifying it as AllowlistCheck would mark the
+        // receiver validated on the TRUE branch with inverted polarity and
+        // silence a genuine finding (e.g. `if (path.contains("..")) sink(path)`).
+        // The classifier degrades to Unknown so neither branch is
+        // over-validated.  (guards.rs already excluded these from structural
+        // `Cap::all()` dominator guards via the missing allowlist target, so
+        // cfg-unguarded-sink suppression is unaffected by this change.)
         assert_eq!(
             classify_condition("input.contains(\"foo\")"),
-            PredicateKind::AllowlistCheck
+            PredicateKind::Unknown
         );
         assert_eq!(
             classify_condition("path.contains(\"..\")"),
-            PredicateKind::AllowlistCheck
+            PredicateKind::Unknown
         );
         assert_eq!(
             classify_condition("name.contains(\"admin\")"),
-            PredicateKind::AllowlistCheck
+            PredicateKind::Unknown
         );
     }
 
@@ -2017,6 +2629,14 @@ mod tests {
         assert_eq!(
             classify_condition("cmd not in ALLOWED"),
             PredicateKind::AllowlistCheck
+        );
+    }
+
+    #[test]
+    fn classify_indexed_char_comparison_as_comparison() {
+        assert_eq!(
+            classify_condition("len && url_buf[len - 1] == '\\n'"),
+            PredicateKind::Comparison
         );
     }
 
@@ -2286,6 +2906,78 @@ mod ghsa_h8cj_hpmg_636v_tests {
         assert!(
             kind != PredicateKind::ValidationCall,
             "no regex marker should not trigger validation"
+        );
+    }
+
+    #[test]
+    fn negative_polarity_validation_callee_recognised() {
+        // CVE-2024-39954: `isInvalidUrl(targetUrl)` classifies as ValidationCall
+        // (it contains the substring `valid`) but its truthy branch is the
+        // reject path, so polarity must be flipped.
+        assert!(is_negative_polarity_validation_callee(
+            "isInvalidUrl(targetUrl)"
+        ));
+        assert!(is_negative_polarity_validation_callee("is_invalid(url)"));
+        assert!(is_negative_polarity_validation_callee("isNotValid(x)"));
+        assert!(is_negative_polarity_validation_callee(
+            "checker.isInvalidHost(h)"
+        ));
+        assert!(is_negative_polarity_validation_callee("!isInvalidUrl(u)"));
+    }
+
+    #[test]
+    fn positive_validation_callees_are_not_negative_polarity() {
+        // Precision guard: ordinary positive validators must NOT be flipped.
+        assert!(!is_negative_polarity_validation_callee(
+            "isValidUrl(targetUrl)"
+        ));
+        assert!(!is_negative_polarity_validation_callee("validate(x)"));
+        assert!(!is_negative_polarity_validation_callee("isSafe(x)"));
+        assert!(!is_negative_polarity_validation_callee(
+            "URL_VALIDATOR.isValid(url)"
+        ));
+        // No call → not a validation callee at all.
+        assert!(!is_negative_polarity_validation_callee("x == null"));
+    }
+
+    // ── C path-prefix confinement (uftpd CVE-2020-5221) ──────────────────
+
+    #[test]
+    fn strncmp_prefix_check_is_path_prefix_confined() {
+        // `strncmp(x, prefix, strlen(prefix))` → PathPrefixConfined, subject x.
+        let (kind, target) = classify_condition_with_target("strncmp(rpath, home, strlen(home))");
+        assert_eq!(kind, PredicateKind::PathPrefixConfined);
+        assert_eq!(target.as_deref(), Some("rpath"));
+
+        // strncasecmp variant + numeric length constant.
+        assert_eq!(
+            classify_condition("strncasecmp(p, \"/srv\", 4)"),
+            PredicateKind::PathPrefixConfined
+        );
+
+        // The subject scoping is what distinguishes the uftpd bug from the fix:
+        // the bug checks `dir` (an unrelated local) while returning `rpath`.
+        let (_, bug_target) = classify_condition_with_target("strncmp(dir, home, strlen(home))");
+        assert_eq!(bug_target.as_deref(), Some("dir"));
+    }
+
+    #[test]
+    fn strncmp_without_prefix_length_is_not_confinement() {
+        // A plain byte comparison whose length is not tied to the prefix must
+        // NOT be treated as a prefix confinement (would over-suppress).
+        assert_ne!(
+            classify_condition("strncmp(a, b, n)"),
+            PredicateKind::PathPrefixConfined
+        );
+        // `strlen` of a *different* operand does not anchor the prefix.
+        assert_ne!(
+            classify_condition("strncmp(a, b, strlen(c))"),
+            PredicateKind::PathPrefixConfined
+        );
+        // A non-identifier subject (member/index expression) is not extracted.
+        assert_eq!(
+            classify_condition_with_target("strncmp(buf[0], home, strlen(home))").1,
+            None
         );
     }
 }

@@ -254,6 +254,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -325,6 +326,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -479,11 +481,9 @@ mod tests {
         let n1 = NodeIndex::new(1);
         let n2 = NodeIndex::new(2);
 
-        // Push n0
         assert!(in_wl.insert(n0));
         wl.push_back(n0);
 
-        // Push n1
         assert!(in_wl.insert(n1));
         wl.push_back(n1);
 
@@ -492,7 +492,6 @@ mod tests {
         // wl still has only 2 entries
         assert_eq!(wl.len(), 2);
 
-        // Pop n0
         let popped = wl.pop_front().unwrap();
         in_wl.remove(&popped);
         assert_eq!(popped, n0);
@@ -503,7 +502,6 @@ mod tests {
         assert!(in_wl.insert(n0));
         wl.push_back(n0);
 
-        // Push n2
         assert!(in_wl.insert(n2));
         wl.push_back(n2);
 
@@ -547,6 +545,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -586,6 +585,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -619,6 +619,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -662,6 +663,7 @@ mod tests {
             interner: &interner,
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());

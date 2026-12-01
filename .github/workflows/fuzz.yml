@@ -30,7 +30,7 @@ jobs:
       matrix:
         target: [scan_bytes, extract_summaries, cross_file_taint]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.0.2
 
       # cargo-fuzz needs nightly for the libFuzzer codegen flags.
       - uses: actions-rust-lang/setup-rust-toolchain@v1

@@ -1,16 +1,42 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`ENV`), one rule set per environment source policy
+/// (`EnvSourcePolicy`).  The registry puts the active set in front of
+/// [`RULES`].  Under the operator policy only the `ENV` constant is the
+/// environment: lowercase `env` is the Rack request hash (`env["PATH_INFO"]`,
+/// `request.env`), request data.  `gets` is a source under both.
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["ENV", "gets"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
+    }],
+    operator: &[
+        LabelRule {
+            matchers: &["ENV"],
+            label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+            case_sensitive: true,
+        },
+        LabelRule {
+            matchers: &["env"],
+            label: DataLabel::Source(Cap::all()),
+            case_sensitive: true,
+        },
+        LabelRule {
+            matchers: &["gets"],
+            label: DataLabel::Source(Cap::all()),
+            case_sensitive: false,
+        },
+    ],
+};
+
+pub static RULES: &[LabelRule] = &[
+    // ─────────── Sources ───────────
     LabelRule {
         matchers: &["params"],
         label: DataLabel::Source(Cap::all()),
@@ -58,8 +84,23 @@ pub static RULES: &[LabelRule] = &[
         case_sensitive: false,
     },
     LabelRule {
-        matchers: &["Shellwords.escape", "Shellwords.shellescape"],
+        matchers: &[
+            "Shellwords.escape",
+            "Shellwords.shellescape",
+            "Shellwords.join",
+            "Shellwords.shelljoin",
+            // The `String#shellescape` / `Array#shelljoin` core extensions
+            // from `require 'shellwords'`: `src.shellescape`.
+            "shellescape",
+            "shelljoin",
+        ],
         label: DataLabel::Sanitizer(Cap::SHELL_ESCAPE),
+        case_sensitive: false,
+    },
+    // `File.basename` keeps only the final component.
+    LabelRule {
+        matchers: &["File.basename"],
+        label: DataLabel::Sanitizer(Cap::FILE_IO),
         case_sensitive: false,
     },
     // Type coercion sanitizers
@@ -71,6 +112,23 @@ pub static RULES: &[LabelRule] = &[
     // ActiveRecord SQL sanitizers
     LabelRule {
         matchers: &["sanitize_sql", "sanitize_sql_array"],
+        label: DataLabel::Sanitizer(Cap::SQL_QUERY),
+        case_sensitive: false,
+    },
+    // The adapter's own quoting.  The callee text keeps the `connection`
+    // segment of `ActiveRecord::Base.connection.quote(x)`, so these anchor on
+    // it and a bare `quote` on an unrelated receiver does not match.
+    LabelRule {
+        matchers: &[
+            "connection.quote",
+            "connection.quote_string",
+            "connection.quote_table_name",
+            "connection.quote_column_name",
+            "lease_connection.quote",
+            "lease_connection.quote_string",
+            "lease_connection.quote_table_name",
+            "lease_connection.quote_column_name",
+        ],
         label: DataLabel::Sanitizer(Cap::SQL_QUERY),
         case_sensitive: false,
     },
@@ -105,6 +163,33 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::SHELL_ESCAPE),
         case_sensitive: false,
     },
+    #[cfg(not(feature = "dynamic"))]
+    // Process-spawning calls that take their command the way `Kernel#system`
+    // does: a single string runs through `/bin/sh`.  Their shell-free argv
+    // forms (an array command, or a fixed non-shell program followed by more
+    // words) get a same-node sanitizer in `cfg::push_node`, see
+    // `spawn_call_is_argv_form`.  `IO.popen(cmd)` with a String was the
+    // CVE-2023-28102 sink (discordrb voice encoder).
+    LabelRule {
+        matchers: &[
+            "IO.popen",
+            "=spawn",
+            "Kernel.system",
+            "Kernel.exec",
+            "Kernel.spawn",
+            "Process.spawn",
+            "Process.exec",
+            "PTY.spawn",
+            "Open3.popen3",
+            "Open3.popen2",
+            "Open3.popen2e",
+            "Open3.capture2",
+            "Open3.capture2e",
+            "Open3.capture3",
+        ],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: true,
+    },
     // Backtick shell execution: tree-sitter-ruby represents `` `cmd` `` as a
     // `subshell` node with no callee field. push_node normalises the synthetic
     // callee name to "subshell" and extract_arg_uses lifts interpolation
@@ -135,6 +220,8 @@ pub static RULES: &[LabelRule] = &[
             // disclosure / glob-injection vector.
             "File.write",
             "IO.write",
+            "File.binwrite",
+            "IO.binwrite",
             "Pathname.new",
             "Dir.entries",
             "Dir.glob",
@@ -265,6 +352,7 @@ pub static RULES: &[LabelRule] = &[
         matchers: &[
             "find_by_sql",
             "connection.execute",
+            "lease_connection.execute",
             "select_all",
             "exec_query",
             "select_value",
@@ -303,6 +391,7 @@ pub static RULES: &[LabelRule] = &[
     LabelRule {
         matchers: &[
             "DatabaseConnection.exec",
+            "DatabaseConnection.execute",
             "DatabaseConnection.async_exec",
             "DatabaseConnection.exec_query",
             "DatabaseConnection.query",
@@ -331,6 +420,16 @@ pub static RULES: &[LabelRule] = &[
     LabelRule {
         matchers: &["redirect"],
         label: DataLabel::Sink(Cap::OPEN_REDIRECT),
+        case_sensitive: true,
+    },
+    // Named route helpers (`things_path(page: 1)`) are bare calls that build a
+    // host-relative path with escaped segments, so redirecting to one cannot
+    // leave the site.  Calls with a receiver or namespace never match.
+    // `_url` helpers are excluded: they accept `host:`.  A project function
+    // of the same name resolves through its summary first and wins.
+    LabelRule {
+        matchers: &["~_path"],
+        label: DataLabel::Sanitizer(Cap::OPEN_REDIRECT),
         case_sensitive: true,
     },
     LabelRule {
@@ -550,6 +649,14 @@ pub static GATED_SINKS: &[SinkGate] = &[
         dangerous_kwargs: &[],
         activation: GateActivation::ValueMatch,
     },
+    // ── File-writing path positions ──────────────────────────────────────
+    //
+    // `File.write(path, data, mode: 'a')` and friends: only the path is a
+    // traversal vector.  The data and the options hash are not.
+    SinkGate::payload_positions("File.write", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("IO.write", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("File.binwrite", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("IO.binwrite", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
 ];
 
 pub static KINDS: Map<&'static str, Kind> = phf_map! {
@@ -581,7 +688,9 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "begin"                 => Kind::Try,
     "rescue"                => Kind::Block,
     "ensure"                => Kind::Block,
-    "case"                  => Kind::Block,
+    // `case`/`when`/`else` lowers through `build_switch`; `case ... in`
+    // pattern matching is a separate `case_match` node.
+    "case"                  => Kind::Switch,
     "when"                  => Kind::Block,
     "class"                 => Kind::Block,
     "module"                => Kind::Block,
@@ -593,8 +702,9 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "assignment"            => Kind::Assignment,
     // Ruby augmented assignment (`x ||= y`, `x += y`, `x <<= y`, …).  Shares
     // the `left`/`right` fields with `assignment`; modelling it as an
-    // Assignment makes the LHS depend on the RHS for taint/type purposes
-    // (sound: `x op= y` always reads `y` into `x`).  Covers the memoised-
+    // Assignment makes the LHS depend on the RHS for taint/type purposes.
+    // `x op= y` reads both `x` and `y`, so `def_use` also lists the target
+    // as a use (see `cfg::rmw_assignment`).  Covers the memoised-
     // connection idiom `@@conn ||= PG::Connection.new(...)` (CVE-2026-42087).
     "operator_assignment"   => Kind::Assignment,
     "method"                => Kind::Function,
@@ -613,7 +723,11 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
 
 pub static PARAM_CONFIG: ParamConfig = ParamConfig {
     params_field: "parameters",
-    param_node_kinds: &["identifier"],
+    // `optional_parameter` is `a = 1` and `keyword_parameter` is `a:` / `a: 1`.
+    // Splat (`*a`, `**o`) and block (`&b`) parameters are not counted: they
+    // bind a variable number of arguments or a block, so no single call-site
+    // argument maps to them.
+    param_node_kinds: &["identifier", "optional_parameter", "keyword_parameter"],
     self_param_kinds: &[],
     ident_fields: &["name"],
 };
@@ -766,5 +880,267 @@ mod kinds_tests {
         // it must be a Block so multi-statement bodies are walked instead of
         // collapsing into one leaf Seq node and losing intra-body taint flow.
         assert_eq!(KINDS.get("block_body"), Some(&Kind::Block));
+    }
+}
+
+#[cfg(test)]
+mod file_write_tests {
+    use crate::labels::{Cap, DataLabel, classify_all, classify_gated_sink};
+
+    #[test]
+    fn file_write_sinks_check_the_path_only() {
+        for callee in ["File.write", "IO.write", "File.binwrite", "IO.binwrite"] {
+            assert!(
+                classify_all("ruby", callee, None).contains(&DataLabel::Sink(Cap::FILE_IO)),
+                "{callee}"
+            );
+            let gates = classify_gated_sink("ruby", callee, |_| None, |_| None, |_| false);
+            let gate = gates
+                .iter()
+                .find(|g| g.label == DataLabel::Sink(Cap::FILE_IO))
+                .unwrap_or_else(|| panic!("{callee} gate"));
+            assert_eq!(gate.payload_args, &[0], "{callee}");
+        }
+    }
+}
+
+/// True when a Ruby `system` / `exec` call is a shell-free argv form: two or
+/// more command words whose program is a fixed string that is not itself a
+/// shell, interpreter or wrapper (`system("git", "log", path)`).  Ruby then
+/// execs the program directly, so metacharacters in the later words are inert.
+///
+/// It is not shell-free when the program is dynamic (`system(cmd, "x")` runs
+/// whatever `cmd` names) or when it is `sh`, `bash`, `cmd.exe`, `ruby`, `env`
+/// and the like, whose arguments are run as code (`system("sh", "-c", c)`).
+/// A leading environment hash, trailing option pairs (`chdir: dir`), a block
+/// argument and comments are not command words.  A splat makes the word count
+/// unknown, so it is never argv form.
+pub fn kernel_exec_is_argv_form(call: tree_sitter::Node, code: &[u8]) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut words: Vec<tree_sitter::Node> = Vec::new();
+    for (i, child) in args.named_children(&mut cursor).enumerate() {
+        match child.kind() {
+            "splat_argument" | "hash_splat_argument" => return false,
+            "pair" | "block_argument" | "comment" => {}
+            "hash" if i == 0 => {}
+            _ => words.push(child),
+        }
+    }
+    if words.len() < 2 {
+        return false;
+    }
+    match plain_string_value(words[0], code) {
+        Some(program) => !super::is_command_runner_program(&program),
+        None => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Callees that run a command with `Kernel#system` argument rules, as the
+/// CFG spells them.  `IO.popen` is separate: its later arguments are a mode
+/// and options, never command words.
+const SYSTEM_LIKE_SPAWNERS: &[&str] = &[
+    "system",
+    "exec",
+    "spawn",
+    "Kernel.system",
+    "Kernel.exec",
+    "Kernel.spawn",
+    "Process.spawn",
+    "Process.exec",
+    "PTY.spawn",
+    "Open3.popen3",
+    "Open3.popen2",
+    "Open3.popen2e",
+    "Open3.capture2",
+    "Open3.capture2e",
+    "Open3.capture3",
+];
+
+#[cfg(not(feature = "dynamic"))]
+/// True when a Ruby process-spawning call (`callee` as the CFG spells it)
+/// cannot run caller data as shell code: a shell-free argv form, or a
+/// command made only of plain string literals.
+///
+/// The command words are the arguments after an optional environment hash,
+/// minus option pairs, a block argument and comments; `IO.popen` has one
+/// command word (its later arguments are a mode and options).  An array
+/// command (`IO.popen(["git", "log", x])`, `spawn(["ls", "ls"], x)`) is argv
+/// form unless its program is a shell, interpreter or wrapper, or is not a
+/// fixed string.  The `system`-like spawners also take the multi-word form
+/// [`kernel_exec_is_argv_form`] describes.  The environment hash and options
+/// never reach the shell, so a literal command
+/// (`Open3.popen2e({ "PORT" => port }, "node index.js")`) is safe whatever
+/// they hold.  Any other callee is `false`.
+pub fn spawn_call_is_argv_form(callee: &str, call: tree_sitter::Node, code: &[u8]) -> bool {
+    let popen = callee == "IO.popen";
+    if !popen && !SYSTEM_LIKE_SPAWNERS.contains(&callee) {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut words: Vec<tree_sitter::Node> = Vec::new();
+    let mut spread = false;
+    for (i, child) in args.named_children(&mut cursor).enumerate() {
+        match child.kind() {
+            // Spread words after a first word: see the program check below.
+            "splat_argument" if !words.is_empty() && !popen => spread = true,
+            "splat_argument" | "hash_splat_argument" => return false,
+            "pair" | "block_argument" | "comment" => {}
+            "hash" if i == 0 => {}
+            _ => words.push(child),
+        }
+    }
+    let Some(&command) = words.first() else {
+        return false;
+    };
+    // `capture2e("pdfunite", *paths, out)`: any spread word makes the call
+    // exec the program directly, and an empty spread leaves the bare program
+    // name, which holds nothing a shell would interpret.
+    if spread {
+        return plain_string_value(command, code).is_some_and(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+')
+                })
+                && !super::is_command_runner_program(&p)
+        });
+    }
+    if command.kind() == "array" {
+        return array_command_is_fixed_program(command, code);
+    }
+    let literal_words = if popen { &words[..1] } else { &words[..] };
+    if literal_words
+        .iter()
+        .all(|w| plain_string_value(*w, code).is_some())
+    {
+        return true;
+    }
+    !popen && kernel_exec_is_argv_form(call, code)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// An argv array whose program (first element, or the first element of a
+/// leading `[program, argv0]` pair) is a fixed string that is not a shell,
+/// interpreter or wrapper.  `IO.popen` also allows a leading env hash inside
+/// the array.
+fn array_command_is_fixed_program(array: tree_sitter::Node, code: &[u8]) -> bool {
+    let mut cursor = array.walk();
+    let mut program = array
+        .named_children(&mut cursor)
+        .find(|c| !matches!(c.kind(), "hash" | "comment"));
+    if let Some(pair) = program
+        && pair.kind() == "array"
+    {
+        let mut inner = pair.walk();
+        program = pair.named_children(&mut inner).next();
+    }
+    match program.and_then(|p| plain_string_value(p, code)) {
+        Some(program) => !super::is_command_runner_program(&program),
+        None => false,
+    }
+}
+
+/// Value of a Ruby string literal with no interpolation, `None` otherwise.
+fn plain_string_value(node: tree_sitter::Node, code: &[u8]) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    if node
+        .named_children(&mut cursor)
+        .any(|c| !matches!(c.kind(), "string_content" | "escape_sequence"))
+    {
+        return None;
+    }
+    let raw = node.utf8_text(code).ok()?;
+    let body = raw.get(1..raw.len().checked_sub(1)?)?;
+    Some(body.to_string())
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[cfg(test)]
+mod spawn_shape_tests {
+    use super::spawn_call_is_argv_form;
+
+    /// Callee text as the CFG spells it, plus whether the first call in
+    /// `src` cannot run caller data as shell code.
+    fn shell_safe(callee: &str, src: &str) -> bool {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_ruby::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        fn first_call(n: tree_sitter::Node) -> Option<tree_sitter::Node> {
+            if n.kind() == "call" {
+                return Some(n);
+            }
+            let mut c = n.walk();
+            n.named_children(&mut c).find_map(first_call)
+        }
+        let call = first_call(tree.root_node()).expect("call");
+        spawn_call_is_argv_form(callee, call, src.as_bytes())
+    }
+
+    #[test]
+    fn popen_string_command_runs_a_shell() {
+        assert!(!shell_safe("IO.popen", "IO.popen(\"ffmpeg -i #{f}\")"));
+        assert!(!shell_safe("IO.popen", "IO.popen(cmd, 'r')"));
+        assert!(!shell_safe("IO.popen", "IO.popen({ 'A' => a }, cmd)"));
+    }
+
+    #[test]
+    fn popen_array_and_literal_commands_are_shell_free() {
+        assert!(shell_safe("IO.popen", "IO.popen(['ffmpeg', '-i', f])"));
+        assert!(shell_safe(
+            "IO.popen",
+            "IO.popen({ 'A' => a }, ['git', 'log', r])"
+        ));
+        assert!(shell_safe("IO.popen", "IO.popen('uptime', 'r')"));
+        // A shell or a dynamic program in the array still runs data as code.
+        assert!(!shell_safe("IO.popen", "IO.popen(['sh', '-c', c])"));
+        assert!(!shell_safe("IO.popen", "IO.popen([prog, '-v'])"));
+    }
+
+    #[test]
+    fn system_like_spawners_follow_kernel_system() {
+        assert!(!shell_safe(
+            "Open3.capture2",
+            "Open3.capture2(\"convert #{f} out.png\")"
+        ));
+        assert!(shell_safe(
+            "Open3.capture2",
+            "Open3.capture2('convert', f, 'out.png')"
+        ));
+        assert!(!shell_safe(
+            "Open3.capture2",
+            "Open3.capture2('bash', '-c', c)"
+        ));
+        assert!(shell_safe("spawn", "spawn('git', 'log', r, chdir: d)"));
+        assert!(!shell_safe("Process.spawn", "Process.spawn(cmd)"));
+        assert!(!shell_safe("Process.spawn", "Process.spawn(*args)"));
+        // A spread after a fixed program word: argv form, or the bare program.
+        assert!(shell_safe(
+            "Open3.capture2e",
+            "Open3.capture2e('pdfunite', *files.map(&:path), out.path)"
+        ));
+        assert!(!shell_safe("Open3.capture3", "Open3.capture3(cmd, *args)"));
+        assert!(!shell_safe("system", "system('sh', *args)"));
+        assert!(!shell_safe("system", "system('tar -x', *args)"));
+        // The env hash and options never reach the shell.
+        assert!(shell_safe(
+            "Open3.popen2e",
+            "Open3.popen2e({ 'PORT' => port.to_s }, 'node index.js', chdir: dir)"
+        ));
+    }
+
+    #[test]
+    fn other_callees_are_not_spawners() {
+        assert!(!shell_safe("IO.read", "IO.read('a', 'b')"));
     }
 }

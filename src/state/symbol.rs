@@ -119,6 +119,9 @@ impl SymbolInterner {
             for u in &info.taint.uses {
                 interner.intern(u);
             }
+            for e in &info.elem_reads {
+                interner.intern(e);
+            }
         }
         interner
     }
@@ -134,6 +137,11 @@ impl SymbolInterner {
         for (_idx, info) in cfg.node_references() {
             let scope = info.ast.enclosing_func.as_deref();
             if let Some(ref d) = info.taint.defines {
+                interner.intern_scoped(scope, d);
+            }
+            // Secondary defines (Go `f, err := os.Open(p)` binds `err`
+            // here) so the error-companion pairing can name them.
+            for d in &info.taint.extra_defines {
                 interner.intern_scoped(scope, d);
             }
             for u in &info.taint.uses {

@@ -1,16 +1,19 @@
 use super::AuthExtractor;
 use super::axum::{
-    GuardFramework, apply_aliases, apply_typed_extractor_guards_to_units, dedup_call_sites,
-    expanded_guard_call_sites, guard_calls_for_handler, inject_guard_checks, rust_param_aliases,
+    GuardFramework, apply_aliases, apply_typed_extractor_guards_to_units, chained_call_args_after,
+    dedup_call_sites, expanded_guard_call_sites, guard_calls_for_handler, inject_guard_checks,
+    rust_param_aliases,
 };
 use super::common::{
-    attach_route_handler, call_name, named_children, resolve_handler_node, string_literal_value,
+    attach_route_handler, call_name, method_call_receiver, named_children, resolve_handler_node,
+    string_literal_value,
 };
 use crate::auth_analysis::config::AuthAnalysisRules;
 use crate::auth_analysis::model::{
     AuthorizationModel, CallSite, Framework, HttpMethod, RouteRegistration,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::{Node, Tree};
 
@@ -19,8 +22,7 @@ pub struct ActixWebExtractor;
 impl AuthExtractor for ActixWebExtractor {
     fn supports(&self, lang: &str, framework_ctx: Option<&FrameworkContext>) -> bool {
         lang == "rust"
-            && framework_ctx
-                .is_none_or(|ctx| ctx.frameworks.is_empty() || ctx.has(DetectedFramework::ActixWeb))
+            && framework_ctx.is_none_or(|ctx| ctx.allows(lang, DetectedFramework::ActixWeb))
     }
 
     fn extract(
@@ -32,9 +34,69 @@ impl AuthExtractor for ActixWebExtractor {
         model: &mut AuthorizationModel,
     ) {
         let root = tree.root_node();
-        collect_routes(root, root, bytes, path, rules, model);
+        let mut role_handlers = role_handler_uses(root, bytes, model);
+        collect_routes(root, root, bytes, path, rules, model, &mut role_handlers);
+        // One mention is the private function's declaration. Other references
+        // can expose it through a resource, an alias, or an ordinary call.
+        let guarded: HashSet<_> = role_handlers
+            .into_values()
+            .filter(|uses| uses.guarded > 0 && uses.mentions == uses.guarded + 1)
+            .map(|uses| uses.span)
+            .collect();
+        if !guarded.is_empty() {
+            for unit in &mut model.units {
+                if guarded.contains(&unit.span) {
+                    unit.client_role_decisions.clear();
+                }
+            }
+        }
         apply_typed_extractor_guards_to_units(root, bytes, rules, model, GuardFramework::ActixWeb);
     }
+}
+
+struct HandlerUses {
+    span: (usize, usize),
+    mentions: usize,
+    guarded: usize,
+}
+
+fn role_handler_uses<'a>(
+    root: Node,
+    bytes: &'a [u8],
+    model: &AuthorizationModel,
+) -> HashMap<&'a str, HandlerUses> {
+    let spans: HashSet<_> = model
+        .units
+        .iter()
+        .filter(|unit| !unit.client_role_decisions.is_empty())
+        .map(|unit| unit.span)
+        .collect();
+    let mut handlers = HashMap::new();
+    if spans.is_empty() {
+        return handlers;
+    }
+    for decl in root.named_children(&mut root.walk()) {
+        let span = (decl.start_byte(), decl.end_byte());
+        if decl.kind() == "function_item"
+            && spans.contains(&span)
+            && !decl
+                .named_children(&mut decl.walk())
+                .any(|n| n.kind() == "visibility_modifier")
+            && let Some(name) = decl
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+        {
+            handlers.insert(
+                name.trim_start_matches("r#"),
+                HandlerUses {
+                    span,
+                    mentions: 0,
+                    guarded: 0,
+                },
+            );
+        }
+    }
+    handlers
 }
 
 fn collect_routes(
@@ -44,13 +106,21 @@ fn collect_routes(
     path: &Path,
     rules: &AuthAnalysisRules,
     model: &mut AuthorizationModel,
+    role_handlers: &mut HashMap<&str, HandlerUses>,
 ) {
+    if !role_handlers.is_empty()
+        && node.kind() == "identifier"
+        && let Ok(name) = node.utf8_text(bytes)
+        && let Some(handler) = role_handlers.get_mut(name.trim_start_matches("r#"))
+    {
+        handler.mentions += 1;
+    }
     if node.kind() == "call_expression" {
-        maybe_collect_route(root, node, bytes, path, rules, model);
+        maybe_collect_route(root, node, bytes, path, rules, model, role_handlers);
     }
 
     for child in named_children(node) {
-        collect_routes(root, child, bytes, path, rules, model);
+        collect_routes(root, child, bytes, path, rules, model, role_handlers);
     }
 }
 
@@ -61,19 +131,23 @@ fn maybe_collect_route(
     path: &Path,
     rules: &AuthAnalysisRules,
     model: &mut AuthorizationModel,
+    role_handlers: &mut HashMap<&str, HandlerUses>,
 ) {
     if call_name(node, bytes).rsplit('.').next() != Some("route") {
         return;
     }
 
-    let receiver = node.child_by_field_name("function").and_then(|function| {
-        function
-            .child_by_field_name("object")
-            .or_else(|| function.child_by_field_name("argument"))
-    });
-    let receiver_spec = receiver
+    let receiver = node
+        .child_by_field_name("function")
+        .and_then(method_call_receiver);
+    let mut receiver_spec = receiver
         .map(|r| parse_service_receiver(r, bytes))
         .unwrap_or_default();
+    // `.wrap(..)` and `.guard(..)` cover everything the scope or resource
+    // serves, whether they come before or after the `.route(..)` call.
+    receiver_spec
+        .middleware_calls
+        .extend(enclosing_wrap_calls(node, bytes));
 
     let Some(arguments) = node.child_by_field_name("arguments") else {
         return;
@@ -121,6 +195,19 @@ fn maybe_collect_route(
 
     let mut middleware_calls = receiver_spec.middleware_calls;
     middleware_calls.extend(spec.middleware_calls);
+    // Typed extractors are added below. A valid role decision already proves
+    // the sole formal is HttpRequest, even if the import aliases it as AdminGuard.
+    if !role_handlers.is_empty()
+        && spec.handler_expr.kind() == "identifier"
+        && let Ok(name) = spec.handler_expr.utf8_text(bytes)
+        && let Some(uses) = role_handlers.get_mut(name.trim_start_matches("r#"))
+        && uses.span == handler.span
+        && middleware_calls
+            .iter()
+            .any(|mw| rules.is_admin_guard(&mw.name, &mw.args))
+    {
+        uses.guarded += 1;
+    }
     let guard_calls =
         guard_calls_for_handler(handler_node, &route_suffix, bytes, GuardFramework::ActixWeb);
     middleware_calls.extend(guard_calls.clone());
@@ -167,11 +254,9 @@ fn parse_service_receiver(node: Node<'_>, bytes: &[u8]) -> ReceiverSpec {
 
     let name = call_name(node, bytes);
     let method = name.rsplit('.').next().unwrap_or_default();
-    let receiver = node.child_by_field_name("function").and_then(|function| {
-        function
-            .child_by_field_name("object")
-            .or_else(|| function.child_by_field_name("argument"))
-    });
+    let receiver = node
+        .child_by_field_name("function")
+        .and_then(method_call_receiver);
     let mut spec = receiver
         .map(|receiver| parse_service_receiver(receiver, bytes))
         .unwrap_or_default();
@@ -209,6 +294,13 @@ fn parse_service_receiver(node: Node<'_>, bytes: &[u8]) -> ReceiverSpec {
     spec
 }
 
+/// `.wrap(..)` and `.guard(..)` calls chained after the route call, on the
+/// same scope or resource.  Actix applies them to every route the scope
+/// serves, whatever their order.
+fn enclosing_wrap_calls(node: Node<'_>, bytes: &[u8]) -> Vec<CallSite> {
+    chained_call_args_after(node, bytes, &["wrap", "guard"])
+}
+
 struct BuilderSpec<'tree> {
     method: HttpMethod,
     handler_expr: Node<'tree>,
@@ -219,11 +311,9 @@ fn parse_route_builder<'tree>(node: Node<'tree>, bytes: &[u8]) -> Option<Builder
     let name = call_name(node, bytes);
     let method = name.rsplit('.').next().unwrap_or_default();
     if matches!(method, "to" | "guard") {
-        let receiver = node.child_by_field_name("function").and_then(|function| {
-            function
-                .child_by_field_name("object")
-                .or_else(|| function.child_by_field_name("argument"))
-        })?;
+        let receiver = node
+            .child_by_field_name("function")
+            .and_then(method_call_receiver)?;
         let mut spec = parse_route_builder(receiver, bytes)?;
         if method == "to" {
             let args = node

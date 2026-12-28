@@ -17,7 +17,7 @@ use assert_cmd::Command;
 use nyx_scanner::commands::scan::Diag;
 use predicates::prelude::*;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Build a scan command with a fresh config dir and a writable tempdir as
 /// the scan target.  The caller layers extra args on top.
@@ -199,6 +199,62 @@ fn scan_json_stdout_is_machine_clean_when_tracing_warns() {
 }
 
 #[test]
+fn scan_console_shows_relative_paths_and_finding_details_with_color() {
+    let home = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let file_name = Path::new("lib.rs");
+    let relative_file = Path::new("src").join(file_name);
+    let file = target.path().join(&relative_file);
+    std::fs::create_dir(target.path().join("src")).unwrap();
+    std::fs::write(
+        &file,
+        "pub fn read_label(value: Option<&str>) -> &str { value.unwrap() }\n",
+    )
+    .unwrap();
+
+    for (scan_target, index, heading) in [
+        (target.path(), "auto", relative_file.as_path()),
+        (target.path(), "off", relative_file.as_path()),
+        (file.as_path(), "off", file_name),
+    ] {
+        let (mut cmd, _) = scan_cmd(home.path(), scan_target);
+        cmd.env_remove("NO_COLOR").env("CLICOLOR_FORCE", "1").args([
+            "--format",
+            "console",
+            "--index",
+            index,
+            "--no-verify",
+            "--include-quality",
+        ]);
+
+        let result = cmd.assert().success();
+        let stdout = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        let expected_heading = format!("\x1b[36m\x1b[1m{}\x1b[0m", heading.display());
+        let mut lines = stdout.lines();
+        assert_eq!(lines.next(), Some(expected_heading.as_str()), "{stdout:?}");
+        assert!(!stdout.contains("\x1b[2m"), "{stdout:?}");
+        assert!(!stdout.contains("\x1b[4m"), "{stdout:?}");
+
+        let title = lines.next().unwrap();
+        assert!(
+            title.contains("\x1b[38;5;75m\x1b[1mLOW\x1b[0m"),
+            "{stdout:?}"
+        );
+        assert_eq!(
+            console::strip_ansi_codes(title),
+            "  ● [LOW] .unwrap() panics on None/Err"
+        );
+        assert_eq!(
+            lines.next(),
+            Some(
+                "      \x1b[38;5;243m1:56  rs.quality.unwrap  ·  Score 14  ·  Confidence High\x1b[0m"
+            ),
+            "{stdout:?}"
+        );
+    }
+}
+
+#[test]
 fn scan_respects_committed_triage_file_for_cli_output_and_fail_on() {
     let home = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();
@@ -280,6 +336,82 @@ fn scan_respects_committed_triage_file_for_cli_output_and_fail_on() {
         second_json["findings"].as_array().unwrap().len(),
         0,
         "terminal triage decisions from .nyx/triage.json should be hidden by default"
+    );
+}
+
+#[test]
+fn scan_single_file_applies_project_triage_file() {
+    let home = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let src = target.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let file = src.join("app.js");
+    std::fs::write(&file, b"const q = req.query.x;\neval(q);\n").unwrap();
+    let canonical_target = target.path().canonicalize().unwrap();
+
+    let scan_args = [
+        "--format",
+        "json",
+        "--quiet",
+        "--index",
+        "off",
+        "--no-verify",
+        "--all",
+        "--parse-timeout-ms",
+        "0",
+    ];
+
+    // Before any triage file exists, a single-file scan must succeed.
+    let (mut first_cmd, _) = scan_cmd(home.path(), &file);
+    first_cmd.args(scan_args);
+    let first = first_cmd.assert().success();
+    let first_json =
+        assert_stdout_is_json_from_byte_zero(&first.get_output().stdout, "nyx scan <file>");
+    let findings = first_json["findings"].as_array().unwrap();
+    assert!(!findings.is_empty(), "fixture should emit a finding");
+
+    // A triage file at the project root, keyed by project-relative paths,
+    // applies to a scan of one file inside the project.
+    let decisions: Vec<Value> = findings
+        .iter()
+        .map(|finding| {
+            let diag: Diag = serde_json::from_value(finding.clone()).unwrap();
+            json!({
+                "fingerprint": nyx_scanner::server::models::compute_portable_fingerprint(
+                    &diag,
+                    &canonical_target,
+                ),
+                "state": "false_positive",
+                "note": "triaged at the project root",
+                "rule_id": diag.id,
+                "path": "src/app.js"
+            })
+        })
+        .collect();
+    let nyx_dir = target.path().join(".nyx");
+    std::fs::create_dir(&nyx_dir).unwrap();
+    std::fs::write(
+        nyx_dir.join("triage.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "decisions": decisions,
+            "suppression_rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (mut second_cmd, _) = scan_cmd(home.path(), &file);
+    second_cmd.args(scan_args);
+    let second = second_cmd.assert().success();
+    let second_json = assert_stdout_is_json_from_byte_zero(
+        &second.get_output().stdout,
+        "triaged nyx scan <file>",
+    );
+    assert_eq!(
+        second_json["findings"].as_array().unwrap().len(),
+        0,
+        "project triage decisions should apply to a single-file scan"
     );
 }
 
@@ -396,10 +528,33 @@ fn scan_engine_profile_is_overridden_by_individual_flag() {
         .stdout(predicate::str::contains("Backwards taint:         on"));
 }
 
-/// Scanning a directory that contains a C file emits the Preview-tier
-/// banner on stderr.  Banner text is asserted loosely to tolerate future
-/// wording changes without going brittle on the exact letter-for-letter
-/// string.
+/// `--env-sources` picks the environment source policy and survives an
+/// engine profile, which leaves the policy alone.
+#[test]
+fn scan_env_sources_flag_sets_the_policy() {
+    for policy in ["operator", "attacker"] {
+        let home = tempfile::tempdir().unwrap();
+        let target = prepare_scan_target();
+        let (mut cmd, _) = scan_cmd(home.path(), target.path());
+        cmd.args(["--env-sources", policy, "--engine-profile", "deep"]);
+        cmd.arg("--explain-engine");
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "Environment reads:       {policy}"
+            )));
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let target = prepare_scan_target();
+    let (mut cmd, _) = scan_cmd(home.path(), target.path());
+    cmd.args(["--env-sources", "trusted"]);
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("env-sources"));
+}
+
+/// A scan that encounters C source reports its Preview coverage gaps on stderr.
 #[test]
 fn scan_c_file_emits_preview_tier_banner() {
     let home = tempfile::tempdir().unwrap();
@@ -413,9 +568,11 @@ fn scan_c_file_emits_preview_tier_banner() {
     let (mut cmd, _) = scan_cmd(home.path(), dir.path());
     cmd.assert()
         .success()
-        .stderr(predicate::str::contains("Preview for C/C++").and(
-            predicate::str::contains("Pointer aliasing").or(predicate::str::contains("clang-tidy")),
-        ));
+        .stderr(
+            predicate::str::contains("Preview for C/C++")
+                .and(predicate::str::contains("pointer aliasing")),
+        )
+        .stdout(predicate::str::contains("Preview for C/C++").not());
 }
 
 /// `--quiet` must suppress the Preview-tier banner along with the rest of

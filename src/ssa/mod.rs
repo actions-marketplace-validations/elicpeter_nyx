@@ -29,6 +29,7 @@ pub mod ir;
 pub mod lower;
 pub mod param_points_to;
 pub mod pointsto;
+pub(crate) mod rust_collections;
 pub mod static_map;
 pub mod type_facts;
 pub mod xml_config;
@@ -62,9 +63,6 @@ pub struct OptimizeResult {
     pub xml_parser_config: xml_config::XmlParserConfigResult,
     /// XPath-receiver configuration facts: per-receiver SSA value
     /// `has_resolver` flag set by `setXPathVariableResolver` calls.
-    /// Consumed by the SSA taint engine to suppress XPATH_INJECTION on
-    /// `evaluate` / `compile` sinks whose receiver was provably bound
-    /// to a variable resolver (parameterised XPath shape).
     #[serde(default)]
     pub xpath_config: xpath_config::XPathConfigResult,
     /// Base-variable alias groups from copy propagation.
@@ -101,6 +99,17 @@ pub fn optimize_ssa_with_param_types(
 ) -> OptimizeResult {
     // 1. Constant propagation (SCCP)
     let cp = const_prop::const_propagate(body);
+    optimize_ssa_with_constants(body, cfg, lang, param_types, cp)
+}
+
+/// Consume the propagation result for this exact body, before any rewrites.
+pub(crate) fn optimize_ssa_with_constants(
+    body: &mut SsaBody,
+    cfg: &Cfg,
+    lang: Option<Lang>,
+    param_types: &[Option<TypeKind>],
+    cp: const_prop::ConstPropResult,
+) -> OptimizeResult {
     let mut branches_pruned = const_prop::apply_const_prop(body, &cp);
     // 1b. Fold pure integer-arithmetic comparison branch conditions that SCCP
     //     cannot reach (the comparison is held on the terminator, not an SSA
@@ -112,7 +121,8 @@ pub fn optimize_ssa_with_param_types(
     let (copies_eliminated, copy_map) = copy_prop::copy_propagate(body, cfg);
 
     // 3. Alias analysis (uses copy_map before DCE removes dead defs)
-    let alias_result = alias::compute_base_aliases(&copy_map, body);
+    let mut alias_result = alias::compute_base_aliases(&copy_map, body);
+    alias_result.record_arm_copies(body, cfg);
 
     // 4. Dead code elimination
     let dead_defs_removed = dce::eliminate_dead_defs(body, cfg);

@@ -1,12 +1,51 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, GatedLabelRule, Kind, LabelGate, LabelRule, ParamConfig,
-    RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, GatedLabelRule, Kind, LabelGate, LabelRule,
+    ParamConfig, RuntimeLabelRule, SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
+/// Environment reads (`process.env`), one rule set per environment source
+/// policy (`EnvSourcePolicy`).  The registry puts the active set in front of
+/// [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
+        matchers: &["process.env"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    }],
+    operator: &[LabelRule {
+        matchers: &["process.env"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+        case_sensitive: false,
+    }],
+};
+
 pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
+    // The page's own origin components (`window.location.origin`, `.host`,
+    // ...) name the site being served, not request text the visitor
+    // chose, so a redirect built from them stays same-origin.  They remain
+    // sources for every other cap (DOM XSS, SSRF).  `pathname`, `search`,
+    // `hash` and `href` stay full sources: `//evil.com` and `?next=` reach
+    // the redirect through them.  This rule precedes the `window.location`
+    // source below so the longer spelling wins.
+    LabelRule {
+        matchers: &[
+            "window.location.origin",
+            "window.location.host",
+            "window.location.hostname",
+            "window.location.protocol",
+            "window.location.port",
+            "document.location.origin",
+            "document.location.host",
+            "document.location.hostname",
+            "document.location.protocol",
+            "document.location.port",
+        ],
+        label: DataLabel::Source(Cap::all().difference(Cap::OPEN_REDIRECT)),
+        case_sensitive: false,
+    },
     LabelRule {
         matchers: &[
             "document.location",
@@ -23,7 +62,6 @@ pub static RULES: &[LabelRule] = &[
             "req.url",
             "req.get",
             "req.header",
-            "process.env",
             "location.search",
             "location.hash",
         ],
@@ -108,6 +146,15 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::SHELL_ESCAPE),
         case_sensitive: false,
     },
+    // `path.basename` keeps only the final component, so a request value
+    // reduced to it cannot climb out of the directory it is joined under.
+    // `path.posix.basename` splits on `/` alone, so on a Windows host a
+    // `..\` component survives it; it is not listed.
+    LabelRule {
+        matchers: &["path.basename", "path.win32.basename"],
+        label: DataLabel::Sanitizer(Cap::FILE_IO),
+        case_sensitive: false,
+    },
     // he library, HTML entity encoding
     LabelRule {
         matchers: &["he.encode", "he.escape"],
@@ -167,37 +214,54 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::URL_ENCODE),
         case_sensitive: false,
     },
-    // Shell-exec sinks. Qualified `child_process.*` and bare destructured-
-    // import forms (`exec`, `execSync`, `execFile`, ...) are both modeled as
-    // flat sinks here so module-aliased call sites like `cp.exec(...)`
-    // (where `cp = require('child_process')`) still fire via suffix match.
-    // The bare-form FPs that motivated tightening are addressed elsewhere:
+    // Dynamic code construction.  `=Function` is exact-only so it covers
+    // `new Function(src)` and `Function(src)` (the `new_expression`
+    // constructor text is `Function`) without matching `x.Function`.  Every
+    // argument of the Function constructor is compiled (parameter names and
+    // body alike), so it stays unrestricted.  The `vm` entry points compile
+    // arg 0 only; their `GATED_SINKS` entries keep the sandbox / options
+    // object out of the payload.  Destructured `vm` imports ride
+    // `GATED_LABEL_RULES`.
+    LabelRule {
+        matchers: &[
+            "=Function",
+            "vm.runInNewContext",
+            "vm.runInThisContext",
+            "vm.runInContext",
+            "vm.compileFunction",
+            "vm.Script",
+        ],
+        label: DataLabel::Sink(Cap::CODE_EXEC),
+        case_sensitive: true,
+    },
+    // Shell-exec sinks.  Only module-qualified `child_process.*` forms are
+    // flat: a bare `exec` suffix also matched `RegExp.prototype.exec`,
+    // mongoose `Query.exec()` and sqlite `db.exec(sql)`.  The other shapes
+    // are resolved through the file's imports instead:
     //
-    //   * `container.exec(...)` (Dockerode) and `exec.start(...)` (the
-    //     resulting `exec` handle) — `container.exec` is excluded via the
-    //     EXCLUDES list below; `exec.start` is suppressed by restricting
-    //     `first_member_label`'s suffix-strip-and-retry to `Source` labels
-    //     only (see `cfg/helpers.rs`).
-    //   * `execSync(cmd, { env: process.env })` flagging `process.env`
-    //     flowing into the options arg — addressed by the
-    //     `=exec`/`=execSync`/`=execFile`/... gates in `GATED_SINKS` below
-    //     which set `payload_args: &[0]`.  The cfg pass propagates a gate's
-    //     payload_args restriction onto the matching flat sink so only arg
-    //     0 (the command string) is taint-checked at the call site.
+    //   * `cp.exec(cmd)` with `cp = require('child_process')` and the
+    //     destructured `const { exec } = require('child_process')` form ride
+    //     the `ImportedFromModule` rule in `GATED_LABEL_RULES`.
+    //   * `require('child_process').exec(cmd)` is rewritten to
+    //     `child_process.exec` by the CFG callee canonicaliser.
+    //   * the bare `=exec` / `=execSync` / `=execFile` gates in `GATED_SINKS`
+    //     keep firing on destructured calls inside function scopes, which
+    //     the top-level import view does not see.
+    //
+    // Only arg 0 (the command or binary) is a payload; the `GATED_SINKS`
+    // entries below restrict the flat sink accordingly.  The argv-taking
+    // forms (`execFile`, `spawn`, ...) also treat the argv array as a payload
+    // when the options object enables `shell` (see
+    // `CHILD_PROCESS_SHELL_OPTION_METHODS`).
     LabelRule {
         matchers: &[
             "child_process.exec",
             "child_process.execSync",
-            "child_process.spawn",
             "child_process.execFile",
-            // Bare forms from destructured imports:
-            //   const { exec, execSync } = require('child_process')
-            // and module-aliased calls like `cp.exec(...)`.  Receiver-name
-            // collisions (`container.exec`, etc.) are suppressed via
-            // EXCLUDES; arg-position restriction comes from the `=*` gates.
-            "exec",
-            "execSync",
-            "execFile",
+            "child_process.execFileSync",
+            "child_process.spawn",
+            "child_process.spawnSync",
+            "child_process.fork",
             // Common promisified wrappers around child_process.exec
             "execAsync",
             "execPromise",
@@ -215,9 +279,18 @@ pub static RULES: &[LabelRule] = &[
     // Taint flowing only to body / data / json / headers is captured by a
     // *separate* gate class (`Cap::DATA_EXFIL`) so the two can coexist on
     // the same callee without one over-flagging the other.
-    // Express response sinks
+    // Express response sinks.  Each response method has a matching
+    // `GATED_SINKS` entry that restricts the payload to the body / header /
+    // path args, so taint on the `res` object itself (a `res.locals.x = ...`
+    // field write, a fetch `Response` named `res`) never counts as the
+    // written value.  Fluent chains such as `res.status(404).send(body)`
+    // reach these rules through the CFG callee canonicaliser, which rewrites
+    // them to `res.send`.
+    // JSON responses (`res.json`, a Koa `ctx.body` object or array literal) are
+    // not modelled as direct XSS sinks: they are sent with
+    // `Content-Type: application/json`, which browsers do not render as HTML.
     LabelRule {
-        matchers: &["res.send", "res.json"],
+        matchers: &["res.send"],
         label: DataLabel::Sink(Cap::HTML_ESCAPE),
         case_sensitive: false,
     },
@@ -226,11 +299,6 @@ pub static RULES: &[LabelRule] = &[
     LabelRule {
         matchers: &["res.sendFile", "res.download"],
         label: DataLabel::Sink(Cap::FILE_IO),
-        case_sensitive: false,
-    },
-    LabelRule {
-        matchers: &["res.set", "res.header"],
-        label: DataLabel::Sink(Cap::HTML_ESCAPE),
         case_sensitive: false,
     },
     // DOM XSS sinks
@@ -244,12 +312,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::HTML_ESCAPE),
         case_sensitive: false,
     },
-    // Navigation / open-redirect sinks
-    LabelRule {
-        matchers: &["location.assign", "location.replace", "window.open"],
-        label: DataLabel::Sink(Cap::SSRF),
-        case_sensitive: false,
-    },
+    #[cfg(feature = "dynamic")]
     // Node.js file-system sinks
     LabelRule {
         matchers: &[
@@ -266,7 +329,102 @@ pub static RULES: &[LabelRule] = &[
             "fs.unlinkSync",
             "fs.readdir",
             "fs.readdirSync",
+            "fs.accessSync",
+            "fs.open",
+            "fs.openSync",
+            "fs.mkdir",
+            "fs.mkdirSync",
+            "fs.rm",
+            "fs.rmSync",
+            "fs.rmdir",
+            "fs.rmdirSync",
+            // Two-path forms: both the source and the destination are paths.
+            "fs.rename",
+            "fs.renameSync",
+            "fs.copyFile",
+            "fs.copyFileSync",
+            // Arg 1 is the appended data, not a path; the `GATED_SINKS`
+            // entries restrict these to arg 0.
+            "fs.appendFile",
+            "fs.appendFileSync",
             // Phase 05 — `node:fs/promises` member-access forms covered
+            // here. Bare-name forms (`readFile`, `open`, ...) and
+            // `fsp.readFile` namespace-import forms ride the gated
+            // matcher in `GATED_LABEL_RULES`. Receiver-type fallback
+            // synthesises `FileSystemPromisesNs.<method>` (handled
+            // below).
+            "fs.promises.readFile",
+            "fs.promises.writeFile",
+            "fs.promises.unlink",
+            "fs.promises.open",
+            "fs.promises.stat",
+            "fs.promises.readdir",
+            "fs.promises.mkdir",
+            "fs.promises.rmdir",
+            "fs.promises.rm",
+            "fs.promises.appendFile",
+            "fs.promises.copyFile",
+            "fs.promises.rename",
+            "fs.promises.truncate",
+            "fs.promises.chmod",
+            "FileSystemPromisesNs.readFile",
+            "FileSystemPromisesNs.writeFile",
+            "FileSystemPromisesNs.unlink",
+            "FileSystemPromisesNs.open",
+            "FileSystemPromisesNs.stat",
+            "FileSystemPromisesNs.readdir",
+            "FileSystemPromisesNs.mkdir",
+            "FileSystemPromisesNs.rmdir",
+            "FileSystemPromisesNs.rm",
+            "FileSystemPromisesNs.appendFile",
+            "FileSystemPromisesNs.copyFile",
+            "FileSystemPromisesNs.rename",
+            "FileSystemPromisesNs.truncate",
+            "FileSystemPromisesNs.chmod",
+        ],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Node.js file-system sinks
+    LabelRule {
+        matchers: &[
+            "fs.writeFile",
+            "fs.writeFileSync",
+            "fs.readFile",
+            "fs.readFileSync",
+            "fs.createReadStream",
+            "fs.createWriteStream",
+            "fs.access",
+            "fs.stat",
+            "fs.statSync",
+            "fs.unlink",
+            "fs.unlinkSync",
+            "fs.readdir",
+            "fs.readdirSync",
+            "fs.accessSync",
+            "fs.open",
+            "fs.openSync",
+            "fs.mkdir",
+            "fs.mkdirSync",
+            "fs.rm",
+            "fs.rmSync",
+            "fs.rmdir",
+            "fs.rmdirSync",
+            // Recursive delete helpers exposed on an `fs` namespace
+            // (`fs.rimraf` in @appium/support and similar wrappers).
+            "fs.rimraf",
+            "fs.rimrafSync",
+            // Two-path forms: both the source and the destination are paths.
+            "fs.rename",
+            "fs.renameSync",
+            "fs.copyFile",
+            "fs.copyFileSync",
+            // Arg 1 is the appended data, not a path; the `GATED_SINKS`
+            // entries restrict these to arg 0.
+            "fs.appendFile",
+            "fs.appendFileSync",
+            // Phase 05 - `node:fs/promises` member-access forms covered
             // here. Bare-name forms (`readFile`, `open`, ...) and
             // `fsp.readFile` namespace-import forms ride the gated
             // matcher in `GATED_LABEL_RULES`. Receiver-type fallback
@@ -334,15 +492,20 @@ pub static RULES: &[LabelRule] = &[
             "pool.query",
             "db.query",
             "db.execute",
+            // better-sqlite3 / sqlite3 `db.exec(sql)` runs a raw SQL string.
+            // (A bare `exec` suffix used to classify it as a shell sink.)
+            "db.exec",
         ],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: false,
     },
     // ORM / query builder raw-SQL entry points.
     //
-    // `$queryRaw` / `$executeRaw` are tagged-template forms; the SQL is
-    // assembled from a template literal so taint reaching arg 0 is the
-    // injection vector and modeling them as flat sinks is correct.
+    // `$queryRaw` / `$executeRaw` are flat sinks for the call form, but the
+    // tagged-template form (`prisma.$queryRaw\`... ${x}\``) sends every
+    // substitution as a bind parameter.  The CFG limits the tagged form to
+    // substitutions that splice raw text (`${Prisma.raw(x)}`), see
+    // `cfg::apply_js_sql_template_params`.
     //
     // `$queryRawUnsafe` / `$executeRawUnsafe` accept positional bind
     // parameters: `tx.$queryRawUnsafe(sqlTemplate, p1, p2, ...)` binds
@@ -487,8 +650,10 @@ pub static RULES: &[LabelRule] = &[
     // ─── Open redirect sinks ───
     //
     // Express response redirect: `res.redirect(url)`.  Browser-side
-    // navigation: `location.replace` / `location.assign` fire as direct
-    // calls; `window.location = url` / `window.location.href = url` /
+    // navigation: `location.replace` / `location.assign` / `window.open`
+    // fire as direct calls.  They navigate the user's browser, so they are
+    // open redirects, not SSRF: the server never fetches the URL.
+    // `window.location = url` / `window.location.href = url` /
     // `location.href = url` fire as assignment-LHS sinks via the
     // `member_expr_text` classification path in `cfg::push_node`.
     // `router.navigate` covers the Angular Router (`Router.navigate`,
@@ -500,6 +665,7 @@ pub static RULES: &[LabelRule] = &[
             "res.redirect",
             "location.replace",
             "location.assign",
+            "window.open",
             "router.navigate",
             "router.navigateByUrl",
             "window.location",
@@ -541,6 +707,19 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["Handlebars.compile"],
         label: DataLabel::Sink(Cap::SSTI),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // EJS and Pug (formerly Jade) `render` / `compile` are gated sinks only
+    // (arg 0, the template source), like `nunjucks.renderString`: see
+    // GATED_SINKS.  A flat label would take over an enclosing response call
+    // (`res.send(ejs.render(src, data))`) and hide its own flow.
+    // `node-serialize` `unserialize(str)` evaluates `_$$ND_FUNC$$_` function
+    // bodies in the payload (CVE-2017-5941).  The module is conventionally
+    // bound as `serialize`.
+    LabelRule {
+        matchers: &["serialize.unserialize"],
+        label: DataLabel::Sink(Cap::DESERIALIZE),
+        case_sensitive: true,
     },
     // ─── XXE sinks ───
     //
@@ -591,15 +770,286 @@ pub static EXCLUDES: &[&str] = &[
     // Dockerode container API: `container.exec({ Cmd: [...] })` is the
     // canonical non-shell exec path (the Cmd array is passed directly to
     // the kernel via `execve`, no shell parsing).  `exec.start(...)` is
-    // the follow-on stream attach.  Suffix-matching the bare `exec` rule
-    // would otherwise classify every `<receiver>.exec(...)` method call
-    // — including these — as a SHELL_ESCAPE sink.  These patterns name
-    // the Dockerode SDK methods specifically; if a project happens to
-    // also expose its own `container.exec` shell wrapper, override via
+    // the follow-on stream attach.  The built-in shell rules no longer
+    // suffix-match a bare `exec`, but a broad custom `exec` rule still
+    // would, so both stay excluded.  These patterns name the Dockerode SDK
+    // methods specifically; if a project happens to also expose its own
+    // `container.exec` shell wrapper, override via
     // [analysis.languages.javascript] custom rules.
     "container.exec",
     "exec.start",
 ];
+
+/// Express / Fastify response methods that return the response object, so
+/// `res.status(404).send(body)` sends through `res.send`.  The CFG callee
+/// canonicaliser (`cfg::helpers::js_canonical_callee`) collapses a chain to
+/// `{root}.{last method}` only when every intermediate link is listed here;
+/// any other link keeps the chain's own text.
+pub(crate) const FLUENT_RESPONSE_METHODS: &[&str] = &[
+    "status",
+    "type",
+    "contentType",
+    "set",
+    "header",
+    "headers",
+    "append",
+    "cookie",
+    "clearCookie",
+    "vary",
+    "location",
+    "links",
+    "attachment",
+    "code",
+    "removeHeader",
+];
+
+/// TypeORM / MikroORM `QueryBuilder` methods that return the builder, so
+/// `repo.createQueryBuilder('u').leftJoin(..).where(cond)` calls `where` on
+/// the builder.  The CFG callee canonicaliser rewrites such chains to
+/// `QueryBuilder.<method>` (`cfg::helpers::js_canonical_callee`).
+pub(crate) const QUERY_BUILDER_CHAIN_METHODS: &[&str] = &[
+    "select",
+    "addSelect",
+    "from",
+    "where",
+    "andWhere",
+    "orWhere",
+    "having",
+    "andHaving",
+    "orHaving",
+    "orderBy",
+    "addOrderBy",
+    "groupBy",
+    "addGroupBy",
+    "leftJoin",
+    "leftJoinAndSelect",
+    "innerJoin",
+    "innerJoinAndSelect",
+    "leftJoinAndMapOne",
+    "leftJoinAndMapMany",
+    "innerJoinAndMapOne",
+    "innerJoinAndMapMany",
+    "setParameter",
+    "setParameters",
+    "skip",
+    "take",
+    "limit",
+    "offset",
+    "withDeleted",
+    "distinct",
+    "distinctOn",
+    "cache",
+    "setLock",
+    "useTransaction",
+];
+
+/// Query-builder methods that put their first argument into the SQL text
+/// verbatim: a condition string (`where("u.name = '" + x + "'")`), a column
+/// or expression (`orderBy(x)`, `select(x)`).  Bind values go in the
+/// separate parameters object (arg 1), and an object, `Brackets` or
+/// callback first argument is built by the ORM from parameters; the CFG gate
+/// pass drops the sink for those shapes.
+pub(crate) const QUERY_BUILDER_SQL_TEXT_METHODS: &[&str] = &[
+    "where",
+    "andWhere",
+    "orWhere",
+    "having",
+    "andHaving",
+    "orHaving",
+    "orderBy",
+    "addOrderBy",
+    "groupBy",
+    "addGroupBy",
+    "select",
+    "addSelect",
+];
+
+/// Timers that compile a string first argument (`setTimeout('run()', 10)`).
+/// Their `GATED_SINKS` entries only apply when arg 0 is a string by
+/// construction (`cfg::literals::js_arg_is_string_valued`): a callback
+/// argument, the normal case, compiles nothing.
+pub(crate) const STRING_EVALUATING_TIMERS: &[&str] = &["setTimeout", "setInterval"];
+
+/// Shallow merges that copy own properties with plain `[[Set]]`
+/// (`Object.assign(target, ...sources)`).  A `__proto__` key in a source
+/// only swaps `target`'s own prototype; `Object.prototype` stays untouched.
+/// The call can therefore pollute a shared prototype only when `target`
+/// already is one (`Object.assign(Foo.prototype, src)`), and the CFG gate
+/// pass keeps their `PROTOTYPE_POLLUTION` gates for that shape alone
+/// (`cfg::literals::js_arg_is_prototype_object`).
+pub(crate) const SHALLOW_ASSIGN_MERGES: &[&str] = &["Object.assign"];
+
+/// SQL text fields of the driver config-object call form:
+/// `pool.query({ text, values, name })` (pg) and
+/// `connection.query({ sql, values, timeout })` (mysql / mysql2).  The
+/// `values` array is bound as parameters, so when arg 0 is an object
+/// literal only these fields carry injectable SQL.  Any other object
+/// (Apollo's `client.query({ query, variables })`) has none.
+pub(crate) const SQL_DRIVER_TEXT_FIELDS: &[&str] = &["text", "sql"];
+
+/// Node `child_process` entry points that spawn a process.  Shared by the
+/// JS and TS import-gated shell rules.
+pub(crate) const CHILD_PROCESS_METHODS: &[&str] = &[
+    "exec",
+    "execSync",
+    "execFile",
+    "execFileSync",
+    "spawn",
+    "spawnSync",
+    "fork",
+];
+
+/// The `child_process` methods that take an argv array and honour a
+/// `shell` option.  Without `shell` the argv elements reach the program
+/// verbatim, so only the binary (arg 0) is a shell payload.  With
+/// `{ shell: true }` (or any non-false value) Node joins the binary and
+/// argv into one `/bin/sh -c` string, which makes the argv array a payload
+/// too.  `exec` / `execSync` always use a shell but take no argv, and
+/// `fork` takes no `shell` option.
+pub(crate) const CHILD_PROCESS_SHELL_OPTION_METHODS: &[&str] =
+    &["execFile", "execFileSync", "spawn", "spawnSync"];
+
+/// `child_process` through an import binding: the namespace alias
+/// (`const cp = require('child_process'); cp.exec(cmd)`) and the
+/// destructured bare name (`const { spawn } = require('node:child_process')`).
+/// The gate checks the call's leading identifier against the file's
+/// imports, so `re.exec(s)`, `User.find().exec()`, `db.exec(sql)` and
+/// redux-saga's `fork(saga)` stay unlabelled.  Arg 0 is the command or
+/// binary; the CFG post-pass widens the argv-taking forms when their options
+/// enable `shell` (see [`CHILD_PROCESS_SHELL_OPTION_METHODS`]).
+pub(crate) const CHILD_PROCESS_IMPORT_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: CHILD_PROCESS_METHODS,
+    label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["child_process", "node:child_process"]),
+    payload_args: &[0],
+};
+
+/// `vm` through an import binding (`const { runInNewContext } =
+/// require('vm')`, `import * as nodeVm from 'node:vm'`).  Arg 0 is the
+/// compiled source; the context / options object is not.
+pub(crate) const VM_IMPORT_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &[
+        "runInNewContext",
+        "runInThisContext",
+        "runInContext",
+        "compileFunction",
+        "Script",
+    ],
+    label: DataLabel::Sink(Cap::CODE_EXEC),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["vm", "node:vm"]),
+    payload_args: &[0],
+};
+
+/// Callback and sync `fs` APIs through an import binding
+/// (`import { readFileSync } from 'node:fs'`, `const fsx = require('fs')`).
+/// Only the path is a payload: the data written by `writeFile` /
+/// `appendFile` is not a traversal vector.  A call the flat `fs.*` rules
+/// already label keeps its flat payload set; the CFG post-pass applies these
+/// positions only where the import binding is what makes the call a sink.
+pub(crate) const FS_IMPORT_PATH_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &[
+        "readFile",
+        "readFileSync",
+        "writeFile",
+        "writeFileSync",
+        "appendFile",
+        "appendFileSync",
+        "createReadStream",
+        "createWriteStream",
+        "access",
+        "accessSync",
+        "stat",
+        "statSync",
+        "open",
+        "openSync",
+        "readdir",
+        "readdirSync",
+        "mkdir",
+        "mkdirSync",
+        "rm",
+        "rmSync",
+        "rmdir",
+        "rmdirSync",
+        "unlink",
+        "unlinkSync",
+    ],
+    label: DataLabel::Sink(Cap::FILE_IO),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["fs", "node:fs"]),
+    payload_args: &[0],
+};
+
+#[cfg(not(feature = "dynamic"))]
+/// The npm `rimraf` package through an import binding
+/// (`const rimraf = require('rimraf')`, `import { rimraf } from 'rimraf'`):
+/// a recursive delete of the path in arg 0.
+pub(crate) const RIMRAF_IMPORT_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &["rimraf", "rimrafSync", "rimraf.sync"],
+    label: DataLabel::Sink(Cap::FILE_IO),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["rimraf"]),
+    payload_args: &[0],
+};
+
+/// The npm `sanitize-filename` package through its import binding
+/// (`const sanitize = require('sanitize-filename')`).  It removes path
+/// separators, control characters and names made only of dots, so its result
+/// is a single file name.  The gate checks that the called name is bound to
+/// that package; the matchers are the names its users bind it to.
+pub(crate) const SANITIZE_FILENAME_IMPORT_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &["sanitize", "sanitizeFilename", "sanitizeFileName"],
+    label: DataLabel::Sanitizer(Cap::FILE_IO),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["sanitize-filename"]),
+    payload_args: &[],
+};
+
+/// Two-path `fs` APIs through an import binding: both the source and the
+/// destination are paths.
+pub(crate) const FS_IMPORT_PATH_PAIR_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &["rename", "renameSync", "copyFile", "copyFileSync"],
+    label: DataLabel::Sink(Cap::FILE_IO),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["fs", "node:fs"]),
+    payload_args: &[0, 1],
+};
+
+/// `node:fs/promises` APIs through an import binding
+/// (`import { writeFile } from 'node:fs/promises'`, `import * as fsp from
+/// 'fs/promises'`).  Arg 0 is the path; the written data, mode and options
+/// are not traversal vectors.
+pub(crate) const FS_PROMISES_IMPORT_PATH_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &[
+        "readFile",
+        "writeFile",
+        "unlink",
+        "open",
+        "stat",
+        "readdir",
+        "mkdir",
+        "rmdir",
+        "rm",
+        "appendFile",
+        "truncate",
+        "chmod",
+    ],
+    label: DataLabel::Sink(Cap::FILE_IO),
+    case_sensitive: false,
+    gate: LabelGate::ImportedFromModule(&["node:fs/promises", "fs/promises"]),
+    payload_args: &[0],
+};
+
+/// Two-path `node:fs/promises` APIs: both the source and the destination are
+/// paths.
+pub(crate) const FS_PROMISES_IMPORT_PATH_PAIR_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &["copyFile", "rename"],
+    label: DataLabel::Sink(Cap::FILE_IO),
+    case_sensitive: false,
+    gate: LabelGate::ImportedFromModule(&["node:fs/promises", "fs/promises"]),
+    payload_args: &[0, 1],
+};
 
 /// Phase 05 — `node:fs/promises` path-traversal sinks. The matcher list
 /// holds the bare-name and `<ns>.<method>` member-access shapes; the
@@ -610,27 +1060,17 @@ pub static EXCLUDES: &[&str] = &[
 /// list (no gate needed because the `fs.promises.` prefix is itself
 /// witness to the resolution).
 pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
-    GatedLabelRule {
-        matchers: &[
-            "readFile",
-            "writeFile",
-            "unlink",
-            "open",
-            "stat",
-            "readdir",
-            "mkdir",
-            "rmdir",
-            "rm",
-            "appendFile",
-            "copyFile",
-            "rename",
-            "truncate",
-            "chmod",
-        ],
-        label: DataLabel::Sink(Cap::FILE_IO),
-        case_sensitive: false,
-        gate: LabelGate::ImportedFromModule(&["node:fs/promises", "fs/promises"]),
-    },
+    FS_PROMISES_IMPORT_PATH_RULE,
+    FS_PROMISES_IMPORT_PATH_PAIR_RULE,
+    // Node core modules reached through an import binding.  Shared with
+    // typescript.rs; see the constants for each rule's rationale.
+    CHILD_PROCESS_IMPORT_RULE,
+    VM_IMPORT_RULE,
+    FS_IMPORT_PATH_RULE,
+    FS_IMPORT_PATH_PAIR_RULE,
+    #[cfg(not(feature = "dynamic"))]
+    RIMRAF_IMPORT_RULE,
+    SANITIZE_FILENAME_IMPORT_RULE,
     // Phase 07 — Knex bare-name raw-SQL escape hatches. The receiver in
     // `db.whereRaw(sql)` shape is an arbitrary local binding (`db`, `qb`,
     // `users`, ...) so leading-identifier gating cannot witness the
@@ -646,18 +1086,20 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
             modules: &["knex"],
             local_names: &["knex"],
         },
+        payload_args: &[],
     },
-    // Phase 07 — Drizzle `sql` template-tag builder.  Two shapes:
-    //   - `sql.raw(x)`              → callee text "sql.raw" (member call)
-    //   - `sql\`SELECT ${x}\``       → callee text "sql"      (tag call)
-    // Both leading-identifier-gate against the imported `sql` symbol from
-    // `drizzle-orm`. `=sql` is exact-only so unrelated `.sql()` methods do
-    // not collide; `sql.raw` carries its own member-access matcher.
+    // Phase 07: Drizzle `sql.raw(x)` splices `x` into the query text.  The
+    // `sql\`SELECT ${x}\`` tag itself binds `x` as a parameter and is not a
+    // sink; a `sql.raw` call inside it is found as a nested sink, and the
+    // CFG treats the tag's result as SQL-safe
+    // (`cfg::apply_js_sql_template_params`).  Gated on the `sql` import
+    // from `drizzle-orm`.
     GatedLabelRule {
-        matchers: &["=sql", "sql.raw"],
+        matchers: &["sql.raw"],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: true,
         gate: LabelGate::ImportedFromModule(&["drizzle-orm"]),
+        payload_args: &[],
     },
     // Phase 10 — Next.js `cookies()` / `headers()` from `next/headers`
     // return adversary-controlled request-bound state.  Mirrors the
@@ -667,6 +1109,7 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
         label: DataLabel::Source(Cap::all()),
         case_sensitive: true,
         gate: LabelGate::ImportedFromModule(&["next/headers"]),
+        payload_args: &[],
     },
 ];
 
@@ -775,6 +1218,36 @@ pub static GATED_SINKS: &[SinkGate] = &[
     // *not* destination-bearing.
     SinkGate {
         callee_matcher: "fetch",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::SSRF),
+        case_sensitive: false,
+        payload_args: &[0],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &["url"],
+        },
+    },
+    // Nuxt / Nitro `$fetch` and `ofetch` take the same `(url, init)` shape as
+    // `fetch`; `$fetch` is not `.`-bounded so the plain `fetch` gate misses it.
+    SinkGate {
+        callee_matcher: "$fetch",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::SSRF),
+        case_sensitive: false,
+        payload_args: &[0],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &["url"],
+        },
+    },
+    SinkGate {
+        callee_matcher: "ofetch",
         arg_index: 0,
         dangerous_values: &[],
         dangerous_prefixes: &[],
@@ -1050,20 +1523,57 @@ pub static GATED_SINKS: &[SinkGate] = &[
     },
     // ── Shell-exec sinks (SHELL_ESCAPE) ──────────────────────────────────
     //
-    // Only arg 0 (the command string) is a shell-injection payload.
-    // `options.env` / `options.cwd` / etc. at arg 1+ are not.  Bare forms
-    // (`exec`, `execSync`, `execFile`, `execAsync`, `execPromise`) use the
-    // `=` exact-only sigil so they match the destructured-import shape
-    // (`const { exec } = require('child_process'); exec(cmd)`) without
-    // colliding with any `<receiver>.exec` method (Dockerode's
-    // `container.exec`, `RegExp.prototype.exec`, etc.).
-    // Qualified `child_process.*` forms stay as flat sinks (see RULES above);
-    // gates run only when no flat sink already classifies the call, so adding
-    // them here would never fire.  The bare destructured-import forms below
-    // are the only place where shell-exec needs gating, since `classify_all`
-    // can't safely register a bare `exec` rule without colliding with every
-    // `<receiver>.exec` method (Dockerode `container.exec`,
+    // Only arg 0 (the command string or binary) is a shell-injection
+    // payload.  `options.env` / `options.cwd` / an argv array / a callback at
+    // arg 1+ are not.  The qualified `child_process.*` gates restrict the flat
+    // sinks in RULES to arg 0.  Bare forms (`exec`, `execSync`, `execFile`,
+    // `execAsync`, `execPromise`) use the `=` exact-only sigil so they match
+    // the destructured-import shape (`const { exec } =
+    // require('child_process'); exec(cmd)`) without colliding with any
+    // `<receiver>.exec` method (Dockerode's `container.exec`,
     // `RegExp.prototype.exec`, etc.).
+    SinkGate::payload_positions(
+        "child_process.exec",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "child_process.execSync",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "child_process.execFile",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "child_process.execFileSync",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "child_process.spawn",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "child_process.spawnSync",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "child_process.fork",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
     SinkGate {
         callee_matcher: "=exec",
         arg_index: 0,
@@ -1190,7 +1700,9 @@ pub static GATED_SINKS: &[SinkGate] = &[
     // above) so both the taint scan and the const-arg suppression restrict
     // to the SQL string.  Suffix-match (no `=` sigil) so
     // `queryInterface.sequelize.query`, `db.knex.raw`, `this.#db.knex.raw`,
-    // etc. all qualify.
+    // etc. all qualify.  The driver gates also accept the config-object form
+    // (`pool.query({ text, values })`), where only the SQL text fields are
+    // payload (`SQL_DRIVER_TEXT_FIELDS`).
     SinkGate {
         callee_matcher: "sequelize.query",
         arg_index: 0,
@@ -1230,7 +1742,7 @@ pub static GATED_SINKS: &[SinkGate] = &[
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
-            object_destination_fields: &[],
+            object_destination_fields: SQL_DRIVER_TEXT_FIELDS,
         },
     },
     SinkGate {
@@ -1244,7 +1756,7 @@ pub static GATED_SINKS: &[SinkGate] = &[
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
-            object_destination_fields: &[],
+            object_destination_fields: SQL_DRIVER_TEXT_FIELDS,
         },
     },
     SinkGate {
@@ -1258,7 +1770,7 @@ pub static GATED_SINKS: &[SinkGate] = &[
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
-            object_destination_fields: &[],
+            object_destination_fields: SQL_DRIVER_TEXT_FIELDS,
         },
     },
     SinkGate {
@@ -1272,9 +1784,10 @@ pub static GATED_SINKS: &[SinkGate] = &[
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
-            object_destination_fields: &[],
+            object_destination_fields: SQL_DRIVER_TEXT_FIELDS,
         },
     },
+    SinkGate::payload_positions("db.exec", DataLabel::Sink(Cap::SQL_QUERY), false, &[0]),
     SinkGate {
         callee_matcher: "db.execute",
         arg_index: 0,
@@ -1286,7 +1799,7 @@ pub static GATED_SINKS: &[SinkGate] = &[
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
-            object_destination_fields: &[],
+            object_destination_fields: SQL_DRIVER_TEXT_FIELDS,
         },
     },
     // `nunjucks.renderString(src, ctx)` — Nunjucks SSTI sink.  Only the
@@ -1309,6 +1822,20 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    #[cfg(not(feature = "dynamic"))]
+    // EJS, Pug and Jade `render` / `compile` take the same (source, data)
+    // arguments.
+    SinkGate::payload_positions("ejs.render", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("ejs.compile", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("pug.render", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("pug.compile", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("jade.render", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("jade.compile", DataLabel::Sink(Cap::SSTI), true, &[0]),
     // ── Prototype pollution gates ────────────────────────────────────────
     //
     // Library-mediated recursive merge / deep-assign helpers.  Argument-
@@ -1424,10 +1951,11 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
-    // `Object.assign(target, ...sources)` is safe with constant-literal
-    // sources (`{a: 1, b: 2}`) but dangerous with attacker-controlled
-    // input (`req.body`).  Gate target out of payload_args so tainted-
-    // target alone does not fire.
+    // `Object.assign(target, ...sources)` copies own properties without
+    // recursing, so attacker input can only reach a shared prototype when
+    // `target` is one (`Object.assign(Foo.prototype, req.body)`).  The CFG
+    // gate pass drops this gate for any other target (see
+    // `SHALLOW_ASSIGN_MERGES`); the target stays out of `payload_args`.
     SinkGate {
         callee_matcher: "Object.assign",
         arg_index: 0,
@@ -1565,6 +2093,229 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    // ── Express / Node `http` response payload positions ─────────────────
+    //
+    // The flat response rules in RULES would otherwise fall back to every
+    // operand of the call, receiver included.  `res` picks up taint from a
+    // field write (`res.locals.q = req.query.q`) and client code often names
+    // a fetch `Response` `res`, so a constant `res.send("ok")` or a
+    // zero-arg `res.send()` was reported as XSS.  Body writers take the body
+    // at arg 0; `res.redirect([status,] url)` and the header setters
+    // (`res.set(name, value)`, `setHeader(name, value)`) take theirs at 0..1.
+    // `res.json` is intentionally absent: see the note on the `res.send` rule.
+    SinkGate::payload_positions("res.send", DataLabel::Sink(Cap::HTML_ESCAPE), false, &[0]),
+    SinkGate::payload_positions(
+        "res.redirect",
+        DataLabel::Sink(Cap::OPEN_REDIRECT),
+        false,
+        &[0, 1],
+    ),
+    SinkGate::payload_positions(
+        "res.set",
+        DataLabel::Sink(Cap::HEADER_INJECTION),
+        false,
+        &[0, 1],
+    ),
+    SinkGate::payload_positions(
+        "res.header",
+        DataLabel::Sink(Cap::HEADER_INJECTION),
+        false,
+        &[0, 1],
+    ),
+    SinkGate::payload_positions(
+        "res.append",
+        DataLabel::Sink(Cap::HEADER_INJECTION),
+        false,
+        &[0, 1],
+    ),
+    SinkGate::payload_positions(
+        "setHeader",
+        DataLabel::Sink(Cap::HEADER_INJECTION),
+        false,
+        &[0, 1],
+    ),
+    SinkGate::payload_positions("res.sendFile", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("res.download", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    // ── String-evaluating timers ─────────────────────────────────────────
+    //
+    // `setTimeout(code, ms)` / `setInterval(code, ms)` compile a string
+    // first argument like `eval`.  The usual argument is a callback, so the
+    // CFG gate pass keeps these gates only when arg 0 is a string by
+    // construction (see `STRING_EVALUATING_TIMERS`).  Exact-only (`=`) so
+    // `socket.setTimeout(ms)` / `req.setTimeout(ms)` never match.
+    SinkGate::payload_positions("=setTimeout", DataLabel::Sink(Cap::CODE_EXEC), true, &[0]),
+    SinkGate::payload_positions("=setInterval", DataLabel::Sink(Cap::CODE_EXEC), true, &[0]),
+    SinkGate::payload_positions(
+        "window.setTimeout",
+        DataLabel::Sink(Cap::CODE_EXEC),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "window.setInterval",
+        DataLabel::Sink(Cap::CODE_EXEC),
+        true,
+        &[0],
+    ),
+    // ── Query-builder raw SQL text (TypeORM / MikroORM) ──────────────────
+    //
+    // `repo.createQueryBuilder('u').where(\`u.name = '${name}'\`)` and the
+    // other `QUERY_BUILDER_SQL_TEXT_METHODS` reach these gates through the
+    // `QueryBuilder.<method>` canonical callee.  Arg 0 is SQL text; the
+    // parameters object at arg 1 is bound.  Gate-only (no flat rule) so the
+    // CFG gate pass can drop the sink for an object / `Brackets` / callback
+    // condition.
+    SinkGate::payload_positions(
+        "QueryBuilder.where",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.andWhere",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.orWhere",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.having",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.andHaving",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.orHaving",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.orderBy",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.addOrderBy",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.groupBy",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.addGroupBy",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.select",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "QueryBuilder.addSelect",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    // ── `vm` code compilation and `fs.appendFile` payload positions ──────
+    //
+    // `vm.runInNewContext(code, sandbox)` compiles arg 0; the sandbox and
+    // options objects are data.  `fs.appendFile(path, data)` writes arg 1,
+    // which is not a traversal vector.
+    SinkGate::payload_positions(
+        "vm.runInNewContext",
+        DataLabel::Sink(Cap::CODE_EXEC),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "vm.runInThisContext",
+        DataLabel::Sink(Cap::CODE_EXEC),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "vm.runInContext",
+        DataLabel::Sink(Cap::CODE_EXEC),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "vm.compileFunction",
+        DataLabel::Sink(Cap::CODE_EXEC),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions("vm.Script", DataLabel::Sink(Cap::CODE_EXEC), true, &[0]),
+    SinkGate::payload_positions("fs.appendFile", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions(
+        "fs.appendFileSync",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    // ── `fs` write payload positions ─────────────────────────────────────
+    //
+    // Path traversal needs taint in the path.  The written content (arg 1)
+    // and the options object are not traversal vectors, so logging request
+    // data to a fixed file is not a FILE_IO finding.
+    SinkGate::payload_positions("fs.writeFile", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions(
+        "fs.writeFileSync",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "fs.createWriteStream",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "fs.promises.writeFile",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "fs.promises.appendFile",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "FileSystemPromisesNs.writeFile",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "FileSystemPromisesNs.appendFile",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
 ];
 
 pub static KINDS: Map<&'static str, Kind> = phf_map! {
@@ -1606,6 +2357,10 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "call_expression"       => Kind::CallFn,
     "new_expression"        => Kind::CallFn,
     "assignment_expression" => Kind::Assignment,
+    // `x += y`, `x ??= y`: read-modify-write, see `cfg::rmw_assignment`.
+    "augmented_assignment_expression" => Kind::Assignment,
+    // `i++` / `--i`: read-modify-write, see `cfg::rmw_assignment`.
+    "update_expression"     => Kind::Assignment,
     "variable_declaration"  => Kind::CallWrapper,
     "lexical_declaration"   => Kind::CallWrapper,
     "expression_statement"  => Kind::CallWrapper,
@@ -1646,6 +2401,30 @@ pub static PARAM_CONFIG: ParamConfig = ParamConfig {
 pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
     let mut rules = Vec::new();
 
+    // Astro endpoints read request data from the `APIContext` (`ctx` /
+    // `context`) or the `Astro` global.  `url.origin` and `url.host` are left
+    // out: the site's own origin is not attacker input.
+    if ctx.has(DetectedFramework::Astro) {
+        rules.push(RuntimeLabelRule {
+            matchers: [
+                "url.searchParams",
+                "url.search",
+                "url.pathname",
+                "request",
+                "params",
+            ]
+            .iter()
+            .flat_map(|leaf| {
+                ["ctx", "context", "Astro"]
+                    .iter()
+                    .map(move |root| format!("{root}.{leaf}"))
+            })
+            .collect(),
+            label: DataLabel::Source(Cap::all()),
+            case_sensitive: false,
+        });
+    }
+
     if ctx.has(DetectedFramework::Koa) {
         rules.push(RuntimeLabelRule {
             matchers: vec![
@@ -1671,19 +2450,34 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
             label: DataLabel::Source(Cap::all()),
             case_sensitive: false,
         });
+        // `ctx.body` is an alias of `ctx.response.body`; both are written
+        // as assignment targets.
         rules.push(RuntimeLabelRule {
-            matchers: vec!["ctx.body".into()],
+            matchers: vec!["ctx.body".into(), "ctx.response.body".into()],
             label: DataLabel::Sink(Cap::HTML_ESCAPE),
             case_sensitive: false,
         });
+        // A redirect sends the browser elsewhere: open redirect, not SSRF.
         rules.push(RuntimeLabelRule {
-            matchers: vec!["ctx.redirect".into()],
-            label: DataLabel::Sink(Cap::SSRF),
+            matchers: vec![
+                "ctx.redirect".into(),
+                "ctx.response.redirect".into(),
+                // Koa's own response prototype redirects through `this`.
+                "this.redirect".into(),
+            ],
+            label: DataLabel::Sink(Cap::OPEN_REDIRECT),
             case_sensitive: false,
         });
+        // Header setters write a response header, so the risk is CRLF
+        // injection; HTML escaping does nothing for them.
         rules.push(RuntimeLabelRule {
-            matchers: vec!["ctx.set".into(), "ctx.append".into()],
-            label: DataLabel::Sink(Cap::HTML_ESCAPE),
+            matchers: vec![
+                "ctx.set".into(),
+                "ctx.append".into(),
+                "ctx.response.set".into(),
+                "ctx.response.append".into(),
+            ],
+            label: DataLabel::Sink(Cap::HEADER_INJECTION),
             case_sensitive: false,
         });
     }
@@ -1711,7 +2505,7 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
         });
         rules.push(RuntimeLabelRule {
             matchers: vec!["reply.redirect".into()],
-            label: DataLabel::Sink(Cap::SSRF),
+            label: DataLabel::Sink(Cap::OPEN_REDIRECT),
             case_sensitive: false,
         });
         rules.push(RuntimeLabelRule {
@@ -1721,10 +2515,294 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
         });
         rules.push(RuntimeLabelRule {
             matchers: vec!["reply.header".into(), "reply.headers".into()],
-            label: DataLabel::Sink(Cap::HTML_ESCAPE),
+            label: DataLabel::Sink(Cap::HEADER_INJECTION),
             case_sensitive: false,
         });
     }
 
     rules
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::labels::{
+        Cap, ClassificationContext, DataLabel, classify_all, classify_gated_matches,
+        classify_gated_sink,
+    };
+    use std::collections::HashMap;
+
+    fn shell_sink(labels: &[DataLabel]) -> bool {
+        labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+    }
+
+    fn gated_payload(lang: &str, callee: &str) -> Option<Vec<usize>> {
+        let gates = classify_gated_sink(lang, callee, |_| None, |_| None, |_| false);
+        gates.first().map(|g| g.payload_args.to_vec())
+    }
+
+    #[test]
+    fn receiver_exec_methods_are_not_shell_sinks() {
+        for lang in ["javascript", "typescript"] {
+            for callee in [
+                "re.exec",
+                "/^Bearer (.+)$/.exec",
+                "SEMVER.exec",
+                "q.exec",
+                "db.exec",
+                "this.exec",
+                "stmt.execSync",
+            ] {
+                assert!(
+                    !shell_sink(&classify_all(lang, callee, None)),
+                    "{lang}: `{callee}` must not be a flat shell sink"
+                );
+            }
+            // sqlite `db.exec(sql)` runs SQL.
+            assert!(
+                classify_all(lang, "db.exec", None).contains(&DataLabel::Sink(Cap::SQL_QUERY)),
+                "{lang}: db.exec should be a SQL sink"
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_child_process_forms_are_shell_sinks_on_arg_zero() {
+        for lang in ["javascript", "typescript"] {
+            for callee in [
+                "child_process.exec",
+                "child_process.execSync",
+                "child_process.execFile",
+                "child_process.execFileSync",
+                "child_process.spawn",
+                "child_process.spawnSync",
+                "child_process.fork",
+            ] {
+                assert!(
+                    shell_sink(&classify_all(lang, callee, None)),
+                    "{lang}: `{callee}` should be a shell sink"
+                );
+                assert_eq!(
+                    gated_payload(lang, callee),
+                    Some(vec![0]),
+                    "{lang}: {callee}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn child_process_import_binding_gates_alias_and_destructured_calls() {
+        let mut imports: HashMap<String, String> = HashMap::new();
+        imports.insert("cp".into(), "child_process".into());
+        imports.insert("spawn".into(), "node:child_process".into());
+        imports.insert("fork".into(), "redux-saga/effects".into());
+        imports.insert("re".into(), "./patterns".into());
+        let ctx = ClassificationContext {
+            local_imports: Some(&imports),
+        };
+        for lang in ["javascript", "typescript"] {
+            for callee in ["cp.exec", "cp.spawnSync", "cp.fork", "spawn"] {
+                let hits = classify_gated_matches(lang, callee, Some(&ctx));
+                let hit = hits
+                    .iter()
+                    .find(|m| m.label == DataLabel::Sink(Cap::SHELL_ESCAPE))
+                    .unwrap_or_else(|| panic!("{lang}: `{callee}` should be gated in"));
+                assert_eq!(hit.payload_args, &[0], "{lang}: {callee}");
+            }
+            for callee in ["fork", "re.exec", "db.exec", "exec"] {
+                let hits = classify_gated_matches(lang, callee, Some(&ctx));
+                assert!(
+                    hits.is_empty(),
+                    "{lang}: `{callee}` is not bound to child_process, got {hits:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_filename_binding_confines_a_path() {
+        let mut imports: HashMap<String, String> = HashMap::new();
+        imports.insert("sanitize".into(), "sanitize-filename".into());
+        imports.insert("sanitizeFilename".into(), "sanitize-filename".into());
+        imports.insert("sanitizeHtml".into(), "sanitize-html".into());
+        let ctx = ClassificationContext {
+            local_imports: Some(&imports),
+        };
+        let file_io = DataLabel::Sanitizer(Cap::FILE_IO);
+        for lang in ["javascript", "typescript"] {
+            for callee in ["sanitize", "sanitizeFilename"] {
+                let hits = classify_gated_matches(lang, callee, Some(&ctx));
+                assert!(
+                    hits.iter().any(|m| m.label == file_io),
+                    "{lang}: `{callee}` is bound to sanitize-filename"
+                );
+            }
+            // A `sanitize` bound elsewhere, or not bound at all, is not it.
+            let other = classify_gated_matches(lang, "sanitizeHtml", Some(&ctx));
+            assert!(!other.iter().any(|m| m.label == file_io), "{lang}");
+            let unbound = classify_gated_matches(lang, "sanitizeFileName", Some(&ctx));
+            assert!(!unbound.iter().any(|m| m.label == file_io), "{lang}");
+            let no_view = classify_gated_matches(lang, "sanitize", None);
+            assert!(!no_view.iter().any(|m| m.label == file_io), "{lang}");
+        }
+    }
+
+    #[test]
+    fn fs_import_binding_restricts_written_data() {
+        let mut imports: HashMap<String, String> = HashMap::new();
+        imports.insert("writeFileSync".into(), "node:fs".into());
+        imports.insert("renameSync".into(), "fs".into());
+        imports.insert("readFile".into(), "fs/promises".into());
+        let ctx = ClassificationContext {
+            local_imports: Some(&imports),
+        };
+        let write = classify_gated_matches("javascript", "writeFileSync", Some(&ctx));
+        assert_eq!(write.len(), 1);
+        assert_eq!(write[0].label, DataLabel::Sink(Cap::FILE_IO));
+        assert_eq!(write[0].payload_args, &[0]);
+        let rename = classify_gated_matches("typescript", "renameSync", Some(&ctx));
+        assert_eq!(rename.len(), 1);
+        assert_eq!(rename[0].payload_args, &[0, 1]);
+        // fs/promises imports check the path alone, and both paths of a copy.
+        let promises = classify_gated_matches("javascript", "readFile", Some(&ctx));
+        assert_eq!(promises.len(), 1);
+        assert_eq!(promises[0].payload_args, &[0]);
+        imports.insert("copyFile".into(), "node:fs/promises".into());
+        let ctx = ClassificationContext {
+            local_imports: Some(&imports),
+        };
+        let copy = classify_gated_matches("typescript", "copyFile", Some(&ctx));
+        assert_eq!(copy.len(), 1);
+        assert_eq!(copy[0].payload_args, &[0, 1]);
+        // The flat `fs.*` write sinks check the path, not the content.
+        for callee in ["fs.writeFile", "fs.writeFileSync", "fs.promises.writeFile"] {
+            assert_eq!(
+                gated_payload("javascript", callee),
+                Some(vec![0]),
+                "{callee}"
+            );
+            assert_eq!(
+                gated_payload("typescript", callee),
+                Some(vec![0]),
+                "{callee}"
+            );
+        }
+    }
+
+    #[test]
+    fn function_constructor_and_vm_are_code_exec_sinks() {
+        let code_exec = |labels: &[DataLabel]| {
+            labels
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::CODE_EXEC)))
+        };
+        for lang in ["javascript", "typescript"] {
+            for callee in [
+                "Function",
+                "vm.runInNewContext",
+                "vm.Script",
+                "vm.compileFunction",
+            ] {
+                assert!(
+                    code_exec(&classify_all(lang, callee, None)),
+                    "{lang}: {callee}"
+                );
+            }
+            // `=Function` is exact-only: a method named Function is not the
+            // global constructor.
+            assert!(!code_exec(&classify_all(lang, "obj.Function", None)));
+            assert_eq!(gated_payload(lang, "vm.runInNewContext"), Some(vec![0]));
+        }
+    }
+
+    #[test]
+    fn browser_navigation_is_open_redirect_not_ssrf() {
+        for lang in ["javascript", "typescript"] {
+            for callee in ["window.open", "location.assign", "location.replace"] {
+                let labels = classify_all(lang, callee, None);
+                assert!(
+                    labels.contains(&DataLabel::Sink(Cap::OPEN_REDIRECT)),
+                    "{lang}: {callee} -> {labels:?}"
+                );
+                assert!(
+                    !labels
+                        .iter()
+                        .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SSRF))),
+                    "{lang}: {callee} must not be SSRF, got {labels:?}"
+                );
+            }
+            // Header setters are header-injection sinks only.
+            for callee in ["res.set", "res.header"] {
+                let labels = classify_all(lang, callee, None);
+                assert!(
+                    !labels
+                        .iter()
+                        .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE))),
+                    "{lang}: {callee} must not be an XSS sink, got {labels:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sql_driver_gates_check_config_object_sql_text_only() {
+        for lang in ["javascript", "typescript"] {
+            for callee in [
+                "pool.query",
+                "client.query",
+                "connection.query",
+                "db.execute",
+            ] {
+                let gates = classify_gated_sink(lang, callee, |_| None, |_| None, |_| false);
+                let sql = gates
+                    .iter()
+                    .find(|g| g.label == DataLabel::Sink(Cap::SQL_QUERY))
+                    .unwrap_or_else(|| panic!("{lang}: {callee} gate"));
+                assert_eq!(sql.payload_args, &[0]);
+                assert_eq!(sql.object_destination_fields, &["text", "sql"]);
+            }
+        }
+    }
+
+    #[test]
+    fn query_builder_text_methods_are_gated_sql_sinks() {
+        for lang in ["javascript", "typescript"] {
+            for callee in [
+                "QueryBuilder.where",
+                "QueryBuilder.andWhere",
+                "QueryBuilder.orderBy",
+                "QueryBuilder.select",
+            ] {
+                assert_eq!(
+                    gated_payload(lang, callee),
+                    Some(vec![0]),
+                    "{lang}: {callee}"
+                );
+            }
+            // The builder's terminal methods and bare `where` are not sinks.
+            assert_eq!(gated_payload(lang, "QueryBuilder.getMany"), None);
+            assert_eq!(gated_payload(lang, "where"), None);
+        }
+    }
+
+    #[test]
+    fn response_sinks_exclude_the_receiver() {
+        for lang in ["javascript", "typescript"] {
+            for (callee, payload) in [
+                ("res.send", vec![0]),
+                ("res.redirect", vec![0, 1]),
+                ("res.set", vec![0, 1]),
+                ("res.setHeader", vec![0, 1]),
+                ("res.sendFile", vec![0]),
+            ] {
+                assert_eq!(
+                    gated_payload(lang, callee),
+                    Some(payload),
+                    "{lang}: {callee}"
+                );
+            }
+        }
+    }
 }

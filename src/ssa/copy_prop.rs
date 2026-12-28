@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ir::*;
 use crate::cfg::Cfg;
@@ -10,7 +10,7 @@ use crate::cfg::Cfg;
 /// all uses of the destination value to use the source value directly.
 ///
 /// Returns `(copies_eliminated, resolved_replacement_map)`. The replacement map
-/// maps each eliminated destination SsaValue to its transitive root source
+/// maps each known copy destination SsaValue to its transitive root source
 /// SsaValue, used downstream by alias analysis to recover base-variable
 /// aliasing relationships.
 pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue, SsaValue>) {
@@ -22,10 +22,48 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
             if let SsaOp::Assign(uses) = &inst.op {
                 if uses.len() == 1 {
                     let src = uses[0];
+                    // A variable's definition after a call that may write it
+                    // through a reference parameter is a new value of it.
+                    if body.call_writebacks.contains_key(&inst.value) {
+                        continue;
+                    }
                     let info = &cfg[inst.cfg_node];
+                    if info
+                        .c_array_operation
+                        .is_some_and(crate::cfg::CArrayOperation::is_declaration)
+                        && inst.var_name == info.taint.defines
+                    {
+                        // An initializer copies values into fresh storage.
+                        continue;
+                    }
+                    if info.cross_body_operand != crate::cfg::CrossBodyOperand::None
+                        && inst.var_name == info.taint.defines
+                    {
+                        continue;
+                    }
+                    // Flattened Python expressions can mention just one
+                    // binding without returning that binding's value.
+                    if info
+                        .python_value
+                        .as_ref()
+                        .is_some_and(|shape| *shape != crate::cfg::PythonValue::Name)
+                    {
+                        continue;
+                    }
+                    // A constant-index element read (`parts[0]`) is a value of
+                    // its own: branch checks and the synthetic element-read
+                    // calls name it, so it must stay distinct from `parts`.
+                    if !info.elem_reads.is_empty()
+                        && inst
+                            .var_name
+                            .as_deref()
+                            .is_some_and(|n| info.elem_reads.iter().any(|e| &**e == n))
+                    {
+                        continue;
+                    }
                     // Skip if the node has labels, sanitizers, sources, sinks
                     // have semantic meaning that must be preserved.
-                    if !info.taint.labels.is_empty() {
+                    if !info.taint.labels.is_empty() || info.bson_structure.is_some() {
                         continue;
                     }
                     // Skip numeric-length reads (`arr.length`, `map.size`, etc.):
@@ -37,9 +75,14 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                     if info.is_numeric_length_access {
                         continue;
                     }
+                    // A numeric conversion (`$n = (int) $x`) is not a copy of
+                    // its operand: the taint transfer clears the value.
+                    if info.yields_number {
+                        continue;
+                    }
                     // Skip Assigns whose CFG node carries a `string_prefix`
                     // (template literals or `"lit" + var` RHS recognised by
-                    // `extract_template_prefix`).  The abstract-interpretation
+                    // `template_prefix_of`).  The abstract-interpretation
                     // `transfer_abstract` consumes that prefix to seed a
                     // StringFact on the Assign's SSA value, which downstream
                     // SSRF suppression reads.  Propagating past this Assign
@@ -48,6 +91,29 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                     // `is_call_abstract_safe` falls through to a tainted-flow
                     // emission even on safe fixed-host URLs.
                     if info.string_prefix.is_some() {
+                        continue;
+                    }
+                    // Skip bindings with a declared type
+                    // (`c := &http.Client{Timeout: t}` lowers to
+                    // `Assign([t])`).  The type belongs to the destination,
+                    // not to the single operand, so folding the copy would
+                    // hand the call receiver the operand's type instead.
+                    if info.decl_type.is_some() {
+                        continue;
+                    }
+                    // Skip Go map-membership lookups (`_, ok := m[k]`).  The
+                    // presence flag only shares its operand with the key; it
+                    // is not a copy of it.  Folding it would repoint the
+                    // `if !ok` condition at the key, and the allowlist
+                    // narrowing needs the condition to name the lookup.
+                    if info.membership_lookup.is_some() {
+                        continue;
+                    }
+                    // Skip a Rust `if` or `match` arm value that defines the
+                    // bound name (`Ok(p) => p` in `let c = match ..`).  Later
+                    // guards test that name, and folding the copy would leave
+                    // their narrowing on a value nothing reads.
+                    if info.value_arm {
                         continue;
                     }
                     replace_map.insert(inst.value, src);
@@ -69,6 +135,7 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
 
     // 3. Rewrite all uses
     let mut count = 0;
+    let mut retained = HashSet::new();
     for block in &mut body.blocks {
         // Rewrite phi operands
         for phi in &mut block.phis {
@@ -80,6 +147,11 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                 }
             }
         }
+
+        // Rewrite what the terminator reads.  The copy is turned into a Nop
+        // below, so a `Return(Some(v))`, branch condition or switch scrutinee
+        // left on it would read a value with no definition.
+        rewrite_terminator_uses(&mut block.terminator, &resolved);
 
         // Rewrite body instructions
         for inst in &mut block.body {
@@ -97,10 +169,20 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                             *rv = root;
                         }
                     }
-                    for arg in args.iter_mut() {
-                        for val in arg.iter_mut() {
+                    for (position, arg) in args.iter_mut().enumerate() {
+                        // Object-field filters match the name used at the call.
+                        // Replacing that operand with its source changes which
+                        // binding the destination names. Other uses can fold.
+                        let keep_names = cfg[inst.cfg_node].call.gate_filters.iter().any(|gate| {
+                            gate.destination_uses.is_some() && gate.payload_args.contains(&position)
+                        });
+                        for val in arg {
                             if let Some(&root) = resolved.get(val) {
-                                *val = root;
+                                if keep_names {
+                                    retained.insert(*val);
+                                } else {
+                                    *val = root;
+                                }
                             }
                         }
                     }
@@ -113,7 +195,7 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
     // 4. Convert copy instructions to Nop (DCE will clean up)
     for block in &mut body.blocks {
         for inst in &mut block.body {
-            if resolved.contains_key(&inst.value) {
+            if resolved.contains_key(&inst.value) && !retained.contains(&inst.value) {
                 inst.op = SsaOp::Nop;
                 count += 1;
             }
@@ -121,6 +203,34 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
     }
 
     (count, resolved)
+}
+
+/// Point the values a terminator reads at their copy roots.
+fn rewrite_terminator_uses(term: &mut Terminator, resolved: &HashMap<SsaValue, SsaValue>) {
+    use crate::constraint::lower::{ConditionExpr, Operand};
+    let fix = |v: &mut SsaValue| {
+        if let Some(&root) = resolved.get(v) {
+            *v = root;
+        }
+    };
+    match term {
+        Terminator::Return(Some(v)) => fix(v),
+        Terminator::Switch { scrutinee, .. } => fix(scrutinee),
+        Terminator::Branch { condition, .. } => match condition.as_deref_mut() {
+            Some(ConditionExpr::BoolTest { var, .. })
+            | Some(ConditionExpr::NullCheck { var, .. })
+            | Some(ConditionExpr::TypeCheck { var, .. }) => fix(var),
+            Some(ConditionExpr::Comparison { lhs, rhs, .. }) => {
+                for operand in [lhs, rhs] {
+                    if let Operand::Value(v) = operand {
+                        fix(v);
+                    }
+                }
+            }
+            Some(ConditionExpr::Unknown) | None => {}
+        },
+        Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+    }
 }
 
 /// Chase the replacement chain to find the root value.
@@ -216,6 +326,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);
@@ -300,6 +411,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);
@@ -371,6 +483,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         (cfg, body)
     }
@@ -496,6 +609,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 0, "two-operand Assign is not a copy");
@@ -578,6 +692,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 1, "v1 should be eliminated");
@@ -678,6 +793,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, _map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 1);
@@ -729,9 +845,156 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
         let (eliminated, map) = copy_propagate(&mut body, &cfg);
         assert_eq!(eliminated, 0);
         assert!(map.is_empty());
+    }
+
+    /// `return b` lowers to a copy of `b` that only the terminator reads.
+    /// The copy becomes a Nop, so the terminator has to move to the root or
+    /// the returned value has no definition (and no taint) any more.
+    #[test]
+    fn return_terminator_follows_the_copy_root() {
+        let (cfg, mut body) = build_two_inst_body(|_| {});
+        body.blocks[0].terminator = Terminator::Return(Some(SsaValue(1)));
+        let (eliminated, _map) = copy_propagate(&mut body, &cfg);
+        assert_eq!(eliminated, 1);
+        assert!(matches!(body.blocks[0].body[1].op, SsaOp::Nop));
+        assert!(matches!(
+            body.blocks[0].terminator,
+            Terminator::Return(Some(SsaValue(0)))
+        ));
+    }
+
+    #[test]
+    fn branch_condition_and_switch_scrutinee_follow_the_copy_root() {
+        use crate::constraint::lower::{CompOp, ConditionExpr, Operand};
+        use petgraph::graph::NodeIndex;
+        let (cfg, mut body) = build_two_inst_body(|_| {});
+        body.blocks[0].terminator = Terminator::Branch {
+            cond: NodeIndex::new(1),
+            true_blk: BlockId(0),
+            false_blk: BlockId(0),
+            condition: Some(Box::new(ConditionExpr::Comparison {
+                lhs: Operand::Value(SsaValue(1)),
+                op: CompOp::Eq,
+                rhs: Operand::Unknown,
+            })),
+        };
+        copy_propagate(&mut body, &cfg);
+        match &body.blocks[0].terminator {
+            Terminator::Branch {
+                condition: Some(c), ..
+            } => match &**c {
+                ConditionExpr::Comparison { lhs, .. } => {
+                    assert!(matches!(lhs, Operand::Value(SsaValue(0))))
+                }
+                other => panic!("unexpected condition {other:?}"),
+            },
+            other => panic!("unexpected terminator {other:?}"),
+        }
+
+        let (cfg, mut body) = build_two_inst_body(|_| {});
+        body.blocks[0].terminator = Terminator::Switch {
+            scrutinee: SsaValue(1),
+            targets: SmallVec::new(),
+            default: BlockId(0),
+            case_values: SmallVec::new(),
+        };
+        copy_propagate(&mut body, &cfg);
+        assert!(matches!(
+            body.blocks[0].terminator,
+            Terminator::Switch {
+                scrutinee: SsaValue(0),
+                ..
+            }
+        ));
+    }
+
+    /// A copy that is kept (labelled node) must leave its terminator alone.
+    #[test]
+    fn return_terminator_of_a_kept_copy_is_unchanged() {
+        use crate::labels::{Cap, DataLabel};
+        use smallvec::smallvec;
+        let (cfg, mut body) = build_two_inst_body(|info| {
+            info.taint.labels = smallvec![DataLabel::Sanitizer(Cap::SHELL_ESCAPE)];
+        });
+        body.blocks[0].terminator = Terminator::Return(Some(SsaValue(1)));
+        copy_propagate(&mut body, &cfg);
+        assert!(matches!(
+            body.blocks[0].terminator,
+            Terminator::Return(Some(SsaValue(1)))
+        ));
+    }
+
+    /// `_, ok := allowed[cmd]` shares its operand with the key but is not a
+    /// copy of it, so it stays an assignment and the branch on `ok` keeps
+    /// naming the lookup.
+    #[test]
+    fn membership_lookup_is_not_a_copy() {
+        let mut cfg: Cfg = Graph::new();
+        let n0 = cfg.add_node(make_cfg_node(StmtKind::Seq));
+        let mut lookup = make_cfg_node(StmtKind::Seq);
+        lookup.membership_lookup = Some(crate::cfg::MembershipLookup {
+            result_var: "ok".into(),
+            base: "allowed".into(),
+            key: "cmd".into(),
+            value_var: None,
+            filled_elsewhere: false,
+        });
+        let n1 = cfg.add_node(lookup);
+
+        let mut body = SsaBody {
+            blocks: vec![SsaBlock {
+                id: BlockId(0),
+                phis: vec![],
+                body: vec![
+                    SsaInst {
+                        value: SsaValue(0),
+                        op: SsaOp::Const(Some("x".into())),
+                        cfg_node: n0,
+                        var_name: Some("cmd".into()),
+                        span: (0, 2),
+                    },
+                    SsaInst {
+                        value: SsaValue(1),
+                        op: SsaOp::Assign(SmallVec::from_elem(SsaValue(0), 1)),
+                        cfg_node: n1,
+                        var_name: Some("ok".into()),
+                        span: (3, 5),
+                    },
+                ],
+                terminator: Terminator::Return(Some(SsaValue(1))),
+                preds: SmallVec::new(),
+                succs: SmallVec::new(),
+            }],
+            entry: BlockId(0),
+            value_defs: vec![
+                ValueDef {
+                    var_name: Some("cmd".into()),
+                    cfg_node: n0,
+                    block: BlockId(0),
+                },
+                ValueDef {
+                    var_name: Some("ok".into()),
+                    cfg_node: n1,
+                    block: BlockId(0),
+                },
+            ],
+            cfg_node_map: [(n0, SsaValue(0)), (n1, SsaValue(1))].into_iter().collect(),
+            exception_edges: vec![],
+            field_interner: crate::ssa::ir::FieldInterner::default(),
+            field_writes: Default::default(),
+            synthetic_externals: Default::default(),
+            slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
+        };
+
+        let (eliminated, copy_map) = copy_propagate(&mut body, &cfg);
+        assert_eq!(eliminated, 0);
+        assert!(copy_map.is_empty());
+        assert!(matches!(body.blocks[0].body[1].op, SsaOp::Assign(_)));
     }
 }

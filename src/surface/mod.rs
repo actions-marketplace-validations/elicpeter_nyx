@@ -30,6 +30,7 @@ pub mod exposure;
 pub mod external;
 pub mod graph;
 pub mod lang;
+mod leaf_match;
 pub mod reachability;
 pub mod risk;
 
@@ -347,6 +348,8 @@ pub fn cap_labels(bits: u32) -> Vec<&'static str> {
         (Cap::OPEN_REDIRECT, "open-redirect"),
         (Cap::XXE, "xxe"),
         (Cap::PROTOTYPE_POLLUTION, "prototype-pollution"),
+        (Cap::LOG_INJECTION, "log-injection"),
+        (Cap::TRUST_BOUNDARY, "trust-boundary"),
         (Cap::CRYPTO, "weak-crypto"),
         (Cap::DATA_EXFIL, "data-exfil"),
         (Cap::UNAUTHORIZED_ID, "unauthorized-id"),

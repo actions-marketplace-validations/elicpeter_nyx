@@ -195,6 +195,7 @@ mod spec_strategies {
         );
         diag.evidence = Some(Evidence::default());
         let summary = FuncSummary {
+            variadic_min_arity: None,
             name: "read_path".into(),
             file_path: "tests/dynamic_fixtures/spec_strategies/func_summary_walk.rs".into(),
             lang: "rust".into(),
@@ -216,6 +217,7 @@ mod spec_strategies {
             rust_wildcards: None,
             hierarchy_edges: vec![],
             entry_kind: None,
+            param_lifetimes: None,
         };
         let spec = derive_from_func_summary(&diag, diag.evidence.as_ref().unwrap(), Some(&summary))
             .expect("summary strategy must succeed");

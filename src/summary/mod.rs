@@ -15,12 +15,22 @@
 //! Same-name collisions across files are merged conservatively: capabilities
 //! are unioned and booleans are OR-ed so no true positive is silently dropped.
 
+mod body_cell;
+pub mod deps;
+#[cfg(not(feature = "dynamic"))]
+pub mod field_flow;
+pub mod lifetime;
+
 pub mod points_to;
+pub mod selector;
 pub mod ssa_summary;
 
 use crate::labels::Cap;
+use crate::summary::deps::{Fp, KeyedRead, MapId, NamedRead};
 use crate::summary::ssa_summary::SsaFuncSummary;
 use crate::symbol::{FuncKey, FuncKind, Lang, normalize_namespace};
+use body_cell::BodyCell;
+pub use body_cell::EncodedBody;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use smallvec::SmallVec;
@@ -51,6 +61,10 @@ use std::hash::{Hash, Hasher};
 pub struct SinkSite {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file_rel: String,
+    /// Bytes preceding the filesystem path in a package-qualified namespace.
+    #[cfg_attr(feature = "dynamic", serde(skip))]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub package_prefix_len: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub line: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -66,6 +80,12 @@ pub struct SinkSite {
 }
 
 impl SinkSite {
+    pub(crate) fn diagnostic_path(&self) -> &str {
+        self.file_rel
+            .get(self.package_prefix_len as usize..)
+            .unwrap_or(&self.file_rel)
+    }
+
     /// Dedup key: two sites with the same `(file_rel, line, col, cap)`
     /// describe the same consumption and collapse on merge.  `from_chain`
     /// is intentionally excluded, the upgrade rule in [`union_sink_sites`]
@@ -79,6 +99,7 @@ impl SinkSite {
     pub fn cap_only(cap: Cap) -> Self {
         Self {
             file_rel: String::new(),
+            package_prefix_len: 0,
             line: 0,
             col: 0,
             snippet: String::new(),
@@ -99,6 +120,7 @@ pub struct SinkSiteLocator<'a> {
     pub tree: &'a tree_sitter::Tree,
     pub bytes: &'a [u8],
     pub file_rel: &'a str,
+    pub package_prefix_len: u32,
 }
 
 impl<'a> SinkSiteLocator<'a> {
@@ -115,6 +137,7 @@ impl<'a> SinkSiteLocator<'a> {
         let snippet = line_snippet(self.bytes, byte).unwrap_or_default();
         SinkSite {
             file_rel: self.file_rel.to_string(),
+            package_prefix_len: self.package_prefix_len,
             line: (point.row + 1) as u32,
             col: (point.column + 1) as u32,
             snippet,
@@ -199,6 +222,9 @@ const SYNTHETIC_DISAMBIG_BIT: u32 = 0x8000_0000;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct CalleeSite {
     pub name: String,
+    /// This call site can use a configured model when resolution has no target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_return_model: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arity: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +296,7 @@ where
         .collect())
 }
 
+#[cfg(feature = "dynamic")]
 /// Serialisable summary of a single function's taint behaviour.
 ///
 /// One of these is produced per function during **pass 1** of a scan and
@@ -312,6 +339,10 @@ pub struct FuncSummary {
     // ── Signature information ────────────────────────────────────────────
     /// Total number of parameters (including `self`/`&self` for methods).
     pub param_count: usize,
+
+    /// Minimum supplied arguments for a C-style variadic declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variadic_min_arity: Option<u32>,
 
     /// Parameter names in declaration order.
     pub param_names: Vec<String>,
@@ -438,6 +469,227 @@ pub struct FuncSummary {
     /// semantics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_kind: Option<crate::entry_points::EntryKind>,
+    /// C / C++ only: what the function does to the memory its pointer
+    /// parameters hold, per parameter slot (see [`lifetime::ParamLifetime`]).
+    /// `None` when it was not summarised (another language, a method, a
+    /// parameter list read by name only); `Some` with no entries when no
+    /// parameter is read, released, kept or passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_lifetimes: Option<Vec<lifetime::ParamLifetime>>,
+}
+#[cfg(not(feature = "dynamic"))]
+/// Serialisable summary of a single function's taint behaviour.
+///
+/// One of these is produced per function during **pass 1** of a scan and
+/// persisted to the `function_summaries` SQLite table.  During **pass 2** the
+/// full set of summaries across every file is loaded into memory so the taint
+/// engine can resolve cross‑file calls.
+///
+/// Design notes
+/// ────────────
+/// * **All three cap fields are independent.**  A function can simultaneously
+///   act as a source (introduces fresh taint), a sanitizer (cleans certain
+///   bits), and a sink (passes tainted data to a dangerous operation).
+///   The old code picked a single `DataLabel` which lost information.
+///
+/// * **`propagating_params`** captures per‑argument pass‑through behaviour:
+///   which parameter indices (0‑based) flow through to the return value.
+///   This is essential for chains like `let y = transform(tainted_x); sink(y);`.
+///   The legacy boolean `propagates_taint` is kept for deserialising old JSON.
+///
+/// * **`callees`** drive call‑graph construction in `callgraph.rs`, which
+///   yields the topological order and SCC batches used between pass 1 and
+///   pass 2 (see `scan::run_topo_batches` and `scc_file_batches_with_metadata`).
+///
+/// * **`tainted_sink_params`** marks which parameter *positions* flow to
+///   internal sinks and is consumed by SSA callee resolution
+///   (`ssa_transfer::mod.rs` `resolve_callee`) to build the per-parameter
+///   `param_to_sink` list, so caller-side sink propagation fires on the
+///   specific argument positions rather than the whole call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FuncSummary {
+    /// Function name as it appears in the source (`my_func`, not the full path).
+    pub name: String,
+
+    /// Absolute path of the file that defines this function.
+    pub file_path: String,
+
+    /// Language slug (`"rust"`, `"javascript"`, …).
+    pub lang: String,
+
+    // ── Signature information ────────────────────────────────────────────
+    /// Total number of parameters (including `self`/`&self` for methods).
+    pub param_count: usize,
+
+    /// Minimum supplied arguments for a C-style variadic declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variadic_min_arity: Option<u32>,
+
+    /// Parameter names in declaration order.
+    pub param_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_predicate_signature: Option<Box<crate::cfg::python_predicate::Signature>>,
+
+    // ── Taint behaviour ──────────────────────────────────────────────────
+    // Stored as raw `u32` so serde doesn't need to know about `bitflags`.
+    /// Caps this function **introduces**, i.e. the return value carries
+    /// freshly‑tainted data even if no argument was tainted.
+    pub source_caps: u32,
+
+    /// Caps this function **cleans**, passing tainted data through this
+    /// function strips the corresponding bits.
+    pub sanitizer_caps: u32,
+
+    /// Caps this function **consumes unsafely**, calling it with tainted
+    /// arguments that still carry these bits is a finding.
+    pub sink_caps: u32,
+
+    /// Which parameter indices (0‑based) flow through to the return value.
+    #[serde(default)]
+    pub propagating_params: Vec<usize>,
+
+    /// Legacy field, kept only for deserialising old JSON from SQLite.
+    /// New code should use `propagating_params` instead.
+    #[serde(default, skip_serializing)]
+    pub propagates_taint: bool,
+
+    /// Indices of parameters that flow to internal sinks (0‑based).
+    pub tainted_sink_params: Vec<usize>,
+
+    /// Per-parameter [`SinkSite`] records, mirrors
+    /// [`SsaFuncSummary::param_to_sink`] so the coarse legacy summary also
+    /// carries primary sink-location attribution through the two-pass
+    /// architecture.  Empty when the extractor lacked tree access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_to_sink: Vec<(usize, SmallVec<[SinkSite; 1]>)>,
+
+    /// Per-call-site metadata for every function/method/macro invoked
+    /// inside this body (`CalleeSite`).  Carries arity, receiver,
+    /// qualifier, and call ordinal so downstream resolution does not have
+    /// to re-parse the raw callee string.
+    ///
+    /// A custom deserializer tolerates legacy on-disk rows whose callees
+    /// field was a plain `Vec<String>`; those are lifted to
+    /// `CalleeSite { name, .. }` with no additional metadata.
+    #[serde(default, deserialize_with = "deserialize_callee_sites")]
+    pub callees: Vec<CalleeSite>,
+
+    // ── Identity discriminators ──────────────────────────────────────────
+    /// Enclosing container path (class / impl / module / outer function),
+    /// segments joined with `::`.  Empty for free top-level functions.
+    #[serde(default)]
+    pub container: String,
+
+    /// Numeric discriminator for same-name siblings (closure byte offset,
+    /// nested-function occurrence index).  `None` when no sibling collision.
+    #[serde(default)]
+    pub disambig: Option<u32>,
+
+    /// Structural role of this definition.  Defaults to `Function` when
+    /// deserialising legacy JSON.
+    #[serde(default)]
+    pub kind: FuncKind,
+
+    // ── Rust-specific module-resolution metadata ────────────────────────
+    /// Crate-relative module path for this function's defining file
+    /// (e.g. `"auth::token"` for `src/auth/token.rs`). Only populated
+    /// when `lang == "rust"`. Used by the call graph to resolve
+    /// `use`-imported callees to their fully-qualified module.
+    ///
+    /// `None` for non-Rust files and for Rust files outside a recognised
+    /// `src/` tree (tests, examples, build scripts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_path: Option<String>,
+
+    /// Per-file `use`-alias map for the defining Rust source.
+    ///
+    /// Maps the local identifier introduced by a `use` declaration to its
+    /// fully qualified path (`"validate"` → `"crate::auth::token::validate"`).
+    /// Carried on every summary for the file even though it is per-file
+    /// information; the duplication keeps the persistence schema simple
+    /// and lets resolution operate purely off the caller's summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_use_map: Option<BTreeMap<String, String>>,
+
+    /// Fully qualified prefixes of any wildcard `use ...::*` imports in
+    /// the defining Rust source. Stored separately because they expand
+    /// the candidate space at resolution time rather than naming a single
+    /// alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_wildcards: Option<Vec<String>>,
+
+    /// Per-file class / trait / interface hierarchy edges captured at
+    /// CFG-construction time.  Each entry is
+    /// `(sub_container, super_container)` after language-specific
+    /// normalisation:
+    ///
+    /// * Java `class X extends Y` → `(X, Y)`; `implements I, J` → `(X, I)`, `(X, J)`
+    /// * Rust `impl Trait for Type` → `(Type, Trait)`
+    /// * TypeScript `class X extends Y implements I` → `(X, Y)`, `(X, I)`
+    /// * Python `class X(A, B)` → `(X, A)`, `(X, B)`
+    /// * PHP `class X extends Y implements I` → `(X, Y)`, `(X, I)`
+    /// * Ruby `class X < Y` → `(X, Y)`
+    /// * C++ `class X : public Y` → `(X, Y)`
+    ///
+    /// Empty for files with no declared inheritance / impl
+    /// relationships and for Go (which uses implicit interface
+    /// satisfaction, not computed).
+    ///
+    /// **Per-file duplication.**  Every `FuncSummary` produced from a
+    /// given file carries the **same** `hierarchy_edges` vector so the
+    /// information survives summary-by-summary persistence to SQLite.
+    /// `merge_summaries` deduplicates downstream when building
+    /// [`crate::callgraph::TypeHierarchyIndex`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hierarchy_edges: Vec<(String, String)>,
+
+    /// Phase-10 Next.js entry-point classification.  When `Some(_)`,
+    /// the function is treated as an externally-driven entry point
+    /// whose parameters are seeded as `TaintOrigin::Source` at SSA
+    /// entry, mirroring the way an HTTP request handler's formals are
+    /// adversary-controlled by default.  `None` for ordinary
+    /// helpers - pass-2 keeps its existing baseline-subtraction
+    /// semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_kind: Option<crate::entry_points::EntryKind>,
+
+    /// Last name segments of the calls this function makes with a
+    /// non-literal argument, recorded only when the function reads attacker
+    /// input (an attacker-kind Source, or an entry kind).  Sorted, unique.
+    /// Pass 2 reads them through [`GlobalSummaries::has_input_caller`]: a
+    /// parameter-only structural sink in a function of one of these names
+    /// keeps its security category (see
+    /// `cfg_analysis::param_basis::input_call_leaves`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_call_leaves: Vec<String>,
+
+    /// The function reads attacker input: an attacker-kind Source in its
+    /// body, or an entry kind.  Pass 2 reads it through
+    /// [`GlobalSummaries::leaf_callers`] when it accounts for the callers of
+    /// a parameter-only structural sink.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_input: bool,
+    /// C / C++ only: what the function does to the memory its pointer
+    /// parameters hold, per parameter slot (see [`lifetime::ParamLifetime`]).
+    /// `None` when it was not summarised (another language, a method, a
+    /// parameter list read by name only); `Some` with no entries when no
+    /// parameter is read, released, kept or passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_lifetimes: Option<Vec<lifetime::ParamLifetime>>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// What [`GlobalSummaries::leaf_callers`] knows about the callers of a name
+/// that share one name themselves.  Each flag is the union over every
+/// function of that caller name that makes the call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeafCaller {
+    /// One of them reads attacker input or is an entry point.
+    pub reads_input: bool,
+    /// One of them is a closure: it may be a handler passed to a framework,
+    /// and it sees the variables around it, so it counts as evidence of
+    /// input.
+    pub closure: bool,
 }
 
 // ── Cap conversion helpers ──────────────────────────────────────────────
@@ -477,6 +729,7 @@ impl FuncSummary {
             self.disambig,
             self.kind,
         )
+        .with_variadic_min_arity(self.variadic_min_arity)
     }
 
     /// Phase-04 [`FuncKey`] builder that consults a project-wide
@@ -502,6 +755,7 @@ impl FuncSummary {
             self.disambig,
             self.kind,
         )
+        .with_variadic_min_arity(self.variadic_min_arity)
     }
 }
 
@@ -521,6 +775,7 @@ pub enum CalleeResolution {
     Ambiguous(Vec<FuncKey>),
 }
 
+#[cfg(feature = "dynamic")]
 /// Structured query describing a call site.
 ///
 /// Carries every hint needed to pick the right callee *by qualified identity*
@@ -562,11 +817,124 @@ pub struct CalleeQuery<'a> {
     /// `std::env::var` in Rust the caller passes `"env"`; for `http.Get`
     /// in Go, `"http"`.  Left `None` for purely bare calls.
     pub namespace_qualifier: Option<&'a str>,
-    /// Syntactic receiver variable name.  Used only as a tie-breaker, a
-    /// variable name is a weak proxy for a class name.
+    /// Syntactic receiver: the segment right before the leaf name (`"repo"`
+    /// in `this.repo.find()`, `"super"` in `super.init()`).  Decides
+    /// whether the caller's own container may hold the target (see
+    /// [`CallReceiver`]); otherwise only a tie-breaker, since a variable
+    /// name is a weak proxy for a class name.
     pub receiver_var: Option<&'a str>,
     /// Positional-argument count at the call site.  Hard filter when set.
     pub arity: Option<usize>,
+}
+#[cfg(not(feature = "dynamic"))]
+/// Structured query describing a call site.
+///
+/// Carries every hint needed to pick the right callee *by qualified identity*
+/// first and only fall back on bare-leaf lookup as a last resort.  The old
+/// entry points (`resolve_callee_key`, `resolve_callee_key_with_container`)
+/// are now thin wrappers that build a `CalleeQuery` with partial information.
+///
+/// Hint categories, ordered from strongest to weakest:
+///
+/// * `receiver_type`, authoritative class/impl/module name (e.g. from
+///   type inference or a `use ...` resolution). When set, the resolver
+///   *requires* the callee's container to equal this name and refuses to
+///   fall back to a leaf-name collision if the qualified lookup misses.
+/// * `namespace_qualifier`, syntactic qualifier parsed from the callee
+///   (e.g. `"env"` in `env::var`, `"http"` in `http.Get`). Treated as a
+///   container hint but not authoritative: a miss falls through.
+/// * `receiver_var`, syntactic receiver variable name (e.g. `"obj"` in
+///   `obj.method()`). Soft hint, used only to tie-break ambiguity.
+/// * `caller_container`, caller's own enclosing container, used to
+///   resolve bare self-calls inside a class/impl body.
+///
+/// `arity` is a hard filter, when `Some`, every candidate whose arity
+/// differs is excluded from consideration.
+#[derive(Debug, Clone)]
+pub struct CalleeQuery<'a> {
+    /// Leaf (unqualified) callee name, e.g. `"process"` for `OrderService::process`.
+    pub name: &'a str,
+    pub caller_lang: Lang,
+    /// Project-relative namespace (file path) of the caller.  Used for
+    /// same-namespace disambiguation when qualified hints miss.
+    pub caller_namespace: &'a str,
+    /// The caller's own container (`FuncKey::container`), for resolving
+    /// bare `self`/intra-class calls without a receiver.
+    pub caller_container: Option<&'a str>,
+    /// Authoritative receiver class/impl name.  Populated from type facts
+    /// (`TypeKind::label_prefix`) or from Rust use-map resolution.
+    pub receiver_type: Option<&'a str>,
+    /// Syntactic namespace qualifier (non-authoritative).  For
+    /// `std::env::var` in Rust the caller passes `"env"`; for `http.Get`
+    /// in Go, `"http"`.  Left `None` for purely bare calls.
+    pub namespace_qualifier: Option<&'a str>,
+    /// Syntactic receiver: the segment right before the leaf name (`"repo"`
+    /// in `this.repo.find()`, `"super"` in `super.init()`).  Decides
+    /// whether the caller's own container may hold the target (see
+    /// [`CallReceiver`]); otherwise only a tie-breaker, since a variable
+    /// name is a weak proxy for a class name.
+    pub receiver_var: Option<&'a str>,
+    /// Positional-argument count at the call site.  Hard filter when set.
+    pub arity: Option<usize>,
+    /// Name of the calling function (a closure's synthetic name inside a
+    /// lambda).  Lets the resolver keep a call on another object from
+    /// binding to the caller itself: `logServer.getFile(p, f)` inside
+    /// `getFile(p, f)` names the field's method, not a recursive call.
+    pub caller_name: Option<&'a str>,
+    /// Declared class of the call's receiver, when the caller's file
+    /// declares it (Java: the field, local or formal type of `logServer`
+    /// in `logServer.getFile(p, f)`, see
+    /// [`crate::cfg::CallMeta::receiver_decl_class`]).  A declared type that
+    /// is not the caller's own class is what proves the receiver is another
+    /// object, so [`Self::binds_to_caller`] holds only with it.
+    pub receiver_class: Option<&'a str>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether a Rust callee text is method-call syntax (`recv.m`, `a.b().m`,
+/// `T::new().m`): the leaf follows a `.`, not a `::` path separator.
+pub fn rust_method_call_syntax(callee: &str) -> bool {
+    crate::callgraph::callee_leaf_and_method(callee).1
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The arity a call site must match against [`FuncKey::arity`].
+///
+/// A Rust method's `FuncKey::arity` counts its `self` parameter (the formal
+/// list holds `self` first), while a method-call site `recv.m(a, b)` passes
+/// `self` as the receiver and lists only the positional arguments.  Rust has
+/// no default parameters, so such a call can only target a method declared
+/// with one more formal than it has arguments; the receiver is that formal.
+/// Every other call shape, and every other language, keeps the positional
+/// count.  SSA summaries index positional parameters without `self`, so
+/// argument `i` still maps to summary parameter `i`.
+pub fn call_site_arity(lang: Lang, callee: &str, positional: Option<usize>) -> Option<usize> {
+    match positional {
+        Some(a) if lang == Lang::Rust && rust_method_call_syntax(callee) => Some(a + 1),
+        other => other,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `key` can be the target of a Rust method call `recv.m(..)`.
+///
+/// Method-call syntax only reaches a function that takes `self`, so a free
+/// function or closure that shares the leaf name and happens to have one
+/// more formal than the call has arguments is not a target (an external
+/// type's `with_extension` / `run` against a local helper of that name).
+/// `first_param` is the candidate's first formal when its summary is at
+/// hand; an associated function inside an `impl` without a `self` formal is
+/// rejected through it.  Without the formal list only the key's kind is
+/// checked.  Keys of other languages are always accepted.
+pub fn rust_method_call_target(key: &FuncKey, first_param: Option<&str>) -> bool {
+    if key.lang != Lang::Rust {
+        return true;
+    }
+    let free_function = key.kind == FuncKind::Function && key.container.is_empty();
+    if free_function || matches!(key.kind, FuncKind::Closure | FuncKind::TopLevel) {
+        return false;
+    }
+    first_param.is_none_or(|p| p == "self")
 }
 
 impl<'a> CalleeQuery<'a> {
@@ -579,10 +947,360 @@ impl<'a> CalleeQuery<'a> {
             || self.namespace_qualifier.is_some()
             || self.caller_container.is_some_and(|s| !s.is_empty())
     }
+
+    /// How the call's receiver relates to the caller's own instance.
+    pub fn receiver(&self) -> CallReceiver {
+        classify_call_receiver(self.caller_lang, self.receiver_var, self.caller_container)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Whether resolving the call to `k` would bind a call on another object
+    /// to the calling function, or to a function that lexically encloses it.
+    /// A call on another object (`logServer.getFile(p, f)` inside `getFile`,
+    /// or inside a lambda in `getFile`) names that object's method, so leaf
+    /// lookup must not return the caller for it.
+    ///
+    /// The receiver counts as another object only when its declared class
+    /// ([`Self::receiver_class`]) is known and is not the caller's own
+    /// class.  Without a declared type (dynamic languages, chained or
+    /// returned receivers) the receiver may be another instance of the
+    /// caller's class (linked handlers, tree nodes), and the call keeps
+    /// its leaf binding.
+    ///
+    /// `siblings` are the candidates that share `k`'s name.  When `k`'s
+    /// container defines more than one of them (Java or C++ overloads such
+    /// as `run(String)` next to `run(String, int)`), the name does not tell
+    /// the caller apart from an overload, so nothing counts as the caller.
+    /// `same_file` is set by callers whose candidates all come from the
+    /// caller's file, where the namespace spelling of local keys may differ
+    /// from `caller_namespace`.
+    pub fn binds_to_caller<'k>(
+        &self,
+        k: &FuncKey,
+        same_file: bool,
+        siblings: impl IntoIterator<Item = &'k FuncKey>,
+    ) -> bool {
+        if !self.names_caller(k, same_file) {
+            return false;
+        }
+        let mut same_container = siblings.into_iter().filter(|o| {
+            o.name == k.name
+                && o.container == k.container
+                && (same_file || o.namespace == k.namespace)
+        });
+        same_container.next().is_some() && same_container.next().is_none()
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The name and container test behind [`Self::binds_to_caller`].
+    fn names_caller(&self, k: &FuncKey, same_file: bool) -> bool {
+        let Some(caller) = self.caller_name else {
+            return false;
+        };
+        // An authoritative receiver type or a `Type::` path already names
+        // the target, which may be the caller's own class (recursion on
+        // another instance, a static self-call).
+        if self.receiver_type.is_some() || self.namespace_qualifier.is_some() {
+            return false;
+        }
+        if !same_file && k.namespace != self.caller_namespace {
+            return false;
+        }
+        if self.receiver() != CallReceiver::Other {
+            return false;
+        }
+        let cc = self.caller_container.unwrap_or("");
+        // Only a declared receiver class that names none of the caller's
+        // enclosing classes proves the receiver is another object.
+        let Some(receiver_class) = self.receiver_class.filter(|c| !c.is_empty()) else {
+            return false;
+        };
+        if cc.split("::").any(|seg| seg == receiver_class) {
+            return false;
+        }
+        // The caller itself: same container, same name.
+        if caller == k.name && cc == k.container {
+            return true;
+        }
+        // A function enclosing the caller: the caller's container path runs
+        // through `k` (`Outer::getFile` or `Outer::getFile::<inner>`).
+        let Some(rest) = (if k.container.is_empty() {
+            Some(cc)
+        } else {
+            cc.strip_prefix(k.container.as_str())
+                .and_then(|r| r.strip_prefix("::"))
+        }) else {
+            return false;
+        };
+        match rest.strip_prefix(k.name.as_str()) {
+            Some(tail) => tail.is_empty() || tail.starts_with("::"),
+            None => false,
+        }
+    }
+}
+
+/// How a call's receiver relates to the instance the calling function
+/// runs on.  Only an [`CallReceiver::Own`] call can target a method of the
+/// caller's own container through the caller-container resolution step,
+/// and only an `Own` call can be the caller calling itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallReceiver {
+    /// No receiver (`foo()`), the caller's own instance or class
+    /// (`this.foo()`, `self::foo()`, `static::foo()`, `cls.foo()`,
+    /// `Owner::foo()` inside `Owner`), or a Go method receiver, which each
+    /// method names freely.
+    Own,
+    /// The caller's supertype: `super.foo()`, `super().foo()`,
+    /// `parent::foo()`.  Never the caller's own container.
+    Super,
+    /// Any other object: `repo.find()`, `this.repo.find()`,
+    /// `$this->inner->get()`, `json.dumps()`.
+    Other,
+}
+
+/// Classify a call's receiver.  `receiver` is the receiver text the
+/// callee name carries before its leaf (`None` for a bare call); a
+/// multi-segment chain such as `this.repo` or `$this->inner` is a field
+/// of some object, never the caller's own instance.
+pub fn classify_call_receiver(
+    lang: Lang,
+    receiver: Option<&str>,
+    caller_container: Option<&str>,
+) -> CallReceiver {
+    let Some(r) = receiver.filter(|r| !r.is_empty()) else {
+        return CallReceiver::Own;
+    };
+    match r {
+        "this" | "self" | "$this" | "static" | "Self" | "cls" => CallReceiver::Own,
+        "super" | "parent" => CallReceiver::Super,
+        _ if r.starts_with("super(") => CallReceiver::Super,
+        _ if caller_container.is_some_and(|c| !c.is_empty() && c == r) => CallReceiver::Own,
+        _ if lang == Lang::Go && r.chars().all(|c| c == '_' || c.is_alphanumeric()) => {
+            CallReceiver::Own
+        }
+        _ => CallReceiver::Other,
+    }
+}
+
+/// The fields of a [`FuncSummary`] the SCC fixed-point loop compares
+/// between iterations: `(source_caps, sanitizer_caps, sink_caps,
+/// propagating_params)`.
+pub type CapsFingerprint = (u32, u32, u32, Vec<usize>);
+
+pub fn caps_fingerprint(s: &FuncSummary) -> CapsFingerprint {
+    (
+        s.source_caps,
+        s.sanitizer_caps,
+        s.sink_caps,
+        s.propagating_params.clone(),
+    )
+}
+
+/// Pre-write values of every key written through
+/// [`GlobalSummaries::insert_tracked`] / [`GlobalSummaries::insert_ssa_tracked`]
+/// since the log was created.
+///
+/// One SCC fixed-point iteration writes only the summaries of the files it
+/// re-analysed, so comparing each written key's first pre-write value with
+/// its current value finds every key that changed, at O(keys written)
+/// instead of the O(functions in the repo) a whole-map snapshot diff costs.
+/// A key that did not exist before its first write counts as changed.
+#[derive(Default)]
+pub struct SummaryChangeLog {
+    caps_before: HashMap<FuncKey, Option<CapsFingerprint>>,
+    ssa_before: HashMap<FuncKey, Option<SsaFuncSummary>>,
+}
+
+impl SummaryChangeLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Written keys whose [`caps_fingerprint`] differs from before.
+    pub fn changed_cap_keys(&self, gs: &GlobalSummaries) -> std::collections::HashSet<FuncKey> {
+        self.caps_before
+            .iter()
+            .filter(|(k, before)| {
+                let now = gs.by_key.get(*k).map(|e| caps_fingerprint(&e.v));
+                now != **before
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Written keys whose SSA summary carries different facts than before
+    /// (see [`SsaFuncSummary::same_facts`]).
+    pub fn changed_ssa_keys(&self, gs: &GlobalSummaries) -> std::collections::HashSet<FuncKey> {
+        self.ssa_before
+            .iter()
+            .filter(|(k, before)| {
+                match (gs.ssa_by_key.get(*k).map(|e| &e.v), Option::as_ref(*before)) {
+                    (Some(now), Some(before)) => !now.same_facts(before),
+                    (None, None) => false,
+                    _ => true,
+                }
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// The SSA summary `key` held before its first write, `None` when the
+    /// key was not written or did not exist yet.
+    pub fn ssa_before(&self, key: &FuncKey) -> Option<&SsaFuncSummary> {
+        self.ssa_before.get(key).and_then(Option::as_ref)
+    }
+
+    /// The cap tuple and SSA summary `key` held before this log's writes:
+    /// the logged pre-write value for each part that was written, the
+    /// current value for a part that was not.
+    pub fn values_before<'a>(
+        &'a self,
+        gs: &'a GlobalSummaries,
+        key: &FuncKey,
+    ) -> (Option<CapsFingerprint>, Option<&'a SsaFuncSummary>) {
+        let caps = match self.caps_before.get(key) {
+            Some(before) => before.clone(),
+            None => gs.by_key.get(key).map(|e| caps_fingerprint(&e.v)),
+        };
+        let ssa = match self.ssa_before.get(key) {
+            Some(before) => before.as_ref(),
+            None => gs.ssa_by_key.get(key).map(|e| &e.v),
+        };
+        (caps, ssa)
+    }
+
+    /// Every key written through this log, coarse and SSA.
+    pub fn written_keys(&self) -> impl Iterator<Item = &FuncKey> {
+        self.caps_before.keys().chain(self.ssa_before.keys())
+    }
+}
+
+/// A stored summary plus its content fingerprint, computed on first use.
+///
+/// The fingerprint is only needed while incremental pass 2 records or
+/// replays reads, so it is computed lazily and reset on every write.
+#[derive(Debug)]
+struct Stored<T> {
+    v: T,
+    fp: std::sync::OnceLock<Fp>,
+    /// Fingerprint with positions rebased (see [`deps::fp_value_rebased`]),
+    /// computed on first use.  Only bodies are read this way.
+    shape: std::sync::OnceLock<Fp>,
+}
+
+impl<T> Stored<T> {
+    fn new(v: T) -> Self {
+        Stored {
+            v,
+            fp: std::sync::OnceLock::new(),
+            shape: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A value whose fingerprints were computed when it was stored.
+    fn with_fps(v: T, fp: Fp, shape: Fp) -> Self {
+        Stored {
+            v,
+            fp: std::sync::OnceLock::from(fp),
+            shape: std::sync::OnceLock::from(shape),
+        }
+    }
+
+    fn into_inner(self) -> T {
+        self.v
+    }
+
+    /// Mutable access; drops the cached fingerprint.
+    fn get_mut(&mut self) -> &mut T {
+        self.fp = std::sync::OnceLock::new();
+        self.shape = std::sync::OnceLock::new();
+        &mut self.v
+    }
+}
+
+impl<T: Serialize> Stored<T> {
+    fn fp(&self) -> Fp {
+        *self.fp.get_or_init(|| deps::fp_value(&self.v))
+    }
+
+    fn shape_fp(&self) -> Fp {
+        *self
+            .shape
+            .get_or_init(|| deps::fp_value_rebased(&self.v, deps::POSITION_FIELDS))
+    }
+}
+
+fn stored_fp<T: Serialize>(e: Option<&Stored<T>>) -> Fp {
+    e.map_or(deps::ABSENT, Stored::fp)
 }
 
 // ── Lookup map used by the taint engine ─────────────────────────────────
 
+/// `name -> keys` maps split by language.
+///
+/// Resolution probes these once per call instruction, so a lookup takes the
+/// name as a `&str` and borrows the key list: a `(Lang, String)` map key would
+/// need an owned `String` per probe. Keys are only ever added, and every key
+/// listed here is also present in [`GlobalSummaries::by_key`].
+#[derive(Default)]
+struct LangIndex(FxHashMap<Lang, FxHashMap<String, Vec<FuncKey>>>);
+
+impl LangIndex {
+    fn get(&self, lang: Lang, name: &str) -> &[FuncKey] {
+        self.0
+            .get(&lang)
+            .and_then(|by_name| by_name.get(name))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn insert_unique(&mut self, lang: Lang, name: String, key: &FuncKey) {
+        insert_canonical(
+            self.0.entry(lang).or_default().entry(name).or_default(),
+            key,
+        );
+    }
+}
+
+/// Total order on key identity used inside every name-index bucket.
+fn canonical_key_order(a: &FuncKey, b: &FuncKey) -> std::cmp::Ordering {
+    type Rank<'k> = (
+        &'k str,
+        &'k str,
+        &'k str,
+        Option<usize>,
+        Option<u32>,
+        Option<u32>,
+        u8,
+        u8,
+    );
+    fn rank(k: &FuncKey) -> Rank<'_> {
+        (
+            k.namespace.as_str(),
+            k.container.as_str(),
+            k.name.as_str(),
+            k.arity,
+            k.variadic_min_arity,
+            k.disambig,
+            k.kind as u8,
+            k.lang as u8,
+        )
+    }
+    rank(a).cmp(&rank(b))
+}
+
+/// Add `key` to a name-index bucket unless present, keeping the bucket
+/// sorted by [`canonical_key_order`].  The order of a bucket is then a
+/// function of its contents alone: a full scan and an indexed rescan that
+/// inserted the same keys in a different order see the same list, and a
+/// recorded read of the bucket stays valid when an unchanged file's keys are
+/// re-inserted.
+fn insert_canonical(keys: &mut Vec<FuncKey>, key: &FuncKey) {
+    if let Err(pos) = keys.binary_search_by(|k| canonical_key_order(k, key)) {
+        keys.insert(pos, key.clone());
+    }
+}
+
+#[cfg(feature = "dynamic")]
 /// A merged view of all function summaries keyed by qualified [`FuncKey`].
 ///
 /// Functions are partitioned by language + namespace + name + arity.  Two
@@ -598,15 +1316,15 @@ pub struct GlobalSummaries {
     /// hasher; FxHash is ~5x faster than SipHash on this workload.  Seed
     /// is fixed (no DoS hardening), which is fine for an in-process index
     /// keyed by static program-derived names.
-    by_key: FxHashMap<FuncKey, FuncSummary>,
+    by_key: FxHashMap<FuncKey, Stored<FuncSummary>>,
     /// Bare leaf-name index, kept for compatibility with callers that only
     /// see an unqualified call string.  A single name may map to many keys
     /// across containers / files / arities.
-    by_lang_name: FxHashMap<(Lang, String), Vec<FuncKey>>,
+    by_lang_name: LangIndex,
     /// Container-qualified index: keyed on `"{container}::{name}"` (or just
     /// `name` for free functions).  Used to resolve calls when the call-site
     /// can supply a receiver / container hint (e.g. `OrderService::process`).
-    by_lang_qualified: FxHashMap<(Lang, String), Vec<FuncKey>>,
+    by_lang_qualified: LangIndex,
     /// Rust-only secondary index keyed on `(module_path, name)`.
     ///
     /// Populated whenever a Rust [`FuncSummary`] is inserted with a
@@ -617,7 +1335,7 @@ pub struct GlobalSummaries {
     by_rust_module: FxHashMap<(String, String), Vec<FuncKey>>,
     /// Precise SSA-derived per-parameter summaries, keyed by `FuncKey`.
     /// These take precedence over `FuncSummary` during callee resolution.
-    ssa_by_key: HashMap<FuncKey, SsaFuncSummary>,
+    ssa_by_key: HashMap<FuncKey, Stored<SsaFuncSummary>>,
     /// Sibling index over [`Self::ssa_by_key`] keyed by
     /// `(lang, namespace, name)`.  Populated in lockstep with `ssa_by_key`
     /// (every `insert_ssa` / `merge` adds the key).  Used by the
@@ -640,13 +1358,13 @@ pub struct GlobalSummaries {
     ssa_by_lang_ns_name: HashMap<(Lang, String, String), Vec<FuncKey>>,
     /// Cross-file callee bodies for interprocedural symbolic execution.
     /// Keyed by `FuncKey` (same identity model as SSA summaries).
-    bodies_by_key: HashMap<FuncKey, crate::taint::ssa_transfer::CalleeSsaBody>,
+    bodies_by_key: HashMap<FuncKey, Stored<BodyCell>>,
     /// Per-function auth-check summaries for cross-file helper lifting.
     /// Keyed by `FuncKey` so a call-site resolver can go from a resolved
     /// callee name to the helper's auth-check signature.  Populated in
     /// pass 1 and consumed by
     /// [`crate::auth_analysis::run_auth_analysis`] during pass 2.
-    auth_by_key: HashMap<FuncKey, crate::auth_analysis::model::AuthCheckSummary>,
+    auth_by_key: HashMap<FuncKey, Stored<crate::auth_analysis::model::AuthCheckSummary>>,
     /// Per-Python-file router declarations + `include_router` edges,
     /// keyed by `module_id_for_storage(file_path)` (basename without
     /// `.py`, or `parent_dir::__init__` for `__init__.py`).  Populated
@@ -697,6 +1415,144 @@ pub struct GlobalSummaries {
     /// "fall through to today's bare resolution", so the index is
     /// strictly additive.
     hierarchy: Option<crate::callgraph::TypeHierarchyIndex>,
+    /// Functions with at least one resolved caller elsewhere in the
+    /// program, from the pass-2 call graph.  Installed by
+    /// [`Self::install_called_keys`]; empty until then, which reads as "no
+    /// known caller" everywhere.  Consulted by the JS/TS handler-param
+    /// auto-seed, which only stands in for callers the scan cannot see.
+    called_keys: rustc_hash::FxHashSet<FuncKey>,
+}
+#[cfg(not(feature = "dynamic"))]
+/// A merged view of all function summaries keyed by qualified [`FuncKey`].
+///
+/// Functions are partitioned by language + namespace + name + arity.  Two
+/// functions with the same bare name but different languages or namespaces
+/// are stored separately, no implicit cross-language merging occurs.
+///
+/// A secondary index `(Lang, name)` supports fast lookup by language + name
+/// for same-language resolution in the taint engine.
+#[derive(Default)]
+pub struct GlobalSummaries {
+    /// FxHashMap (rustc_hash) replaces stdlib SipHash.  FuncKey carries 3
+    /// String fields, so any HashMap operation walks ≥30 bytes through the
+    /// hasher; FxHash is ~5x faster than SipHash on this workload.  Seed
+    /// is fixed (no DoS hardening), which is fine for an in-process index
+    /// keyed by static program-derived names.
+    by_key: FxHashMap<FuncKey, Stored<FuncSummary>>,
+    /// Bare leaf-name index, kept for compatibility with callers that only
+    /// see an unqualified call string.  A single name may map to many keys
+    /// across containers / files / arities.
+    by_lang_name: LangIndex,
+    /// Container-qualified index: keyed on `"{container}::{name}"` (or just
+    /// `name` for free functions).  Used to resolve calls when the call-site
+    /// can supply a receiver / container hint (e.g. `OrderService::process`).
+    by_lang_qualified: LangIndex,
+    /// Rust-only secondary index keyed on `(module_path, name)`.
+    ///
+    /// Populated whenever a Rust [`FuncSummary`] is inserted with a
+    /// `module_path` set. Used by use-map driven resolution to look up
+    /// candidates by their crate-relative module rather than their
+    /// filesystem path. Same name / module / arity overloads land on the
+    /// same vector, arity narrowing happens at resolution time.
+    by_rust_module: FxHashMap<(String, String), Vec<FuncKey>>,
+    /// Precise SSA-derived per-parameter summaries, keyed by `FuncKey`.
+    /// These take precedence over `FuncSummary` during callee resolution.
+    ssa_by_key: HashMap<FuncKey, Stored<SsaFuncSummary>>,
+    /// Sibling index over [`Self::ssa_by_key`] keyed by
+    /// `(lang, namespace, name)`.  Populated in lockstep with `ssa_by_key`
+    /// (every `insert_ssa` / `merge` adds the key).  Used by the
+    /// cross-package SSA resolution path (step 0.7 in
+    /// `taint::ssa_transfer::resolve_callee`) to avoid an
+    /// `O(|ssa_by_key|)` linear scan per cross-package call site:
+    /// the resolver looks up the candidate `Vec<FuncKey>` and narrows
+    /// to a single hit by container / arity / disambig.  Strictly
+    /// additive: when the index is empty (e.g. tests that never insert
+    /// SSA summaries) the resolver falls back to its existing flat
+    /// paths.
+    ///
+    /// Note: SSA summaries are append-only on `GlobalSummaries` (no
+    /// remove/clear methods), so the index never needs invalidation.
+    /// Synthetic-disambig probing in
+    /// [`Self::reconcile_ssa_summary_key`] only mutates the inserted
+    /// key's `disambig` field, never the `(lang, namespace, name)`
+    /// triple, so the index value still points at every relevant
+    /// `FuncKey` after reconciliation.
+    ssa_by_lang_ns_name: HashMap<(Lang, String, String), Vec<FuncKey>>,
+    /// Cross-file callee bodies for interprocedural symbolic execution.
+    /// Keyed by `FuncKey` (same identity model as SSA summaries).
+    bodies_by_key: HashMap<FuncKey, Stored<BodyCell>>,
+    /// Per-function auth-check summaries for cross-file helper lifting.
+    /// Keyed by `FuncKey` so a call-site resolver can go from a resolved
+    /// callee name to the helper's auth-check signature.  Populated in
+    /// pass 1 and consumed by
+    /// [`crate::auth_analysis::run_auth_analysis`] during pass 2.
+    auth_by_key: HashMap<FuncKey, Stored<crate::auth_analysis::model::AuthCheckSummary>>,
+    /// Per-Python-file router declarations + `include_router` edges,
+    /// keyed by `module_id_for_storage(file_path)` (basename without
+    /// `.py`, or `parent_dir::__init__` for `__init__.py`).  Populated
+    /// during pass 1 and consumed by
+    /// [`Self::resolve_cross_file_router_deps`] at pass 2 entry to lift
+    /// FastAPI router-level `dependencies=[Security(...)]` declared in a
+    /// parent file (`__init__.py` calling
+    /// `<parent>.include_router(<child>.router, ...)`) onto the bare
+    /// child router declared in another file - closing the airflow
+    /// execution-API auth-recognition gap on routes attached to bare
+    /// child routers.
+    router_facts_by_module: HashMap<String, crate::auth_analysis::router_facts::PerFileRouterFacts>,
+    /// Per-file Phase-09 cross-package import maps, keyed by file
+    /// namespace (scan-root-relative path, the same form
+    /// [`FuncKey::namespace`] uses).  Populated in pass 1 from each
+    /// file's [`crate::cfg::FileCfg::resolved_imports`] and consumed by
+    /// `inline_analyse_callee` when the inlined callee body's own
+    /// `cross_package_imports` Arc is empty (i.e. the body was loaded
+    /// from SQLite, where the field is `#[serde(skip)]`).  Closes the
+    /// indexed-mode parity gap on transitive cross-package IPA inside
+    /// inlined frames.
+    cross_package_imports_by_namespace: HashMap<String, std::sync::Arc<HashMap<String, FuncKey>>>,
+    /// Cross-file caller-scope IPA accumulator (Phase 2), keyed by
+    /// `(Lang, callee_leaf_name)`.  For each callee leaf observed in
+    /// pass 1, records whether EVERY caller across the whole index is an
+    /// authorized route handler, plus the union of route-level checks to
+    /// lift onto the callee.  Consumed by
+    /// [`crate::auth_analysis::caller_scope::apply_cross_file_caller_scope`]
+    /// at pass 2 to suppress `missing_ownership_check` /
+    /// `token_override_without_validation` on private helpers that live in
+    /// a different file from their authorized route handler (the dominant
+    /// sentry / saleor / airflow FP shape).  Folded with AND/OR/union so
+    /// it combines safely under rayon `reduce`.  See
+    /// [`crate::auth_analysis::caller_scope`] for the soundness argument.
+    caller_scope_by_callee:
+        HashMap<(Lang, String), crate::auth_analysis::caller_scope::CalleeCallerAcc>,
+    /// Type hierarchy index for runtime virtual-dispatch fan-out.
+    ///
+    /// Installed by [`Self::install_hierarchy`] after pass 1 from the
+    /// merged `FuncSummary::hierarchy_edges` vectors.  Consumed by
+    /// [`Self::resolve_callee_widened`] during pass 2 so the taint
+    /// engine sees every concrete implementer of a method when the
+    /// receiver is statically typed as a super-class / trait /
+    /// interface, recovering the dispatch precision that today's
+    /// single-result [`Self::resolve_callee`] discards.
+    ///
+    /// `None` until installed: every consumer treats `None` as
+    /// "fall through to today's bare resolution", so the index is
+    /// strictly additive.
+    hierarchy: Option<crate::callgraph::TypeHierarchyIndex>,
+    /// Functions with at least one resolved caller elsewhere in the
+    /// program, from the pass-2 call graph.  Installed by
+    /// [`Self::install_called_keys`]; empty until then, which reads as "no
+    /// known caller" everywhere.  Consulted by the JS/TS handler-param
+    /// auto-seed, which only stands in for callers the scan cannot see.
+    called_keys: rustc_hash::FxHashSet<FuncKey>,
+    /// `(lang, leaf)` for every entry of every stored summary's
+    /// `FuncSummary::input_call_leaves`: some function that reads attacker
+    /// input calls a function of that name with a value.  Maintained on
+    /// insert; summaries are never removed.
+    input_call_leaves: rustc_hash::FxHashSet<(Lang, String)>,
+    /// `(lang, callee leaf)` to the functions that call a function of that
+    /// last name segment, keyed by their own last name segment (see
+    /// [`Self::leaf_callers`]).  Maintained on insert from
+    /// `FuncSummary::callees`; summaries are never removed.
+    callers_by_leaf: rustc_hash::FxHashMap<(Lang, String), BTreeMap<String, LeafCaller>>,
 }
 
 impl GlobalSummaries {
@@ -718,7 +1574,7 @@ impl GlobalSummaries {
     fn reconcile_func_summary_key(&self, mut key: FuncKey, summary: &FuncSummary) -> FuncKey {
         let mut probe: u32 = 0;
         loop {
-            match self.by_key.get(&key) {
+            match self.by_key.get(&key).map(|e| &e.v) {
                 Some(existing) if !summaries_compatible(existing, summary) => {
                     let synth = synthesize_disambig(summary).wrapping_add(probe);
                     key.set_disambig(Some(
@@ -753,7 +1609,7 @@ impl GlobalSummaries {
     fn reconcile_ssa_summary_key(&self, mut key: FuncKey, summary: &SsaFuncSummary) -> FuncKey {
         let mut probe: u32 = 0;
         loop {
-            let conflict = match self.ssa_by_key.get(&key) {
+            let conflict = match self.ssa_by_key.get(&key).map(|e| &e.v) {
                 Some(existing) => !ssa_summaries_compatible(existing, summary, key.arity),
                 None => !ssa_summary_fits_arity(summary, key.arity),
             };
@@ -781,30 +1637,26 @@ impl GlobalSummaries {
     /// `CalleeSsaBody` carries an explicit `param_count`, which must
     /// agree with both `key.arity` and any co-located body's
     /// `param_count`.  A mismatch is a hard collision.
-    fn reconcile_body_key(
-        &self,
-        mut key: FuncKey,
-        body: &crate::taint::ssa_transfer::CalleeSsaBody,
-    ) -> FuncKey {
+    fn reconcile_body_key(&self, mut key: FuncKey, param_count: usize) -> FuncKey {
         let mut probe: u32 = 0;
         loop {
-            let conflict = match self.bodies_by_key.get(&key) {
-                Some(existing) => existing.param_count != body.param_count,
+            let conflict = match self.bodies_by_key.get(&key).map(|e| &e.v) {
+                Some(existing) => existing.param_count() != param_count,
                 None => match key.arity {
-                    Some(a) => a != body.param_count,
+                    Some(a) => a != param_count,
                     None => false,
                 },
             };
             if !conflict {
                 return key;
             }
-            let synth = (body.param_count as u32)
+            let synth = (param_count as u32)
                 .wrapping_mul(0x9E37_79B9)
                 .wrapping_add(probe);
             key.set_disambig(Some(
                 SYNTHETIC_DISAMBIG_BIT | (synth & !SYNTHETIC_DISAMBIG_BIT),
             ));
-            key.set_arity(Some(body.param_count));
+            key.set_arity(Some(param_count));
             probe = probe.wrapping_add(1);
             if probe >= 1024 {
                 tracing::warn!(
@@ -836,6 +1688,28 @@ impl GlobalSummaries {
     /// preserved.
     pub fn insert(&mut self, key: FuncKey, summary: FuncSummary) {
         let key = self.reconcile_func_summary_key(key, &summary);
+        self.insert_reconciled(key, summary);
+    }
+
+    /// [`Self::insert`] that also records in `log` the convergence view
+    /// the target key held before this iteration first wrote it.  Used by
+    /// the SCC fixed-point loop so it can tell which keys changed without
+    /// snapshotting every summary in the repo.
+    pub fn insert_tracked(
+        &mut self,
+        key: FuncKey,
+        summary: FuncSummary,
+        log: &mut SummaryChangeLog,
+    ) {
+        let key = self.reconcile_func_summary_key(key, &summary);
+        if !log.caps_before.contains_key(&key) {
+            let before = self.by_key.get(&key).map(|e| caps_fingerprint(&e.v));
+            log.caps_before.insert(key.clone(), before);
+        }
+        self.insert_reconciled(key, summary);
+    }
+
+    fn insert_reconciled(&mut self, key: FuncKey, summary: FuncSummary) {
         let lang = key.lang;
         let name = key.name.clone();
         let qualified = key.qualified_name();
@@ -845,9 +1719,11 @@ impl GlobalSummaries {
             None
         };
 
+        #[cfg(feature = "dynamic")]
         self.by_key
             .entry(key.clone())
-            .and_modify(|existing| {
+            .and_modify(|stored| {
+                let existing = stored.get_mut();
                 existing.source_caps |= summary.source_caps;
                 existing.sanitizer_caps |= summary.sanitizer_caps;
                 existing.sink_caps |= summary.sink_caps;
@@ -863,6 +1739,7 @@ impl GlobalSummaries {
                     }
                 }
                 union_param_sink_sites(&mut existing.param_to_sink, &summary.param_to_sink);
+                lifetime::merge_into(&mut existing.param_lifetimes, &summary.param_lifetimes);
                 for c in &summary.callees {
                     if !existing.callees.iter().any(|e| {
                         e.name == c.name
@@ -875,32 +1752,75 @@ impl GlobalSummaries {
                     }
                 }
             })
-            .or_insert(summary);
+            .or_insert_with(|| Stored::new(summary));
 
-        let keys = self.by_lang_name.entry((lang, name)).or_default();
-        if !keys.contains(&key) {
-            keys.push(key.clone());
+        #[cfg(not(feature = "dynamic"))]
+        for leaf in &summary.input_call_leaves {
+            if !self.input_call_leaves.contains(&(lang, leaf.clone())) {
+                self.input_call_leaves.insert((lang, leaf.clone()));
+            }
         }
 
-        let q_keys = self.by_lang_qualified.entry((lang, qualified)).or_default();
-        if !q_keys.contains(&key) {
-            q_keys.push(key.clone());
-        }
+        #[cfg(not(feature = "dynamic"))]
+        self.record_leaf_callers(lang, &summary);
+
+        #[cfg(not(feature = "dynamic"))]
+        self.by_key
+            .entry(key.clone())
+            .and_modify(|stored| {
+                let existing = stored.get_mut();
+                for leaf in &summary.input_call_leaves {
+                    if let Err(at) = existing.input_call_leaves.binary_search(leaf) {
+                        existing.input_call_leaves.insert(at, leaf.clone());
+                    }
+                }
+                existing.source_caps |= summary.source_caps;
+                existing.sanitizer_caps |= summary.sanitizer_caps;
+                existing.sink_caps |= summary.sink_caps;
+                existing.propagates_taint |= summary.propagates_taint;
+                for &idx in &summary.propagating_params {
+                    if !existing.propagating_params.contains(&idx) {
+                        existing.propagating_params.push(idx);
+                    }
+                }
+                for &idx in &summary.tainted_sink_params {
+                    if !existing.tainted_sink_params.contains(&idx) {
+                        existing.tainted_sink_params.push(idx);
+                    }
+                }
+                union_param_sink_sites(&mut existing.param_to_sink, &summary.param_to_sink);
+                lifetime::merge_into(&mut existing.param_lifetimes, &summary.param_lifetimes);
+                for c in &summary.callees {
+                    if !existing.callees.iter().any(|e| {
+                        e.name == c.name
+                            && e.arity == c.arity
+                            && e.receiver == c.receiver
+                            && e.qualifier == c.qualifier
+                            && e.ordinal == c.ordinal
+                    }) {
+                        existing.callees.push(c.clone());
+                    }
+                }
+            })
+            .or_insert_with(|| Stored::new(summary));
+
+        self.by_lang_name.insert_unique(lang, name, &key);
+        self.by_lang_qualified.insert_unique(lang, qualified, &key);
 
         if let Some(mp) = rust_module {
             let mk = self
                 .by_rust_module
                 .entry((mp, key.name.clone()))
                 .or_default();
-            if !mk.contains(&key) {
-                mk.push(key);
-            }
+            insert_canonical(mk, &key);
         }
     }
 
     /// Exact lookup by fully-qualified key.
     pub fn get(&self, key: &FuncKey) -> Option<&FuncSummary> {
-        self.by_key.get(key)
+        let e = self.by_key.get(key);
+        deps::note_keyed(KeyedRead::Func, key, || stored_fp(e));
+        e.map(|e| &e.v)
     }
 
     /// Interop / external-edge lookup: tolerant of `disambig` being `None`.
@@ -912,18 +1832,26 @@ impl GlobalSummaries {
     /// arity, kind)`.  If exactly one matches it is returned; otherwise we
     /// return `None` to preserve determinism (ambiguity is treated as unknown).
     pub fn get_for_interop(&self, key: &FuncKey) -> Option<&FuncSummary> {
-        if let Some(hit) = self.by_key.get(key) {
+        if let Some(hit) = self.get(key) {
             return Some(hit);
         }
         if key.disambig.is_some() {
             return None;
         }
+        deps::note_keyed(KeyedRead::Interop, key, || self.interop_fp(key));
+        self.interop_scan(key).map(|e| &e.v)
+    }
+
+    /// The single entry `get_for_interop` falls back to for a key without
+    /// `disambig`.
+    fn interop_scan(&self, key: &FuncKey) -> Option<&Stored<FuncSummary>> {
         let mut matches = self.by_key.iter().filter(|(k, _)| {
             k.lang == key.lang
                 && k.namespace == key.namespace
                 && k.container == key.container
                 && k.name == key.name
                 && k.arity == key.arity
+                && k.variadic_min_arity == key.variadic_min_arity
                 && k.kind == key.kind
         });
         let first = matches.next()?;
@@ -934,16 +1862,63 @@ impl GlobalSummaries {
         }
     }
 
+    fn interop_fp(&self, key: &FuncKey) -> Fp {
+        let _quiet = deps::Suppress::new();
+        stored_fp(self.interop_scan(key))
+    }
+
     /// All same-language matches for a bare function name.
     pub fn lookup_same_lang(&self, lang: Lang, name: &str) -> Vec<(&FuncKey, &FuncSummary)> {
-        self.by_lang_name
-            .get(&(lang, name.to_string()))
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|k| self.by_key.get(k).map(|v| (k, v)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.keys_same_lang(lang, name)
+            .iter()
+            .filter_map(|k| self.get(k).map(|v| (k, v)))
+            .collect()
+    }
+
+    /// Keys of every same-language function with this bare name, in insertion
+    /// order. Borrows the index: no allocation and no summary lookup, for the
+    /// resolver, which only needs the keys.
+    pub fn keys_same_lang(&self, lang: Lang, name: &str) -> &[FuncKey] {
+        let keys = self.by_lang_name.get(lang, name);
+        deps::note_named(
+            || NamedRead::LangName(lang, name.to_string()),
+            || deps::fp_keys(keys),
+        );
+        keys
+    }
+
+    /// Record the answer rather than every unrelated constructor and its body.
+    pub(crate) fn has_constructor(&self, lang: Lang, class: &str) -> bool {
+        let found = self
+            .by_lang_name
+            .get(lang, "__init__")
+            .iter()
+            .any(|key| key.container.rsplit("::").next() == Some(class));
+        deps::note_named(
+            || NamedRead::HasConstructor(lang, class.to_owned()),
+            || deps::fp_bool(found),
+        );
+        found
+    }
+
+    /// For callers that already require an exact arity. Overload resolution
+    /// that also considers variadic candidates must use the full index.
+    pub(crate) fn keys_with_arity(
+        &self,
+        lang: Lang,
+        name: &str,
+        arity: usize,
+    ) -> impl Iterator<Item = &FuncKey> {
+        let keys = self
+            .by_lang_name
+            .get(lang, name)
+            .iter()
+            .filter(move |key| key.arity == Some(arity));
+        deps::note_named(
+            || NamedRead::LangNameArity(lang, name.to_owned(), arity),
+            || deps::fp_keys(keys.clone()),
+        );
+        keys
     }
 
     /// Rust-only lookup by `(module_path, name)`.
@@ -957,27 +1932,39 @@ impl GlobalSummaries {
         module_path: &str,
         name: &str,
     ) -> Vec<(&FuncKey, &FuncSummary)> {
-        self.by_rust_module
-            .get(&(module_path.to_string(), name.to_string()))
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|k| self.by_key.get(k).map(|v| (k, v)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let keys = self
+            .by_rust_module
+            .get(&(module_path.to_string(), name.to_string()));
+        deps::note_named(
+            || NamedRead::RustModule(module_path.to_string(), name.to_string()),
+            || deps::fp_keys(keys.into_iter().flatten()),
+        );
+        keys.map(|keys| {
+            keys.iter()
+                .filter_map(|k| self.get(k).map(|v| (k, v)))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Container-qualified lookup.  `qualified` should be
     /// `"Container::name"` (use [`FuncKey::qualified_name`]) or `"name"`.
     pub fn lookup_qualified(&self, lang: Lang, qualified: &str) -> Vec<(&FuncKey, &FuncSummary)> {
-        self.by_lang_qualified
-            .get(&(lang, qualified.to_string()))
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|k| self.by_key.get(k).map(|v| (k, v)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.keys_qualified(lang, qualified)
+            .iter()
+            .filter_map(|k| self.get(k).map(|v| (k, v)))
+            .collect()
+    }
+
+    /// Keys indexed under `"Container::name"` (or `"name"`), in insertion
+    /// order. Borrowing counterpart of [`Self::lookup_qualified`].
+    pub fn keys_qualified(&self, lang: Lang, qualified: &str) -> &[FuncKey] {
+        let keys = self.by_lang_qualified.get(lang, qualified);
+        deps::note_named(
+            || NamedRead::Qualified(lang, qualified.to_string()),
+            || deps::fp_keys(keys),
+        );
+        keys
     }
 
     /// Merge another `GlobalSummaries` into this one (for parallel fold/reduce).
@@ -986,7 +1973,7 @@ impl GlobalSummaries {
         // by_rust_module) from the summary itself, so we do not need to copy
         // `other.by_rust_module` explicitly, draining `other.by_key` is enough.
         for (key, summary) in other.by_key {
-            self.insert(key, summary);
+            self.insert(key, summary.into_inner());
         }
         // SSA summaries: last-writer-wins (exact-key replacement, no unioning)
         for (key, ssa_sum) in other.ssa_by_key {
@@ -1020,6 +2007,20 @@ impl GlobalSummaries {
                 .or_default()
                 .merge(acc);
         }
+        #[cfg(not(feature = "dynamic"))]
+        // Caller-name indexes: unions, like the summaries they come from.
+        self.input_call_leaves.extend(other.input_call_leaves);
+
+        #[cfg(not(feature = "dynamic"))]
+        for (callee, callers) in other.callers_by_leaf {
+            let into = self.callers_by_leaf.entry(callee).or_default();
+            for (caller, flags) in callers {
+                let entry = into.entry(caller).or_default();
+                entry.reads_input |= flags.reads_input;
+                entry.closure |= flags.closure;
+            }
+        }
+
         // Hierarchy index: invalidate after a merge so the next consumer
         // sees a freshly-built view that includes `other`'s edges.  The
         // alternative, point-merging two indexes, is racy when the
@@ -1027,6 +2028,8 @@ impl GlobalSummaries {
         // each input; rebuild is O(n) over `by_key.iter()` and is the
         // single source of truth.
         self.hierarchy = None;
+        // Same for the caller index: it is rebuilt from the call graph.
+        self.called_keys.clear();
     }
 
     /// Insert an SSA summary.
@@ -1057,6 +2060,31 @@ impl GlobalSummaries {
     /// (audit gap A.2.1.G1 ,
     /// `project_typed_callgraph_audit_gap_ssa_disambig.md`).
     pub fn insert_ssa(&mut self, key: FuncKey, summary: SsaFuncSummary) {
+        let key = self.ssa_insert_key(key, &summary);
+        self.index_ssa_key(&key);
+        self.ssa_by_key.insert(key, Stored::new(summary));
+    }
+
+    /// [`Self::insert_ssa`] that also records in `log` the summary the
+    /// target key held before this iteration first wrote it.  The replaced
+    /// value is moved into the log, so tracking costs no clone.
+    pub fn insert_ssa_tracked(
+        &mut self,
+        key: FuncKey,
+        summary: SsaFuncSummary,
+        log: &mut SummaryChangeLog,
+    ) {
+        let key = self.ssa_insert_key(key, &summary);
+        self.index_ssa_key(&key);
+        let before = self
+            .ssa_by_key
+            .insert(key.clone(), Stored::new(summary))
+            .map(Stored::into_inner);
+        log.ssa_before.entry(key).or_insert(before);
+    }
+
+    /// The key [`Self::insert_ssa`] stores `summary` under.
+    fn ssa_insert_key(&self, key: FuncKey, summary: &SsaFuncSummary) -> FuncKey {
         // The summary may reference a parameter index ≥ `key.arity` when
         // scoped SSA lowering synthesised `Param` ops for **external
         // captures** (free identifiers like `this`, module imports,
@@ -1093,22 +2121,20 @@ impl GlobalSummaries {
         //   dethrone the existing entry by silent overwrite.  Both
         //   summaries survive, the existing one at the original key,
         //   the new one at the synthesised disambig.
-        let key = if key.arity.is_some() && !ssa_summary_fits_arity(&summary, key.arity) {
+        if key.arity.is_some() && !ssa_summary_fits_arity(summary, key.arity) {
             let existing_also_overflows = self
                 .ssa_by_key
                 .get(&key)
-                .is_some_and(|existing| !ssa_summary_fits_arity(existing, key.arity));
+                .is_some_and(|existing| !ssa_summary_fits_arity(&existing.v, key.arity));
             let existing_present = self.ssa_by_key.contains_key(&key);
             if !existing_present || existing_also_overflows {
                 key
             } else {
-                self.reconcile_ssa_summary_key(key, &summary)
+                self.reconcile_ssa_summary_key(key, summary)
             }
         } else {
-            self.reconcile_ssa_summary_key(key, &summary)
-        };
-        self.index_ssa_key(&key);
-        self.ssa_by_key.insert(key, summary);
+            self.reconcile_ssa_summary_key(key, summary)
+        }
     }
 
     /// Push `key` onto the secondary `(lang, namespace, name)` index.
@@ -1116,10 +2142,7 @@ impl GlobalSummaries {
     /// the key in the candidate vector.
     fn index_ssa_key(&mut self, key: &FuncKey) {
         let triple = (key.lang, key.namespace.clone(), key.name.clone());
-        let bucket = self.ssa_by_lang_ns_name.entry(triple).or_default();
-        if !bucket.contains(key) {
-            bucket.push(key.clone());
-        }
+        insert_canonical(self.ssa_by_lang_ns_name.entry(triple).or_default(), key);
     }
 
     /// Look up SSA summary `FuncKey`s by `(lang, namespace, name)`.
@@ -1136,15 +2159,50 @@ impl GlobalSummaries {
         // Profile-light: this runs once per cross-package callee and
         // both string clones are short (namespace path + leaf name).
         let probe = (lang, namespace.to_string(), name.to_string());
-        self.ssa_by_lang_ns_name
+        let keys = self
+            .ssa_by_lang_ns_name
             .get(&probe)
             .map(|v| v.as_slice())
-            .unwrap_or(&[])
+            .unwrap_or(&[]);
+        deps::note_named(
+            || NamedRead::SsaTriple(probe.0, probe.1.clone(), probe.2.clone()),
+            || deps::fp_keys(keys),
+        );
+        keys
     }
 
     /// Exact lookup of an SSA summary by fully-qualified key.
     pub fn get_ssa(&self, key: &FuncKey) -> Option<&SsaFuncSummary> {
-        self.ssa_by_key.get(key)
+        let e = self.ssa_by_key.get(key);
+        deps::note_keyed(KeyedRead::Ssa, key, || stored_fp(e));
+        e.map(|e| &e.v)
+    }
+
+    /// SSA summaries of every function named exactly `name`, in any
+    /// language or namespace.  Order is unspecified.
+    pub fn ssa_named(&self, name: &str) -> Vec<&SsaFuncSummary> {
+        let found = self.ssa_named_uncached(name);
+        deps::note_named(
+            || NamedRead::SsaByName(name.to_string()),
+            || ssa_named_fp(&found),
+        );
+        found.into_iter().map(|(_, s)| &s.v).collect()
+    }
+
+    fn ssa_named_uncached(&self, name: &str) -> Vec<(&FuncKey, &Stored<SsaFuncSummary>)> {
+        self.ssa_by_key
+            .iter()
+            .filter(|(k, _)| k.name == name)
+            .collect()
+    }
+
+    /// Number of stored SSA summaries.
+    pub fn ssa_len(&self) -> usize {
+        deps::note_named(
+            || NamedRead::MapLen(MapId::Ssa),
+            || deps::fp_usize(self.ssa_by_key.len()),
+        );
+        self.ssa_by_key.len()
     }
 
     /// Insert an `AuthCheckSummary` for cross-file helper lifting.
@@ -1158,7 +2216,7 @@ impl GlobalSummaries {
         key: FuncKey,
         summary: crate::auth_analysis::model::AuthCheckSummary,
     ) {
-        self.auth_by_key.insert(key, summary);
+        self.auth_by_key.insert(key, Stored::new(summary));
     }
 
     /// Exact lookup of an `AuthCheckSummary` by fully-qualified key.
@@ -1166,24 +2224,28 @@ impl GlobalSummaries {
         &self,
         key: &FuncKey,
     ) -> Option<&crate::auth_analysis::model::AuthCheckSummary> {
-        self.auth_by_key.get(key)
+        let e = self.auth_by_key.get(key);
+        deps::note_keyed(KeyedRead::Auth, key, || stored_fp(e));
+        e.map(|e| &e.v)
     }
 
-    /// Direct access to the auth-summary map.  `None` when empty so
-    /// callers can distinguish "no cross-file auth summaries loaded"
-    /// from "some were loaded but none matched the call site".
-    pub fn auth_by_key(
-        &self,
-    ) -> Option<&HashMap<FuncKey, crate::auth_analysis::model::AuthCheckSummary>> {
-        if self.auth_by_key.is_empty() {
-            None
-        } else {
-            Some(&self.auth_by_key)
-        }
+    /// Whether any cross-file auth summary is loaded, which tells "none
+    /// loaded" apart from "some were loaded but none matched the call site".
+    pub fn has_auth_summaries(&self) -> bool {
+        let any = !self.auth_by_key.is_empty();
+        deps::note_named(
+            || NamedRead::MapNonEmpty(MapId::Auth),
+            || deps::fp_bool(any),
+        );
+        any
     }
 
     /// Count of cross-file auth summaries currently loaded.
     pub fn auth_len(&self) -> usize {
+        deps::note_named(
+            || NamedRead::MapLen(MapId::Auth),
+            || deps::fp_usize(self.auth_by_key.len()),
+        );
         self.auth_by_key.len()
     }
 
@@ -1220,11 +2282,21 @@ impl GlobalSummaries {
         // but `(Lang, String)` keys can't be borrowed as `(Lang, &str)`,
         // so fall back to a cheap owned probe.  Caller-scope lookups run
         // once per helper unit at pass 2, not per instruction.
-        self.caller_scope_by_callee.get(&(lang, leaf.to_string()))
+        let probe = (lang, leaf.to_string());
+        let acc = self.caller_scope_by_callee.get(&probe);
+        deps::note_named(
+            || NamedRead::CallerScope(probe.0, probe.1.clone()),
+            || acc.map_or(deps::ABSENT, deps::fp_debug),
+        );
+        acc
     }
 
     /// Count of distinct `(Lang, callee_leaf)` caller-scope entries.
     pub fn caller_scope_len(&self) -> usize {
+        deps::note_named(
+            || NamedRead::MapLen(MapId::CallerScope),
+            || deps::fp_usize(self.caller_scope_by_callee.len()),
+        );
         self.caller_scope_by_callee.len()
     }
 
@@ -1275,6 +2347,18 @@ impl GlobalSummaries {
     /// Returns an empty map when `child_module_id` matches no edges or
     /// when the index is empty.
     pub fn resolve_cross_file_router_deps(
+        &self,
+        child_module_id: &str,
+    ) -> HashMap<String, Vec<(crate::auth_analysis::model::CallSite, bool)>> {
+        let out = self.router_deps_uncached(child_module_id);
+        deps::note_named(
+            || NamedRead::RouterDeps(child_module_id.to_string()),
+            || router_deps_fp(&out),
+        );
+        out
+    }
+
+    fn router_deps_uncached(
         &self,
         child_module_id: &str,
     ) -> HashMap<String, Vec<(crate::auth_analysis::model::CallSite, bool)>> {
@@ -1378,6 +2462,10 @@ impl GlobalSummaries {
     /// Count of files that contributed router facts to the index.
     /// Exposed for `tracing::debug!` observability.
     pub fn router_facts_len(&self) -> usize {
+        deps::note_named(
+            || NamedRead::MapLen(MapId::RouterFacts),
+            || deps::fp_usize(self.router_facts_by_module.len()),
+        );
         self.router_facts_by_module.len()
     }
 
@@ -1405,11 +2493,20 @@ impl GlobalSummaries {
         &self,
         namespace: &str,
     ) -> Option<&std::sync::Arc<HashMap<String, FuncKey>>> {
-        self.cross_package_imports_by_namespace.get(namespace)
+        let map = self.cross_package_imports_by_namespace.get(namespace);
+        deps::note_named(
+            || NamedRead::CrossPackageImports(namespace.to_string()),
+            || map.map_or(deps::ABSENT, |m| deps::fp_value(&**m)),
+        );
+        map
     }
 
     /// Count of files that contributed cross-package import maps.
     pub fn cross_package_imports_len(&self) -> usize {
+        deps::note_named(
+            || NamedRead::MapLen(MapId::CrossPackageImports),
+            || deps::fp_usize(self.cross_package_imports_by_namespace.len()),
+        );
         self.cross_package_imports_by_namespace.len()
     }
 
@@ -1420,37 +2517,158 @@ impl GlobalSummaries {
     /// signal: a collision between bodies with different `param_count`
     /// cannot be the same function and is always rekeyed.
     pub fn insert_body(&mut self, key: FuncKey, body: crate::taint::ssa_transfer::CalleeSsaBody) {
-        let key = self.reconcile_body_key(key, &body);
-        self.bodies_by_key.insert(key, body);
+        #[cfg(feature = "dynamic")]
+        let key = self.reconcile_body_key(key, body.param_count);
+
+        #[cfg(feature = "dynamic")]
+        self.bodies_by_key
+            .insert(key, Stored::new(BodyCell::decoded(body)));
+
+        #[cfg(not(feature = "dynamic"))]
+        self.insert_body_cell(key, BodyCell::verbatim(body));
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Scanner-built bodies can share equal graph weights with their snapshots.
+    pub(crate) fn insert_scan_body(
+        &mut self,
+        key: FuncKey,
+        body: crate::taint::ssa_transfer::CalleeSsaBody,
+    ) {
+        self.insert_body_cell(key, BodyCell::decoded(body));
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn insert_unindexed_body(
+        &mut self,
+        key: FuncKey,
+        body: crate::taint::UnindexedCalleeBody,
+    ) {
+        self.insert_body_cell(key, BodyCell::unindexed(body));
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    fn insert_body_cell(&mut self, key: FuncKey, body: BodyCell) {
+        let key = self.reconcile_body_key(key, body.param_count());
+        self.bodies_by_key.insert(key, Stored::new(body));
+    }
+
+    /// Insert a body loaded from the index without decoding it.  It is
+    /// decoded on first read; its fingerprints come from the index row.
+    pub fn insert_encoded_body(&mut self, key: FuncKey, body: EncodedBody) {
+        let key = self.reconcile_body_key(key, body.param_count);
+        let (fp, shape) = (body.fp, body.shape_fp);
+        self.bodies_by_key
+            .insert(key, Stored::with_fps(BodyCell::encoded(body), fp, shape));
     }
 
     /// Exact lookup of a cross-file callee body by fully-qualified key.
     pub fn get_body(&self, key: &FuncKey) -> Option<&crate::taint::ssa_transfer::CalleeSsaBody> {
-        self.bodies_by_key.get(key)
+        let e = self.bodies_by_key.get(key);
+        deps::note_keyed(KeyedRead::Body, key, || stored_fp(e));
+        e.and_then(|e| e.v.get())
     }
 
-    /// Direct access to the cross-file body map.
-    ///
-    /// Returns `None` when no cross-file bodies were loaded (empty map).
-    /// The taint engine uses this to thread bodies through
-    /// [`crate::taint::ssa_transfer::SsaTaintTransfer::cross_file_bodies`]
-    /// and `resolve_callee` for context-sensitive cross-file inline
-    /// analysis.
-    pub fn bodies_by_key(
+    /// [`Self::get_body`] for a reader whose results do not depend on where
+    /// the body sits in its file.  The read records the body with positions
+    /// rebased, so moving the function (an edit above it) keeps the read
+    /// valid.  A reader that does carry one of the body's absolute positions
+    /// into its results must also call [`Self::note_body_positions`].
+    pub fn get_body_shape(
         &self,
-    ) -> Option<&HashMap<FuncKey, crate::taint::ssa_transfer::CalleeSsaBody>> {
-        if self.bodies_by_key.is_empty() {
-            None
-        } else {
-            Some(&self.bodies_by_key)
-        }
+        key: &FuncKey,
+    ) -> Option<&crate::taint::ssa_transfer::CalleeSsaBody> {
+        let e = self.bodies_by_key.get(key);
+        deps::note_keyed(KeyedRead::BodyShape, key, || {
+            e.map_or(deps::ABSENT, Stored::shape_fp)
+        });
+        e.and_then(|e| e.v.get())
+    }
+
+    /// Record that the current analysis used the absolute positions of
+    /// `key`'s body, read earlier through [`Self::get_body_shape`].
+    pub fn note_body_positions(&self, key: &FuncKey) {
+        deps::note_keyed(KeyedRead::Body, key, || {
+            stored_fp(self.bodies_by_key.get(key))
+        });
     }
 
     /// Count of cross-file bodies currently loaded.  Exposed for
     /// `tracing::debug!` observability, lets callers distinguish "no
     /// bodies available" from "bodies available but inline didn't fire".
     pub fn bodies_len(&self) -> usize {
+        deps::note_named(
+            || NamedRead::MapLen(MapId::Bodies),
+            || deps::fp_usize(self.bodies_by_key.len()),
+        );
         self.bodies_by_key.len()
+    }
+
+    /// Every stored callee body.  Whole-map read: a trace that sees it
+    /// can never be replayed.
+    pub fn bodies(
+        &self,
+    ) -> impl Iterator<Item = (&FuncKey, &crate::taint::ssa_transfer::CalleeSsaBody)> {
+        deps::note_opaque();
+        self.bodies_by_key
+            .iter()
+            .filter_map(|(k, e)| e.v.get().map(|b| (k, b)))
+    }
+
+    /// The cross-file body backwards analysis uses for a call to `leaf`:
+    /// among same-language bodies named `leaf` with at most `max_blocks`
+    /// blocks, the one with the smallest `(namespace, container, arity,
+    /// disambig)`.
+    pub fn body_by_leaf(
+        &self,
+        lang: Lang,
+        leaf: &str,
+        max_blocks: usize,
+    ) -> Option<(&crate::taint::ssa_transfer::CalleeSsaBody, FuncKey)> {
+        let found = self.body_by_leaf_uncached(lang, leaf, max_blocks);
+        deps::note_named(
+            || NamedRead::BodyByLeaf(lang, leaf.to_string(), max_blocks),
+            || body_pick_fp(found),
+        );
+        found.and_then(|(stored, key)| stored.v.get().map(|b| (b, key.clone())))
+    }
+
+    fn body_by_leaf_uncached(
+        &self,
+        lang: Lang,
+        leaf: &str,
+        max_blocks: usize,
+    ) -> Option<(&Stored<BodyCell>, &FuncKey)> {
+        let mut best: Option<(&FuncKey, &Stored<BodyCell>)> = None;
+        for (key, body) in &self.bodies_by_key {
+            if key.name != leaf || key.lang != lang || body.v.block_count() > max_blocks {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                // Smallest by the structural fields that tell same-leaf
+                // siblings apart, so the pick does not depend on map order.
+                Some((bk, _)) => {
+                    (
+                        &key.namespace,
+                        &key.container,
+                        &key.arity,
+                        &key.variadic_min_arity,
+                        &key.disambig,
+                    ) < (
+                        &bk.namespace,
+                        &bk.container,
+                        &bk.arity,
+                        &bk.variadic_min_arity,
+                        &bk.disambig,
+                    )
+                }
+            };
+            if better {
+                best = Some((key, body));
+            }
+        }
+        best.map(|(k, b)| (b, k))
     }
 
     /// Resolve a bare callee name to a cross-file body.
@@ -1464,10 +2682,8 @@ impl GlobalSummaries {
         arity_hint: Option<usize>,
         caller_namespace: &str,
     ) -> Option<&crate::taint::ssa_transfer::CalleeSsaBody> {
-        match self.resolve_callee_key(name, lang, caller_namespace, arity_hint) {
-            CalleeResolution::Resolved(key) => self.bodies_by_key.get(&key),
-            CalleeResolution::NotFound | CalleeResolution::Ambiguous(_) => None,
-        }
+        let key = self.resolve_callee_key_unique(name, lang, caller_namespace, arity_hint)?;
+        self.get_body(&key)
     }
 
     #[allow(dead_code)] // used by tests and future call-graph consumers
@@ -1483,38 +2699,46 @@ impl GlobalSummaries {
 
     /// Iterate over all (key, summary) pairs.
     pub fn iter(&self) -> impl Iterator<Item = (&FuncKey, &FuncSummary)> {
-        self.by_key.iter()
+        deps::note_opaque();
+        self.by_key.iter().map(|(k, e)| (k, &e.v))
+    }
+
+    /// Number of coarse [`FuncSummary`] entries.
+    pub fn func_count(&self) -> usize {
+        deps::note_named(
+            || NamedRead::MapLen(MapId::Funcs),
+            || deps::fp_usize(self.by_key.len()),
+        );
+        self.by_key.len()
     }
 
     /// Snapshot the convergence-relevant fields of every summary.
     ///
-    /// Returns `(source_caps, sanitizer_caps, sink_caps, propagating_params)`
-    /// per key.  Used by the SCC fixed-point loop to detect when an iteration
-    /// has not changed any summary, i.e. convergence.
-    pub fn snapshot_caps(&self) -> HashMap<FuncKey, (u32, u32, u32, Vec<usize>)> {
+    /// Returns [`caps_fingerprint`] per key.  The SCC fixed-point loop
+    /// tracks changes per write through [`SummaryChangeLog`] instead, since
+    /// a whole-map snapshot per iteration costs O(functions in the repo).
+    pub fn snapshot_caps(&self) -> HashMap<FuncKey, CapsFingerprint> {
+        deps::note_opaque();
         self.by_key
             .iter()
-            .map(|(k, s)| {
-                (
-                    k.clone(),
-                    (
-                        s.source_caps,
-                        s.sanitizer_caps,
-                        s.sink_caps,
-                        s.propagating_params.clone(),
-                    ),
-                )
-            })
+            .map(|(k, s)| (k.clone(), caps_fingerprint(&s.v)))
             .collect()
     }
 
-    /// Snapshot the SSA summaries for convergence detection.
-    ///
-    /// Used alongside [`Self::snapshot_caps`] in the SCC fixed-point loop so that
-    /// SSA-only refinements (e.g. a `StripBits` transform appearing after a
-    /// cross-file sanitizer is resolved) are not invisible to convergence.
-    pub fn snapshot_ssa(&self) -> &HashMap<FuncKey, SsaFuncSummary> {
-        &self.ssa_by_key
+    /// Every SSA summary.  Whole-map read: a trace that sees it can never
+    /// be replayed.
+    pub fn ssa_entries(&self) -> impl Iterator<Item = (&FuncKey, &SsaFuncSummary)> {
+        deps::note_opaque();
+        self.ssa_by_key.iter().map(|(k, e)| (k, &e.v))
+    }
+
+    /// Copy of every SSA summary.
+    pub fn snapshot_ssa(&self) -> HashMap<FuncKey, SsaFuncSummary> {
+        deps::note_opaque();
+        self.ssa_by_key
+            .iter()
+            .map(|(k, s)| (k.clone(), s.v.clone()))
+            .collect()
     }
 
     /// Rust-only resolution that consults the caller's `use` map before
@@ -1611,6 +2835,47 @@ impl GlobalSummaries {
         )
     }
 
+    /// [`Self::resolve_callee_key`] for a caller that only uses a unique
+    /// match.  Same decision, but an ambiguous call yields `None` without
+    /// building (or depending on) its candidate list.
+    pub fn resolve_callee_key_unique(
+        &self,
+        callee: &str,
+        caller_lang: Lang,
+        caller_namespace: &str,
+        arity_hint: Option<usize>,
+    ) -> Option<FuncKey> {
+        #[cfg(feature = "dynamic")]
+        {
+            self.resolve_callee_unique(&CalleeQuery {
+                name: callee,
+                caller_lang,
+                caller_namespace,
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: None,
+                receiver_var: None,
+                arity: arity_hint,
+            })
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            self.resolve_callee_unique(&CalleeQuery {
+                name: callee,
+                caller_lang,
+                caller_namespace,
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: None,
+                receiver_var: None,
+                arity: arity_hint,
+                caller_name: None,
+                receiver_class: None,
+            })
+        }
+    }
+
     /// Resolve a bare (already-normalized) callee name to a [`FuncKey`].
     ///
     /// Thin wrapper around [`Self::resolve_callee`] that constructs a minimal
@@ -1624,16 +2889,35 @@ impl GlobalSummaries {
         caller_namespace: &str,
         arity_hint: Option<usize>,
     ) -> CalleeResolution {
-        self.resolve_callee(&CalleeQuery {
-            name: callee,
-            caller_lang,
-            caller_namespace,
-            caller_container: None,
-            receiver_type: None,
-            namespace_qualifier: None,
-            receiver_var: None,
-            arity: arity_hint,
-        })
+        #[cfg(feature = "dynamic")]
+        {
+            self.resolve_callee(&CalleeQuery {
+                name: callee,
+                caller_lang,
+                caller_namespace,
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: None,
+                receiver_var: None,
+                arity: arity_hint,
+            })
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            self.resolve_callee(&CalleeQuery {
+                name: callee,
+                caller_lang,
+                caller_namespace,
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: None,
+                receiver_var: None,
+                arity: arity_hint,
+                caller_name: None,
+                receiver_class: None,
+            })
+        }
     }
 
     /// Resolve a callee name with an optional container hint.
@@ -1653,16 +2937,35 @@ impl GlobalSummaries {
         container_hint: Option<&str>,
         arity_hint: Option<usize>,
     ) -> CalleeResolution {
-        self.resolve_callee(&CalleeQuery {
-            name: callee,
-            caller_lang,
-            caller_namespace,
-            caller_container: None,
-            receiver_type: None,
-            namespace_qualifier: container_hint,
-            receiver_var: None,
-            arity: arity_hint,
-        })
+        #[cfg(feature = "dynamic")]
+        {
+            self.resolve_callee(&CalleeQuery {
+                name: callee,
+                caller_lang,
+                caller_namespace,
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: container_hint,
+                receiver_var: None,
+                arity: arity_hint,
+            })
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            self.resolve_callee(&CalleeQuery {
+                name: callee,
+                caller_lang,
+                caller_namespace,
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: container_hint,
+                receiver_var: None,
+                arity: arity_hint,
+                caller_name: None,
+                receiver_class: None,
+            })
+        }
     }
 
     /// Resolve a callee with full structured hints.
@@ -1704,70 +3007,143 @@ impl GlobalSummaries {
     ///    missed).  Multiple + no qualified hint → narrow by namespace,
     ///    then container.
     pub fn resolve_callee(&self, q: &CalleeQuery<'_>) -> CalleeResolution {
-        // ── Helpers ─────────────────────────────────────────────────
-        let arity_matches = |k: &FuncKey| match q.arity {
-            Some(a) => k.arity == Some(a),
-            None => true,
+        match self.resolve_callee_core(q, true) {
+            BorrowedResolution::Resolved(key) => CalleeResolution::Resolved(key.clone()),
+            BorrowedResolution::NotFound => CalleeResolution::NotFound,
+            BorrowedResolution::Ambiguous(keys) => {
+                CalleeResolution::Ambiguous(keys.into_iter().cloned().collect())
+            }
+        }
+    }
+
+    /// The single function `q` resolves to, if it resolves to exactly one.
+    ///
+    /// Same decision as [`Self::resolve_callee`] with `Ambiguous` and
+    /// `NotFound` both folded into `None`. For callers that never read the
+    /// candidates of an ambiguous call (a common method name can have
+    /// thousands) this skips building and cloning that list.
+    pub fn resolve_callee_unique(&self, q: &CalleeQuery<'_>) -> Option<FuncKey> {
+        match self.resolve_callee_core(q, false) {
+            BorrowedResolution::Resolved(key) => Some(key.clone()),
+            BorrowedResolution::NotFound | BorrowedResolution::Ambiguous(_) => None,
+        }
+    }
+
+    /// [`Self::resolve_callee_steps`], recorded by its outcome.
+    ///
+    /// The steps read name-index buckets that grow with every same-named
+    /// function in the project.  The caller only learns the outcome, so the
+    /// outcome is the dependency: adding `func Close()` in one package leaves
+    /// a `x.Close()` elsewhere that still resolves the same way valid.
+    fn resolve_callee_core(
+        &self,
+        q: &CalleeQuery<'_>,
+        want_candidates: bool,
+    ) -> BorrowedResolution<'_> {
+        if !deps::recording() {
+            return self.resolve_callee_steps(q, want_candidates);
+        }
+        let out = {
+            let _quiet = deps::Suppress::new();
+            self.resolve_callee_steps(q, want_candidates)
+        };
+        let mode = if want_candidates {
+            deps::ResolveMode::Candidates
+        } else {
+            deps::ResolveMode::Unique
+        };
+        deps::note_named(
+            || NamedRead::Resolve(resolve_read(q, mode)),
+            || resolution_fp(&out),
+        );
+        out
+    }
+
+    /// Replay a recorded resolution against the current state.
+    fn replayed_resolution_fp(&self, r: &deps::ResolveRead) -> Fp {
+        #[cfg(feature = "dynamic")]
+        let q = CalleeQuery {
+            name: &r.name,
+            caller_lang: r.lang,
+            caller_namespace: &r.namespace,
+            caller_container: r.container.as_deref(),
+            receiver_type: r.receiver_type.as_deref(),
+            namespace_qualifier: r.namespace_qualifier.as_deref(),
+            receiver_var: r.receiver_var.as_deref(),
+            arity: r.arity,
         };
 
-        // Look up `{container}::{name}` and return a single arity-matched
-        // candidate if one exists (using same-namespace to break ties).
-        let try_qualified = |container: &str| -> Option<FuncKey> {
-            if container.is_empty() {
-                return None;
-            }
-            let qual = format!("{container}::{}", q.name);
-            let candidates: Vec<&FuncKey> = self
-                .lookup_qualified(q.caller_lang, &qual)
-                .into_iter()
-                .map(|(k, _)| k)
-                .filter(|k| arity_matches(k))
-                .collect();
-            match candidates.len() {
-                0 => None,
-                1 => Some(candidates[0].clone()),
-                _ => {
-                    let same_ns: Vec<&FuncKey> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|k| k.namespace == q.caller_namespace)
-                        .collect();
-                    if same_ns.len() == 1 {
-                        Some(same_ns[0].clone())
-                    } else {
-                        None
-                    }
-                }
-            }
+        #[cfg(not(feature = "dynamic"))]
+        let q = CalleeQuery {
+            name: &r.name,
+            caller_lang: r.lang,
+            caller_namespace: &r.namespace,
+            caller_container: r.container.as_deref(),
+            receiver_type: r.receiver_type.as_deref(),
+            namespace_qualifier: r.namespace_qualifier.as_deref(),
+            receiver_var: r.receiver_var.as_deref(),
+            arity: r.arity,
+            caller_name: r.caller_name.as_deref(),
+            receiver_class: r.receiver_class.as_deref(),
         };
+
+        match r.mode {
+            deps::ResolveMode::Unique => resolution_fp(&self.resolve_callee_steps(&q, false)),
+            deps::ResolveMode::Candidates => resolution_fp(&self.resolve_callee_steps(&q, true)),
+            deps::ResolveMode::Widened => deps::fp_keys(&self.resolve_callee_widened_steps(&q)),
+        }
+    }
+
+    /// The resolution steps behind [`Self::resolve_callee`], with keys
+    /// borrowed from the index. Candidate sets are counted in place, and the
+    /// ambiguous list is only gathered when `want_candidates` is set.
+    fn resolve_callee_steps(
+        &self,
+        q: &CalleeQuery<'_>,
+        want_candidates: bool,
+    ) -> BorrowedResolution<'_> {
+        use BorrowedResolution::{Ambiguous, NotFound, Resolved};
+
+        let lang = q.caller_lang;
+        let gather =
+            |keys, keep: &dyn Fn(&FuncKey) -> bool| gather_candidates(want_candidates, keys, keep);
 
         // ── Step 1: receiver_type (authoritative) ───────────────────
         if let Some(rt) = q.receiver_type {
-            if let Some(key) = try_qualified(rt) {
-                return CalleeResolution::Resolved(key);
+            if let Some(key) = self.qualified_unique(q, rt) {
+                return Resolved(key);
             }
             // Authoritative miss: before returning, check whether any
             // candidate exists at all for the leaf name.  If there are
             // some, report Ambiguous with the leaf candidates (so the
             // caller knows we saw the name but refused to pick the
             // wrong container).  If there are none, return NotFound.
-            let bare: Vec<&FuncKey> = self
-                .lookup_same_lang(q.caller_lang, q.name)
-                .into_iter()
-                .map(|(k, _)| k)
-                .filter(|k| arity_matches(k))
-                .collect();
-            return if bare.is_empty() {
-                CalleeResolution::NotFound
+            let leaf = self.keys_same_lang(lang, q.name);
+            let (matching, _) = tally(leaf, |k| arity_matches(q, k));
+            return if matching == 0 {
+                NotFound
             } else {
-                CalleeResolution::Ambiguous(bare.into_iter().cloned().collect())
+                Ambiguous(gather(leaf, &|k| arity_matches(q, k)))
             };
         }
 
         // ── Step 2: namespace_qualifier (authoritative for `::` paths) ──
         if let Some(nq) = q.namespace_qualifier {
-            if let Some(key) = try_qualified(nq) {
-                return CalleeResolution::Resolved(key);
+            if let Some(key) = self.qualified_unique(q, nq) {
+                return Resolved(key);
+            }
+            // An unresolved C++ overload set in this class cannot name a
+            // free function outside it. Arity alone cannot rank conversions.
+            if lang == Lang::Cpp {
+                let qualified = self.keys_qualified(lang, &format!("{nq}::{}", q.name));
+                if !qualified.is_empty() {
+                    let fits = |k: &FuncKey| k.accepts_arity(q.arity);
+                    return if tally(qualified, fits).0 == 0 {
+                        NotFound
+                    } else {
+                        Ambiguous(gather(qualified, &fits))
+                    };
+                }
             }
             // A `::`-qualified callee names a concrete type or module.  With
             // no summary in that container it is an external associated
@@ -1781,82 +3157,104 @@ impl GlobalSummaries {
             // sanitize`).  `Self::` / `self::` is a real self-call and defers
             // to the caller-container step below.
             if !matches!(nq, "Self" | "self") {
-                let free: Vec<FuncKey> = self
-                    .lookup_same_lang(q.caller_lang, q.name)
-                    .into_iter()
-                    .map(|(k, _)| k)
-                    .filter(|k| k.container.is_empty() && arity_matches(k))
-                    .cloned()
-                    .collect();
-                return match free.len() {
-                    1 => CalleeResolution::Resolved(free[0].clone()),
-                    0 => CalleeResolution::NotFound,
-                    _ => CalleeResolution::Ambiguous(free),
+                let leaf = self.keys_same_lang(lang, q.name);
+                let is_free = |k: &FuncKey| k.container.is_empty() && k.accepts_arity(q.arity);
+                let (free, first) = tally(leaf, is_free);
+                return match (free, first) {
+                    (1, Some(only)) => Resolved(only),
+                    (0, _) => NotFound,
+                    _ => Ambiguous(gather(leaf, &is_free)),
                 };
             }
         }
 
         // ── Step 3: caller self-container ───────────────────────────
-        if let Some(cc) = q.caller_container
-            && let Some(key) = try_qualified(cc)
-        {
-            return CalleeResolution::Resolved(key);
+        // Only a call on the caller's own instance can land in the
+        // caller's container.  `repo.find(id)` inside `find` names another
+        // object's method, and `super.init(cfg)` inside `init` names the
+        // supertype's, so neither may resolve to the caller.
+        match q.receiver() {
+            CallReceiver::Own => {
+                if let Some(cc) = q.caller_container
+                    && let Some(key) = self.qualified_unique(q, cc)
+                {
+                    return Resolved(key);
+                }
+            }
+            CallReceiver::Super => {
+                return match q.caller_container {
+                    Some(cc) => self
+                        .supertypes_of(lang, cc)
+                        .iter()
+                        .find_map(|sup| self.defined_in_supertype(q, sup))
+                        .map_or(NotFound, Resolved),
+                    None => NotFound,
+                };
+            }
+            CallReceiver::Other => {}
         }
+
+        let all = self.keys_same_lang(lang, q.name);
+        #[cfg(feature = "dynamic")]
+        return self.resolve_leaf_steps(q, all, want_candidates);
+
+        #[cfg(not(feature = "dynamic"))]
+        match self.resolve_leaf_steps(q, all, want_candidates) {
+            // A call on another object whose leaf lookup lands on the caller
+            // itself (or on a function enclosing it) names that object's
+            // method, never the caller.  Either the caller is the only
+            // definition of the name (the method is outside the project) or
+            // the name has several definitions that leaf lookup cannot tell
+            // apart, so leave the call unresolved rather than bind it to the
+            // caller or guess another same-name function.
+            Resolved(k) if q.binds_to_caller(k, false, all) => {
+                let other = |o: &FuncKey| o != k && arity_matches(q, o);
+                if tally(all, other).0 == 0 {
+                    NotFound
+                } else {
+                    Ambiguous(gather(all, &other))
+                }
+            }
+            r => r,
+        }
+    }
+
+    /// Steps 4 to 6 of [`Self::resolve_callee_steps`]: leaf lookup over
+    /// `all`, the same-language functions named `q.name`.
+    fn resolve_leaf_steps<'s>(
+        &'s self,
+        q: &CalleeQuery<'_>,
+        all: &'s [FuncKey],
+        want_candidates: bool,
+    ) -> BorrowedResolution<'s> {
+        use BorrowedResolution::{Ambiguous, NotFound, Resolved};
+        let gather =
+            |keys, keep: &dyn Fn(&FuncKey) -> bool| gather_candidates(want_candidates, keys, keep);
 
         // ── Step 4: same-namespace unique leaf ──────────────────────
-        let all_candidates: Vec<&FuncKey> = self
-            .lookup_same_lang(q.caller_lang, q.name)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        if all_candidates.is_empty() {
-            return CalleeResolution::NotFound;
+        let (mut arity_n, mut arity_first) = tally(all, |k| k.accepts_arity(q.arity));
+        let allow_defaults =
+            arity_n == 0 && q.arity.is_some() && q.caller_lang.allows_under_application();
+        let in_arity = |k: &FuncKey| k.accepts_arity_with_defaults(q.arity, allow_defaults);
+        if allow_defaults {
+            (arity_n, arity_first) = tally(all, in_arity);
         }
-
-        let mut arity_filtered: Vec<&FuncKey> = all_candidates
-            .iter()
-            .copied()
-            .filter(|k| arity_matches(k))
-            .collect();
-        if arity_filtered.is_empty() {
-            // Exact-arity match found nothing. Tolerate under-application:
-            // `FuncKey::arity` is the *total* parameter count, so a call
-            // supplying `a` arguments to a function declared with more
-            // parameters (the surplus being default-valued / optional) is a
-            // routine, valid call shape in Python, JS/TS, PHP, and Ruby. Retry
-            // with `param_count >= call_arity` so these calls still resolve.
-            //
-            // This only ever WIDENS the candidate set, and resolution below
-            // still requires a unique candidate, so a genuinely ambiguous name
-            // degrades to `Ambiguous`, never a wrong `Resolved`. Exact-arity
-            // matches always take precedence (this branch runs only when none
-            // exist), so no existing exact-match resolution regresses.
-            if let Some(a) = q.arity {
-                arity_filtered = all_candidates
-                    .iter()
-                    .copied()
-                    .filter(|k| matches!(k.arity, Some(p) if p >= a))
-                    .collect();
-            }
-            if arity_filtered.is_empty() {
-                return CalleeResolution::NotFound;
-            }
+        if arity_n == 0 {
+            return NotFound;
         }
-
-        let same_ns: Vec<&FuncKey> = arity_filtered
-            .iter()
-            .copied()
-            .filter(|k| k.namespace == q.caller_namespace)
-            .collect();
-        if same_ns.len() == 1 {
-            return CalleeResolution::Resolved(same_ns[0].clone());
+        let in_caller_ns = |k: &FuncKey| k.namespace == q.caller_namespace && in_arity(k);
+        let (same_ns_n, same_ns_first) = tally(all, in_caller_ns);
+        if same_ns_n == 1
+            && let Some(only) = same_ns_first
+        {
+            return Resolved(only);
         }
 
         // ── Step 5: receiver_var tie-break (soft) ───────────────────
         if let Some(rv) = q.receiver_var
-            && let Some(key) = try_qualified(rv)
+            && let Some(key) = self.qualified_unique(q, rv)
         {
-            return CalleeResolution::Resolved(key);
+            return Resolved(key);
         }
 
         // ── Step 5.5: bare-call free-function preference ────────────
@@ -1873,19 +3271,19 @@ impl GlobalSummaries {
             && q.namespace_qualifier.is_none()
             && q.receiver_var.is_none();
         if syntactic_bare {
-            let empty_container_same_ns: Vec<&FuncKey> = same_ns
-                .iter()
-                .copied()
-                .filter(|k| k.container.is_empty())
-                .collect();
-            if empty_container_same_ns.len() == 1 {
-                return CalleeResolution::Resolved(empty_container_same_ns[0].clone());
+            let (n, first) = tally(all, |k| in_caller_ns(k) && k.container.is_empty());
+            if n == 1
+                && let Some(only) = first
+            {
+                return Resolved(only);
             }
         }
 
         // ── Step 6: leaf fallback ───────────────────────────────────
-        if arity_filtered.len() == 1 {
-            return CalleeResolution::Resolved(arity_filtered[0].clone());
+        if arity_n == 1
+            && let Some(only) = arity_first
+        {
+            return Resolved(only);
         }
 
         // Multiple arity-matched candidates remain.  When a qualified
@@ -1895,15 +3293,52 @@ impl GlobalSummaries {
         // reaches here; `namespace_qualifier` / `caller_container`
         // missing their target flow through as a soft miss.)
         if q.has_qualified_hint() {
-            return CalleeResolution::Ambiguous(arity_filtered.into_iter().cloned().collect());
+            return Ambiguous(gather(all, &in_arity));
         }
 
         // No qualified hints whatsoever, tolerate namespace narrowing.
-        match same_ns.len() {
-            1 => CalleeResolution::Resolved(same_ns[0].clone()),
-            0 => CalleeResolution::Ambiguous(arity_filtered.into_iter().cloned().collect()),
-            _ => CalleeResolution::Ambiguous(same_ns.into_iter().cloned().collect()),
+        match (same_ns_n, same_ns_first) {
+            (1, Some(only)) => Resolved(only),
+            (0, _) => Ambiguous(gather(all, &in_arity)),
+            _ => Ambiguous(gather(all, &in_caller_ns)),
         }
+    }
+
+    /// The one arity-matched function indexed as `{container}::{q.name}`,
+    /// using the caller's namespace to break a tie. `None` when there is no
+    /// such function or the tie stays unbroken.
+    fn qualified_unique(&self, q: &CalleeQuery<'_>, container: &str) -> Option<&FuncKey> {
+        if container.is_empty() {
+            return None;
+        }
+        let qual = format!("{container}::{}", q.name);
+        let keys = self.keys_qualified(q.caller_lang, &qual);
+        let fits = |k: &FuncKey| k.accepts_arity(q.arity);
+        match tally(keys, fits) {
+            (0, _) => None,
+            (1, first) => first,
+            _ => match tally(keys, |k| fits(k) && k.namespace == q.caller_namespace) {
+                (1, only) => only,
+                _ => None,
+            },
+        }
+    }
+
+    /// `q.name` as defined by the supertype `sup`. Like step 4, tolerates a
+    /// declaration with more parameters than the call passes (defaults, or
+    /// Python's explicit `self`).
+    fn defined_in_supertype(&self, q: &CalleeQuery<'_>, sup: &str) -> Option<&FuncKey> {
+        self.qualified_unique(q, sup).or_else(|| {
+            let a = q.arity?;
+            let qual = format!("{sup}::{}", q.name);
+            let keys = self.keys_qualified(q.caller_lang, &qual);
+            match tally(keys, |k| {
+                k.variadic_min_arity.is_none() && matches!(k.arity, Some(p) if p > a)
+            }) {
+                (1, only) => only,
+                _ => None,
+            }
+        })
     }
 
     /// Install / refresh the type-hierarchy index from the currently
@@ -1921,13 +3356,244 @@ impl GlobalSummaries {
 
     /// Borrow the installed hierarchy index, if any.
     pub fn hierarchy(&self) -> Option<&crate::callgraph::TypeHierarchyIndex> {
+        deps::note_opaque();
         self.hierarchy.as_ref()
+    }
+
+    pub(crate) fn direct_supertypes_of(&self, lang: Lang, container: &str) -> &[String] {
+        let list = self
+            .hierarchy
+            .as_ref()
+            .map_or(&[][..], |h| h.supers_of(lang, container));
+        deps::note_named(
+            || NamedRead::Supers(lang, container.to_string()),
+            || deps::fp_strs(list),
+        );
+        list
+    }
+
+    fn subs_list(&self, lang: Lang, container: &str) -> &[String] {
+        let list = self
+            .hierarchy
+            .as_ref()
+            .map_or(&[][..], |h| h.subs_of(lang, container));
+        deps::note_named(
+            || NamedRead::Subs(lang, container.to_string()),
+            || deps::fp_strs(list),
+        );
+        list
+    }
+
+    /// Every recorded supertype of `container`, nearest first (direct
+    /// supertypes, then theirs).  Empty when no hierarchy is installed.
+    /// Used to resolve `super.m()` / `parent::m()` to the closest
+    /// supertype that defines `m`.
+    pub fn supertypes_of(&self, lang: Lang, container: &str) -> Vec<String> {
+        /// Bound on the inheritance depth walked; real chains are short and
+        /// the visited set already stops cycles.
+        const MAX_SUPERTYPES: usize = 32;
+        if self.hierarchy.is_none() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut next = 0;
+        let mut current = container.to_string();
+        loop {
+            for sup in self.direct_supertypes_of(lang, &current) {
+                if sup != container && !out.contains(sup) && out.len() < MAX_SUPERTYPES {
+                    out.push(sup.clone());
+                }
+            }
+            if next >= out.len() {
+                return out;
+            }
+            current = out[next].clone();
+            next += 1;
+        }
+    }
+
+    /// Record which functions the call graph shows a caller for.
+    ///
+    /// Self-recursion does not count, and neither do callers in test files:
+    /// a production handler whose only callers are its tests is still an
+    /// entry point.  Only resolved edges exist in the graph, so an
+    /// ambiguous or unresolved call never marks a function as called.
+    /// `merge()` clears the set, so a forgotten reinstall degrades to "no
+    /// known caller" rather than a stale answer.
+    pub fn install_called_keys(&mut self, cg: &crate::callgraph::CallGraph) {
+        self.called_keys.clear();
+        for edge in cg.graph.edge_indices() {
+            let Some((from, to)) = cg.graph.edge_endpoints(edge) else {
+                continue;
+            };
+            if from == to {
+                continue;
+            }
+            let caller = &cg.graph[from];
+            if crate::ast::is_test_file(std::path::Path::new(&caller.namespace)) {
+                continue;
+            }
+            self.called_keys.insert(cg.graph[to].clone());
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Whether some function of `lang` that reads attacker input calls a
+    /// function named `leaf` (last name segment) with a non-literal argument
+    /// (see `FuncSummary::input_call_leaves`).  Names are not resolved, so a
+    /// same-named function elsewhere also matches; the answer only ever keeps
+    /// a structural finding in the security category.
+    pub fn has_input_caller(&self, lang: Lang, leaf: &str) -> bool {
+        let probe = (lang, leaf.to_string());
+        let found = self.input_call_leaves.contains(&probe);
+        deps::note_named(
+            || NamedRead::InputCaller(probe.0, probe.1.clone()),
+            || deps::fp_bool(found),
+        );
+        found
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    fn record_leaf_callers(&mut self, lang: Lang, summary: &FuncSummary) {
+        let caller = crate::cfg_analysis::callee_leaf(&summary.name);
+        let flags = LeafCaller {
+            reads_input: summary.reads_input || summary.entry_kind.is_some(),
+            closure: matches!(summary.kind, FuncKind::Closure | FuncKind::TopLevel),
+        };
+        for site in &summary.callees {
+            let leaf = crate::cfg_analysis::callee_leaf(&site.name);
+            if leaf.is_empty() {
+                continue;
+            }
+            let entry = self
+                .callers_by_leaf
+                .entry((lang, leaf.to_string()))
+                .or_default()
+                .entry(caller.to_string())
+                .or_default();
+            entry.reads_input |= flags.reads_input;
+            entry.closure |= flags.closure;
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The functions of `lang` that call a function whose last name segment
+    /// is `leaf`, by their own last name segment.  Names are not resolved,
+    /// so a same-named function elsewhere adds its callers too; the answer
+    /// only ever keeps a structural finding in the security category.
+    /// Calls from top-level code are not here (they are in
+    /// [`Self::has_input_caller`]).
+    pub fn leaf_callers(&self, lang: Lang, leaf: &str) -> Option<&BTreeMap<String, LeafCaller>> {
+        let probe = (lang, leaf.to_string());
+        let found = self.callers_by_leaf.get(&probe);
+        deps::note_named(
+            || NamedRead::LeafCallers(probe.0, probe.1.clone()),
+            || found.map_or(deps::ABSENT, deps::fp_debug),
+        );
+        found
+    }
+
+    /// Whether the installed call graph shows a caller of `key` outside
+    /// `key` itself and outside test files.
+    pub fn has_known_caller(&self, key: &FuncKey) -> bool {
+        let called = self.called_keys.contains(key);
+        deps::note_keyed(KeyedRead::Called, key, || deps::fp_bool(called));
+        called
     }
 
     /// Hard cap on hierarchy fan-out from a single call site, see
     /// [`Self::resolve_callee_widened`] for rationale.  Public for tests
     /// that need to assert cap behaviour without hard-coding the value.
     pub const MAX_HIERARCHY_FANOUT: usize = 8;
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The class-hierarchy targets of a Java call that name lookup leaves
+    /// unresolved, in the two shapes where name lookup is known to fail:
+    ///
+    /// * `own` (a call on the caller's own instance, `declared` the caller's
+    ///   class): only when neither `declared` nor any supertype defines the
+    ///   method, so it is abstract or interface-only and the bodies live in
+    ///   subclasses (a template method calling an abstract step).
+    /// * otherwise (`declared` the receiver's declared type): only when
+    ///   leaf lookup lands on the caller itself
+    ///   ([`CalleeQuery::binds_to_caller`]), a delegation to a same-name
+    ///   method on another object that name lookup cannot place.
+    ///
+    /// See [`Self::resolve_declared_dispatch`] for the targets.
+    pub fn dispatch_targets(&self, q: &CalleeQuery<'_>, own: bool, declared: &str) -> Vec<FuncKey> {
+        let all = self.keys_same_lang(q.caller_lang, q.name);
+        let leaf = |c: &str| c.rsplit("::").next().unwrap_or(c).to_string();
+        let gate = if own {
+            let mut owners = self.supertypes_of(q.caller_lang, declared);
+            owners.push(declared.to_string());
+            !all.iter()
+                .any(|k| arity_matches(q, k) && owners.contains(&leaf(&k.container)))
+        } else {
+            let q = CalleeQuery {
+                receiver_class: Some(declared),
+                ..*q
+            };
+            all.iter()
+                .any(|k| arity_matches(&q, k) && q.binds_to_caller(k, false, all))
+        };
+        if !gate {
+            return Vec::new();
+        }
+        self.resolve_declared_dispatch(q, declared)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The project methods a call on a receiver declared as `declared` can
+    /// dispatch to: the same-name, same-arity methods of `declared` itself
+    /// and of every project type that reaches it through recorded `extends`
+    /// / `implements` edges (class hierarchy analysis).  A library type
+    /// that no project class extends or implements directly yields nothing;
+    /// a type is never matched by its name alone.  For calls the name-based
+    /// steps leave unresolved.
+    ///
+    /// From a caller outside test sources, an implementation in a test
+    /// file (`crate::ast::is_test_file`) is not a target: test classes
+    /// are compiled against the production code and are not part of the
+    /// program the production caller ships in.
+    ///
+    /// Empty when nothing qualifies or when more than
+    /// [`Self::MAX_HIERARCHY_FANOUT`] methods would, which leaves the call
+    /// unresolved as before.
+    pub fn resolve_declared_dispatch(&self, q: &CalleeQuery<'_>, declared: &str) -> Vec<FuncKey> {
+        /// Bound on the number of types walked below `declared`.
+        const MAX_SUBTYPES: usize = 64;
+        let lang = q.caller_lang;
+        let candidates = self.keys_same_lang(lang, q.name);
+        if declared.is_empty() || !candidates.iter().any(|k| arity_matches(q, k)) {
+            return Vec::new();
+        }
+        let mut types: Vec<&str> = vec![declared];
+        let mut next = 0;
+        while next < types.len() && types.len() < MAX_SUBTYPES {
+            let ty = types[next];
+            next += 1;
+            for sub in self.subs_list(lang, ty) {
+                if !types.contains(&sub.as_str()) && types.len() < MAX_SUBTYPES {
+                    types.push(sub.as_str());
+                }
+            }
+        }
+        // A nested class's container is its path (`Outer::Inner`) while a
+        // hierarchy edge names it by its simple name.
+        let leaf = |c: &str| c.rsplit("::").next().unwrap_or(c).to_string();
+        let is_test = |ns: &str| crate::ast::is_test_file(std::path::Path::new(ns));
+        let caller_in_test = is_test(q.caller_namespace);
+        let targets: Vec<FuncKey> = candidates
+            .iter()
+            .filter(|k| arity_matches(q, k) && types.contains(&leaf(&k.container).as_str()))
+            .filter(|k| caller_in_test || !is_test(&k.namespace))
+            .cloned()
+            .collect();
+        if targets.len() > Self::MAX_HIERARCHY_FANOUT {
+            return Vec::new();
+        }
+        targets
+    }
 
     /// Resolve a call site to *every* candidate FuncKey reachable
     /// through type-hierarchy fan-out.  This is the runtime counterpart
@@ -1961,17 +3627,24 @@ impl GlobalSummaries {
     /// "subset of today's targets, never a superset" rule under
     /// hierarchy-aware resolution failure.
     pub fn resolve_callee_widened(&self, q: &CalleeQuery<'_>) -> Vec<FuncKey> {
-        let arity_matches = |k: &FuncKey| match q.arity {
-            Some(a) => k.arity == Some(a),
-            None => true,
+        if !deps::recording() {
+            return self.resolve_callee_widened_steps(q);
+        }
+        let out = {
+            let _quiet = deps::Suppress::new();
+            self.resolve_callee_widened_steps(q)
         };
+        deps::note_named(
+            || NamedRead::Resolve(resolve_read(q, deps::ResolveMode::Widened)),
+            || deps::fp_keys(&out),
+        );
+        out
+    }
 
-        let single_fallback = || -> Vec<FuncKey> {
-            match self.resolve_callee(q) {
-                CalleeResolution::Resolved(k) => vec![k],
-                _ => Vec::new(),
-            }
-        };
+    /// The steps behind [`Self::resolve_callee_widened`].
+    fn resolve_callee_widened_steps(&self, q: &CalleeQuery<'_>) -> Vec<FuncKey> {
+        let single_fallback =
+            || -> Vec<FuncKey> { self.resolve_callee_unique(q).into_iter().collect() };
 
         // Hierarchy fan-out only fires when the call has an
         // authoritative receiver type AND the index is installed AND
@@ -1980,10 +3653,10 @@ impl GlobalSummaries {
         let Some(rt) = q.receiver_type.filter(|s| !s.is_empty()) else {
             return single_fallback();
         };
-        let Some(h) = self.hierarchy.as_ref() else {
+        if self.hierarchy.is_none() {
             return single_fallback();
-        };
-        let subs = h.subs_of(q.caller_lang, rt);
+        }
+        let subs = self.subs_list(q.caller_lang, rt);
         if subs.is_empty() {
             return single_fallback();
         }
@@ -2002,10 +3675,10 @@ impl GlobalSummaries {
         };
         let qualified_lookup = |container: &str| -> Vec<FuncKey> {
             let qual = format!("{container}::{}", q.name);
-            self.lookup_qualified(q.caller_lang, &qual)
-                .into_iter()
-                .map(|(k, _)| k.clone())
-                .filter(|k| arity_matches(k))
+            let keys = self.keys_qualified(q.caller_lang, &qual);
+            keys.iter()
+                .filter(|k| self.by_key.contains_key(*k) && k.accepts_arity(q.arity))
+                .cloned()
                 .collect()
         };
         for k in qualified_lookup(rt) {
@@ -2047,6 +3720,218 @@ impl GlobalSummaries {
 
         out
     }
+}
+
+/// Order-independent fingerprint of a set of `(key, SSA summary)` pairs.
+fn ssa_named_fp(found: &[(&FuncKey, &Stored<SsaFuncSummary>)]) -> Fp {
+    let mut sum: u64 = 0;
+    for (k, s) in found {
+        sum = sum.wrapping_add(deps::fp_value(&(
+            deps::fp_keys(std::iter::once(*k)),
+            s.fp(),
+        )));
+    }
+    deps::fp_value(&(sum, found.len()))
+}
+
+/// Fingerprint of the backwards-analysis body pick: the body and its key.
+fn body_pick_fp(found: Option<(&Stored<BodyCell>, &FuncKey)>) -> Fp {
+    match found {
+        Some((stored, key)) => deps::fp_value(&(stored.fp(), deps::fp_keys(std::iter::once(key)))),
+        None => deps::ABSENT,
+    }
+}
+
+/// Fingerprint of a `resolve_cross_file_router_deps` result.  `CallSite`
+/// has no `Serialize`, and its `Debug` rendering is deterministic, so the
+/// entries are sorted by child variable and rendered.
+fn router_deps_fp(out: &HashMap<String, Vec<(crate::auth_analysis::model::CallSite, bool)>>) -> Fp {
+    let mut entries: Vec<_> = out.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    deps::fp_debug(&entries)
+}
+
+impl deps::DepOracle for GlobalSummaries {
+    fn keyed_fp(&self, kind: KeyedRead, key: &FuncKey) -> Fp {
+        match kind {
+            KeyedRead::Func => stored_fp(self.by_key.get(key)),
+            KeyedRead::Ssa => stored_fp(self.ssa_by_key.get(key)),
+            KeyedRead::Body => stored_fp(self.bodies_by_key.get(key)),
+            KeyedRead::BodyShape => self
+                .bodies_by_key
+                .get(key)
+                .map_or(deps::ABSENT, Stored::shape_fp),
+            KeyedRead::Auth => stored_fp(self.auth_by_key.get(key)),
+            KeyedRead::Called => deps::fp_bool(self.called_keys.contains(key)),
+            KeyedRead::Interop => self.interop_fp(key),
+        }
+    }
+
+    fn named_fp(&self, read: &NamedRead) -> Fp {
+        match read {
+            NamedRead::LangName(lang, name) => deps::fp_keys(self.by_lang_name.get(*lang, name)),
+            NamedRead::HasConstructor(lang, class) => {
+                deps::fp_bool(self.has_constructor(*lang, class))
+            }
+            NamedRead::LangNameArity(lang, name, arity) => {
+                deps::fp_keys(self.keys_with_arity(*lang, name, *arity))
+            }
+            NamedRead::Qualified(lang, q) => deps::fp_keys(self.by_lang_qualified.get(*lang, q)),
+            NamedRead::RustModule(module_path, name) => deps::fp_keys(
+                self.by_rust_module
+                    .get(&(module_path.clone(), name.clone()))
+                    .into_iter()
+                    .flatten(),
+            ),
+            NamedRead::SsaTriple(lang, ns, name) => deps::fp_keys(
+                self.ssa_by_lang_ns_name
+                    .get(&(*lang, ns.clone(), name.clone()))
+                    .into_iter()
+                    .flatten(),
+            ),
+            #[cfg(not(feature = "dynamic"))]
+            NamedRead::InputCaller(lang, leaf) => {
+                deps::fp_bool(self.input_call_leaves.contains(&(*lang, leaf.clone())))
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            NamedRead::LeafCallers(lang, leaf) => self
+                .callers_by_leaf
+                .get(&(*lang, leaf.clone()))
+                .map_or(deps::ABSENT, deps::fp_debug),
+
+            NamedRead::CallerScope(lang, leaf) => self
+                .caller_scope_by_callee
+                .get(&(*lang, leaf.clone()))
+                .map_or(deps::ABSENT, deps::fp_debug),
+            NamedRead::CrossPackageImports(ns) => self
+                .cross_package_imports_by_namespace
+                .get(ns)
+                .map_or(deps::ABSENT, |m| deps::fp_value(&**m)),
+            NamedRead::Supers(lang, c) => deps::fp_strs(
+                self.hierarchy
+                    .as_ref()
+                    .map_or(&[][..], |h| h.supers_of(*lang, c)),
+            ),
+            NamedRead::Subs(lang, c) => deps::fp_strs(
+                self.hierarchy
+                    .as_ref()
+                    .map_or(&[][..], |h| h.subs_of(*lang, c)),
+            ),
+            NamedRead::RouterDeps(child) => router_deps_fp(&self.router_deps_uncached(child)),
+            NamedRead::BodyByLeaf(lang, leaf, max_blocks) => {
+                body_pick_fp(self.body_by_leaf_uncached(*lang, leaf, *max_blocks))
+            }
+            NamedRead::MapNonEmpty(MapId::Auth) => deps::fp_bool(!self.auth_by_key.is_empty()),
+            NamedRead::MapNonEmpty(id) => {
+                deps::fp_bool(self.named_fp(&NamedRead::MapLen(*id)) != deps::fp_usize(0))
+            }
+            NamedRead::SsaByName(name) => ssa_named_fp(&self.ssa_named_uncached(name)),
+            NamedRead::Resolve(r) => self.replayed_resolution_fp(r),
+            NamedRead::MapLen(id) => deps::fp_usize(match id {
+                MapId::Funcs => self.by_key.len(),
+                MapId::Ssa => self.ssa_by_key.len(),
+                MapId::Bodies => self.bodies_by_key.len(),
+                MapId::Auth => self.auth_by_key.len(),
+                MapId::RouterFacts => self.router_facts_by_module.len(),
+                MapId::CrossPackageImports => self.cross_package_imports_by_namespace.len(),
+                MapId::CallerScope => self.caller_scope_by_callee.len(),
+            }),
+            NamedRead::IsFile(path) => deps::fp_bool(std::path::Path::new(path).is_file()),
+        }
+    }
+}
+
+/// Result of [`GlobalSummaries::resolve_callee_core`]: the keys stay borrowed
+/// from the index. `Ambiguous` holds the candidates only when the caller asked
+/// for them, otherwise it is empty.
+enum BorrowedResolution<'a> {
+    Resolved(&'a FuncKey),
+    NotFound,
+    Ambiguous(Vec<&'a FuncKey>),
+}
+
+/// The owned form of a resolution query, for [`NamedRead::Resolve`].
+fn resolve_read(q: &CalleeQuery<'_>, mode: deps::ResolveMode) -> deps::ResolveRead {
+    #[cfg(feature = "dynamic")]
+    {
+        deps::ResolveRead {
+            lang: q.caller_lang,
+            name: q.name.to_string(),
+            namespace: q.caller_namespace.to_string(),
+            container: q.caller_container.map(str::to_string),
+            receiver_type: q.receiver_type.map(str::to_string),
+            namespace_qualifier: q.namespace_qualifier.map(str::to_string),
+            receiver_var: q.receiver_var.map(str::to_string),
+            arity: q.arity,
+            mode,
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        deps::ResolveRead {
+            lang: q.caller_lang,
+            name: q.name.to_string(),
+            namespace: q.caller_namespace.to_string(),
+            container: q.caller_container.map(str::to_string),
+            receiver_type: q.receiver_type.map(str::to_string),
+            namespace_qualifier: q.namespace_qualifier.map(str::to_string),
+            receiver_var: q.receiver_var.map(str::to_string),
+            arity: q.arity,
+            caller_name: q.caller_name.map(str::to_string),
+            receiver_class: q.receiver_class.map(str::to_string),
+            mode,
+        }
+    }
+}
+
+/// Fingerprint of what a resolution tells its caller.  An ambiguous
+/// outcome carries its candidate list only when it was gathered.
+fn resolution_fp(r: &BorrowedResolution<'_>) -> Fp {
+    match r {
+        BorrowedResolution::Resolved(k) => deps::fp_value(&("resolved", deps::fp_keys([*k]))),
+        BorrowedResolution::NotFound => deps::fp_value(&"not-found"),
+        BorrowedResolution::Ambiguous(keys) => {
+            deps::fp_value(&("ambiguous", deps::fp_keys(keys.iter().copied())))
+        }
+    }
+}
+
+/// The keys of `keys` that pass `keep`, or nothing when the caller did not ask
+/// for the candidate list.
+fn gather_candidates<'a>(
+    want: bool,
+    keys: &'a [FuncKey],
+    keep: &dyn Fn(&FuncKey) -> bool,
+) -> Vec<&'a FuncKey> {
+    if want {
+        keys.iter().filter(|k| keep(k)).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Hard arity filter: with no call arity every key passes.
+fn arity_matches(q: &CalleeQuery<'_>, k: &FuncKey) -> bool {
+    k.accepts_arity(q.arity)
+}
+
+/// How many of `keys` satisfy `keep`, counted up to 2 (every decision in the
+/// resolver is "none", "exactly one" or "more"), plus the first one found.
+fn tally(keys: &[FuncKey], keep: impl Fn(&FuncKey) -> bool) -> (usize, Option<&FuncKey>) {
+    let mut count = 0;
+    let mut first = None;
+    for k in keys {
+        if keep(k) {
+            first.get_or_insert(k);
+            count += 1;
+            if count == 2 {
+                break;
+            }
+        }
+    }
+    (count, first)
 }
 
 impl std::fmt::Debug for GlobalSummaries {
@@ -2123,6 +4008,8 @@ pub(crate) fn synthesize_disambig(summary: &FuncSummary) -> u32 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     summary.param_count.hash(&mut h);
     summary.param_names.hash(&mut h);
+    #[cfg(not(feature = "dynamic"))]
+    summary.python_predicate_signature.hash(&mut h);
     summary.container.hash(&mut h);
     summary.kind.hash(&mut h);
     summary.file_path.hash(&mut h);
@@ -2331,6 +4218,54 @@ mod arity_leniency_tests {
         (key, summary)
     }
 
+    #[test]
+    fn c_variadic_resolution_respects_scope_and_overload_ambiguity() {
+        let mut gs = GlobalSummaries::new();
+        let mut add = |owner: &str, fixed: usize, is_variadic: bool| {
+            let s = FuncSummary {
+                name: "report".into(),
+                file_path: "reports.cpp".into(),
+                lang: "cpp".into(),
+                container: owner.into(),
+                param_count: fixed,
+                variadic_min_arity: is_variadic.then_some(fixed as u32),
+                ..Default::default()
+            };
+            let key = s.func_key(None);
+            gs.insert(key.clone(), s);
+            key
+        };
+        let variadic = add("Report", 1, true);
+        add("Report", 2, false);
+        let other = add("Other", 3, false);
+        let free = add("", 1, true);
+        assert_eq!(
+            gs.resolve_callee_key_unique("report", Lang::Cpp, "reports.cpp", Some(3)),
+            Some(free)
+        );
+        let query = |owner, given| {
+            gs.resolve_callee_unique(&CalleeQuery {
+                name: "report",
+                caller_lang: Lang::Cpp,
+                caller_namespace: "main.cpp",
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: Some(owner),
+                receiver_var: None,
+                arity: Some(given),
+                #[cfg(not(feature = "dynamic"))]
+                caller_name: None,
+                #[cfg(not(feature = "dynamic"))]
+                receiver_class: None,
+            })
+        };
+        assert_eq!(query("Report", 2), None);
+        assert_eq!(query("Report", 3), Some(variadic.clone()));
+        assert_eq!(query("Report", 1), Some(variadic));
+        assert_eq!(query("Report", 0), None);
+        assert_eq!(query("Other", 3), Some(other));
+    }
+
     /// `run_cmd(cmd, opts=None)` (param_count 2) called as `run_cmd(user)`
     /// (arity 1) must resolve via the under-application tolerance, not fall
     /// through to NotFound.
@@ -2340,6 +4275,7 @@ mod arity_leniency_tests {
         let (key, summary) = py_func("run_cmd", "helper.py", 2);
         gs.insert(key.clone(), summary);
 
+        #[cfg(feature = "dynamic")]
         let resolved = gs.resolve_callee(&CalleeQuery {
             name: "run_cmd",
             caller_lang: Lang::Python,
@@ -2350,6 +4286,21 @@ mod arity_leniency_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let resolved = gs.resolve_callee(&CalleeQuery {
+            name: "run_cmd",
+            caller_lang: Lang::Python,
+            caller_namespace: "routes.py",
+            caller_container: None,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(
             resolved,
             CalleeResolution::Resolved(key),
@@ -2367,6 +4318,7 @@ mod arity_leniency_tests {
         gs.insert(exact_key.clone(), exact_sum);
         gs.insert(wide_key, wide_sum);
 
+        #[cfg(feature = "dynamic")]
         let resolved = gs.resolve_callee(&CalleeQuery {
             name: "run_cmd",
             caller_lang: Lang::Python,
@@ -2377,6 +4329,21 @@ mod arity_leniency_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let resolved = gs.resolve_callee(&CalleeQuery {
+            name: "run_cmd",
+            caller_lang: Lang::Python,
+            caller_namespace: "routes.py",
+            caller_container: None,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         // The exact-arity candidate (a.py, arity 1) is the sole exact match,
         // so the lenient branch never runs and resolution is unambiguous.
         assert_eq!(resolved, CalleeResolution::Resolved(exact_key));
@@ -2393,6 +4360,7 @@ mod arity_leniency_tests {
         gs.insert(k1, s1);
         gs.insert(k2, s2);
 
+        #[cfg(feature = "dynamic")]
         let resolved = gs.resolve_callee(&CalleeQuery {
             name: "run_cmd",
             caller_lang: Lang::Python,
@@ -2403,6 +4371,21 @@ mod arity_leniency_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let resolved = gs.resolve_callee(&CalleeQuery {
+            name: "run_cmd",
+            caller_lang: Lang::Python,
+            caller_namespace: "routes.py",
+            caller_container: None,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert!(
             matches!(resolved, CalleeResolution::Ambiguous(_)),
             "two under-applied candidates must be Ambiguous, not a wrong Resolved: {resolved:?}"
@@ -2418,6 +4401,7 @@ mod arity_leniency_tests {
         let (key, summary) = py_func("run_cmd", "helper.py", 1);
         gs.insert(key, summary);
 
+        #[cfg(feature = "dynamic")]
         let resolved = gs.resolve_callee(&CalleeQuery {
             name: "run_cmd",
             caller_lang: Lang::Python,
@@ -2428,6 +4412,21 @@ mod arity_leniency_tests {
             receiver_var: None,
             arity: Some(2),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let resolved = gs.resolve_callee(&CalleeQuery {
+            name: "run_cmd",
+            caller_lang: Lang::Python,
+            caller_namespace: "routes.py",
+            caller_container: None,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(2),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(resolved, CalleeResolution::NotFound);
     }
 }
@@ -2491,15 +4490,34 @@ mod namespace_qualifier_authority_tests {
         qualifier: Option<&'a str>,
         caller_container: Option<&'a str>,
     ) -> CalleeQuery<'a> {
-        CalleeQuery {
-            name,
-            caller_lang: Lang::Rust,
-            caller_namespace: "mod.rs",
-            caller_container,
-            receiver_type: None,
-            namespace_qualifier: qualifier,
-            receiver_var: None,
-            arity: Some(1),
+        #[cfg(feature = "dynamic")]
+        {
+            CalleeQuery {
+                name,
+                caller_lang: Lang::Rust,
+                caller_namespace: "mod.rs",
+                caller_container,
+                receiver_type: None,
+                namespace_qualifier: qualifier,
+                receiver_var: None,
+                arity: Some(1),
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            CalleeQuery {
+                name,
+                caller_lang: Lang::Rust,
+                caller_namespace: "mod.rs",
+                caller_container,
+                receiver_type: None,
+                namespace_qualifier: qualifier,
+                receiver_var: None,
+                arity: Some(1),
+                caller_name: None,
+                receiver_class: None,
+            }
         }
     }
 

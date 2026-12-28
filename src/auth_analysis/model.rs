@@ -47,6 +47,21 @@ pub enum AuthCheckKind {
     Other,
 }
 
+/// Where a JS/TS unit runs, as far as the file and the unit show.
+///
+/// `Browser` units are React components, hooks and other client code.  They
+/// cannot enforce authorization, so the ownership rule has nothing to say
+/// about them.  `Server` units sit in a file that imports a server framework
+/// or a database client.  Everything else, and every non-JS unit, is
+/// `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnitRuntime {
+    #[default]
+    Unknown,
+    Browser,
+    Server,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationKind {
     Read,
@@ -160,6 +175,14 @@ pub struct AuthCheck {
     /// `community.creator_id` doesn't blanket-suppress every other
     /// subject in the unit.
     pub is_route_level: bool,
+    /// True for a gate that is an unconditional top-level statement of the
+    /// function body and propagates failure out of the function, such as
+    /// Rust `is_admin(&user)?;`.  Every later operation in the unit runs
+    /// behind it.  Unlike `is_route_level`, it only covers operations
+    /// that follow it in the body and is honoured only for
+    /// `AuthCheckKind::AdminGuard`: an admin may act on any resource, so
+    /// the check authorizes every subject.
+    pub dominates_body: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -171,9 +194,75 @@ pub struct SensitiveOperation {
     pub sink_class: Option<SinkClass>,
     pub callee: String,
     pub subjects: Vec<ValueRef>,
+    /// How many leading entries of `subjects` come from the call's receiver
+    /// chain (`Note.objects.filter(owner=request.user)` in
+    /// `Note.objects.filter(owner=request.user).update(..)`); the rest are the
+    /// call's own arguments.
+    pub receiver_subjects: usize,
+    /// For filter-then-update calls (`Model.findOneAndUpdate(filter, update)`,
+    /// `updateOne`, `replaceOne`, ..): the index in `subjects` where the
+    /// written documents start.  Everything from here on is a value being
+    /// stored, never a selector, so an actor id there does not scope the
+    /// query.  `None` for every other call.
+    pub payload_subjects_start: Option<usize>,
     pub span: (usize, usize),
     pub line: usize,
     pub text: String,
+    /// The literal SQL statement the call runs (`db.Exec("DELETE FROM ..",
+    /// id)`), when there is one.
+    pub sql: Option<SqlCall>,
+}
+
+/// A literal SQL statement passed to a call, and the value-refs of each bind
+/// value.
+#[derive(Debug, Clone)]
+pub struct SqlCall {
+    pub statement: crate::auth_analysis::sql_semantics::SqlStatement,
+    /// Value-refs of each bind value, by ordinal.  `None` when the arguments
+    /// cannot be lined up with the placeholders: a spread `args...`, an
+    /// argument count that does not match, or binds of unknown order.
+    pub binds: Option<Vec<Vec<ValueRef>>>,
+}
+
+/// A function literal passed as a call argument: `wrap(func(w, r) { .. })`.
+#[derive(Debug, Clone)]
+pub struct ClosureArg {
+    pub callee: String,
+    pub index: usize,
+    pub span: (usize, usize),
+}
+
+/// The part of a request a client-controlled value is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientOrigin {
+    Header,
+    Query,
+    Form,
+    Cookie,
+    PathParam,
+    /// Another accessor of the request.
+    Request,
+    /// A claim of a token whose signature is never checked.
+    UnverifiedToken,
+}
+
+/// An access decision taken on a value the client sets: `if
+/// r.Header.Get("X-Role") != "admin" { deny }`.  The language extractor
+/// records it only when the test names a privileged role or an admin flag
+/// and the failing side denies the request.
+#[derive(Debug, Clone)]
+pub struct ClientRoleDecision {
+    /// The comparison that decides.
+    pub span: (usize, usize),
+    pub test: String,
+    pub origin: ClientOrigin,
+    /// Header name, parameter or claim key, when it is a literal.
+    pub key: Option<String>,
+    /// Byte range that runs only when the test grants access.
+    pub granted: (usize, usize),
+    /// The granted range answers the request or hands it on (a call on the
+    /// response writer, the request or the framework context).
+    pub responds: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -204,9 +293,12 @@ pub struct AnalysisUnit {
     /// reverse walk consults this map to also accept rows whose
     /// population args contain the aliased chain.
     pub var_alias_chain: HashMap<String, String>,
-    /// Per row-binding metadata: the `let ROW = CALL(..)` declaration
-    /// line and the value-refs appearing in the call's arguments.
-    /// Populated for every `let V = call(..)` shape.  Powers the
+    /// Per row-binding metadata: every `let ROW = CALL(..)` declaration of
+    /// the name, each with its line and the value-refs appearing in the
+    /// call's arguments.  A name can be bound more than once (a reassigned
+    /// row, sibling `const` declarations in `if`/`else` blocks, both arms of
+    /// a ternary, the elements of a `Promise.all` destructure), so every
+    /// binding is kept.  Populated for every `let V = call(..)` shape.  Powers the
     /// "fetch-then-authorize" exemption in `checks.rs`: if a row-fetch
     /// operation produces variable `V` and SOME auth check elsewhere
     /// in the unit names `V`, the row-fetch operation is considered
@@ -214,7 +306,20 @@ pub struct AnalysisUnit {
     /// fetch.  This is the standard idiom in row-level authz code:
     /// fetch the row first to extract the resource id, then call
     /// `check_<resource>_<role>(&user, &row, ...)` to authorize it.
-    pub row_population_data: HashMap<String, (usize, Vec<ValueRef>)>,
+    pub row_population_data: HashMap<String, Vec<(usize, Vec<ValueRef>)>>,
+    /// Row provenance of plain locals.  Maps a local to the roots of the
+    /// expressions it was read from: `const id = res[0].id` gives `id -> [res]`,
+    /// `for _, t := range tasks` gives `t -> [tasks]`, and
+    /// `rows.map(row => ..)` gives `row -> [rows]`.  A local counts as read off
+    /// a held row only when every root does (see
+    /// `checks::is_row_derived_subject`).  A name that is also bound to
+    /// anything else is left out.
+    pub row_derived_from: HashMap<String, Vec<String>>,
+    /// Callee text of every call a row binding was fetched with, by the line of
+    /// the call.  Lets the checker tell a data fetch (`db.query(uid).findMany(..)`)
+    /// from a pure conversion (`parseInt(id)`) when the call is not itself a
+    /// modelled operation.
+    pub row_fetch_callees: HashMap<usize, Vec<String>>,
     /// Variables bound to an authenticated-user value. Populated from
     /// `let V = require_auth(..).await?` (or any call matching the
     /// configured login-guard / authorization-check names) and from
@@ -282,6 +387,12 @@ pub struct AnalysisUnit {
     /// destructures route through a base chain, not a top-level
     /// binding.
     pub self_scoped_session_bases: HashSet<String>,
+    /// Parameters the framework fills in from its own machinery rather than
+    /// from the request: FastAPI `x: int = Depends(..)`, a NestJS parameter
+    /// with a custom decorator (`@CurrentUserId() id`), a Spring
+    /// `@AuthenticationPrincipal` argument.  Whoever sends the request does
+    /// not choose them.
+    pub injected_params: HashSet<String>,
     /// True when this JS/TS unit is the body of a NextAuth options
     /// factory: its function body contains an object literal with a
     /// `callbacks: { ... }` property whose nested entries name at
@@ -299,6 +410,48 @@ pub struct AnalysisUnit {
     /// `is_nextauth_callback_unit` so the missing-ownership check
     /// suppresses operations inside the factory.
     pub is_nextauth_options_factory: bool,
+    /// Go: package-level names (imported package aliases and file-level
+    /// consts) that nothing in this unit shadows.  A selector rooted at an
+    /// import alias (`common.LDAPUID`, `grid.GetByteBuffer`) or a bare file
+    /// const names a declaration, never a per-request value, so
+    /// `is_relevant_target_subject` skips them.  Empty for other languages.
+    pub package_names: HashSet<String>,
+    /// JS/TS: whether the unit is browser code, server code, or unknown.
+    pub runtime: UnitRuntime,
+    /// Python: a module-private function (`_helper`, PEP 8) that other
+    /// functions of the file call and that no route handler reaches through
+    /// those calls.  Its id-like parameters come from a non-request caller
+    /// (a task, a management command), so the parameter-name heuristic does
+    /// not make it an entry point.  A private helper with no in-file caller
+    /// may be imported elsewhere, and one a route reaches is still reported,
+    /// so neither is marked.
+    pub internal_helper: bool,
+    /// Go: parameters and locals bound to the request or the framework
+    /// request context (`r *http.Request`, `c *gin.Context`,
+    /// `ctx *context.APIContext`, and locals copied from them).  Accessor
+    /// calls count as user input only on these receivers, and
+    /// `<root>.Repo.Repository.ID` style chains read the scope entity the
+    /// middleware already resolved.  Empty for other languages.
+    pub request_roots: HashSet<String>,
+    /// Go: locals bound to a scope entity read off the request context
+    /// (`gitRepo := ctx.Repo.GitRepo`).  A subset of `request_roots`; the
+    /// alias keeps the scope tag its right-hand side carried.
+    pub request_scope_roots: HashSet<String>,
+    /// Locals bound to a relation already confined by an authorization scope
+    /// (`scope = Project.visible`), so `scope.find(params[:id])` is a scoped
+    /// read.  Rails only, driven by `AuthAnalysisRules::authorization_scope_segments`.
+    pub authorization_scoped_vars: HashSet<String>,
+    /// Byte ranges of the unit that only run after the caller was shown to be
+    /// an admin: the statements after a top-level `if role != "admin" {
+    /// return }` of a function body, or a function literal handed to an admin
+    /// wrapper.  An admin may act on any resource, so an operation inside one
+    /// needs no further check.
+    pub admin_gated_spans: Vec<(usize, usize)>,
+    /// Function literals the unit passes as call arguments.  Read by the Go
+    /// post-pass that finds admin wrappers among the file's functions.
+    pub closure_args: Vec<ClosureArg>,
+    /// Role or admin tests on a value the client sets.
+    pub client_role_decisions: Vec<ClientRoleDecision>,
 }
 
 /// Per-function summary of which positional parameters are

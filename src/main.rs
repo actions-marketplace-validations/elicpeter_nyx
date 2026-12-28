@@ -1,12 +1,13 @@
 use clap::Parser;
 use console::style;
 use directories::ProjectDirs;
-use nyx_scanner::cli::Cli;
+use nyx_scanner::cli::{Cli, Commands, OutputFormat};
 use nyx_scanner::commands;
 use nyx_scanner::errors::NyxResult;
 use nyx_scanner::fmt;
 use nyx_scanner::utils::Config;
 use std::fs;
+use std::process::ExitCode;
 use std::time::Instant;
 use tracing_subscriber::fmt::time;
 use tracing_subscriber::prelude::*;
@@ -28,7 +29,17 @@ fn init_tracing(quiet: bool) {
     Registry::default().with(filter).with(fmt_layer).init();
 }
 
-fn main() -> NyxResult<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{} {err}", style("error:").red().bold().for_stderr());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> NyxResult<()> {
     let now = Instant::now();
 
     if std::env::args().count() == 1 {
@@ -41,11 +52,17 @@ fn main() -> NyxResult<()> {
     let proj_dirs =
         ProjectDirs::from("", "", "nyx").ok_or("Unable to determine project directories")?;
 
-    // todo: check if we want to actually build a config file, maybe some environments will not want to have anything written
     let config_dir = proj_dirs.config_dir();
     fs::create_dir_all(config_dir)?;
 
-    let database_dir = proj_dirs.data_local_dir();
+    // Static dataflow summaries have their own index and target registry.
+    // Both builds still read the user's ordinary Nyx configuration.
+    #[cfg(not(feature = "dynamic"))]
+    let index_dirs =
+        ProjectDirs::from("", "", "nyx-static").ok_or("Unable to determine index directory")?;
+    #[cfg(feature = "dynamic")]
+    let index_dirs = &proj_dirs;
+    let database_dir = index_dirs.data_local_dir();
     fs::create_dir_all(database_dir)?;
 
     let (mut config, config_note) = Config::load(config_dir)?;
@@ -63,10 +80,10 @@ fn main() -> NyxResult<()> {
     let is_info = cli.command.is_informational();
     let quiet = explicit_quiet || cli.command.is_structured_output(&config);
 
-    // Print config note before scanning (human-readable mode only).  Pure
-    // informational commands suppress it too, their output is usually
-    // piped or grepped and the preamble is noise.
-    if let Some(note) = config_note.filter(|_| !quiet && !is_info) {
+    // The scan handler resolves project and profile output settings before
+    // deciding whether to print configuration notices.
+    let is_scan = matches!(cli.command, Commands::Scan { .. });
+    if let Some(note) = config_note.filter(|_| !is_scan && !quiet && !is_info) {
         eprint!("{note}");
     }
 
@@ -75,11 +92,16 @@ fn main() -> NyxResult<()> {
     // "Finished in" is useful for long scans but pure noise on fast paths
     // (small repos, `index status`, `clean` etc.).  Suppress it under a
     // second; users who care about precise timings can use `time`/`hyperfine`.
+    let quiet = if is_scan {
+        config.output.quiet || config.output.default_format != OutputFormat::Console
+    } else {
+        quiet
+    };
     let elapsed = now.elapsed();
     if !quiet && !is_serve && !is_info && elapsed.as_secs_f32() >= 1.0 {
         eprintln!(
-            "{} in {:.3}s.",
-            style("Finished").green().bold(),
+            "{} in {:.2}s",
+            style("Finished").green().bold().for_stderr(),
             elapsed.as_secs_f32()
         );
     }

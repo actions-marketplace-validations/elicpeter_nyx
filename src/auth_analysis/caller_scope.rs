@@ -270,7 +270,7 @@ pub fn apply_cross_file_caller_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth_analysis::model::{AnalysisUnit, CallSite};
+    use crate::auth_analysis::model::{AnalysisUnit, CallSite, UnitRuntime};
     use std::collections::{HashMap, HashSet};
 
     fn route_level_check(kind: AuthCheckKind) -> AuthCheck {
@@ -283,6 +283,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: true,
+            dominates_body: false,
         }
     }
 
@@ -315,6 +316,8 @@ mod tests {
             row_field_vars: HashMap::new(),
             var_alias_chain: HashMap::new(),
             row_population_data: HashMap::new(),
+            row_derived_from: HashMap::new(),
+            row_fetch_callees: HashMap::new(),
             self_actor_vars: HashSet::new(),
             self_actor_id_vars: HashSet::new(),
             authorized_sql_vars: HashSet::new(),
@@ -322,7 +325,17 @@ mod tests {
             typed_bounded_vars: HashSet::new(),
             typed_bounded_dto_fields: HashMap::new(),
             self_scoped_session_bases: HashSet::new(),
+            injected_params: HashSet::new(),
             is_nextauth_options_factory: false,
+            package_names: HashSet::new(),
+            runtime: UnitRuntime::Unknown,
+            internal_helper: false,
+            request_roots: HashSet::new(),
+            request_scope_roots: HashSet::new(),
+            authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 

@@ -4,8 +4,12 @@
 //! validation to specific targets, so branch outcomes can validate or contradict
 //! tainted values during the SSA taint solve.
 
+pub use crate::abstract_interp::sentinel::{SentinelPolarity, sentinel_comparison_polarity};
+use crate::abstract_interp::sentinel::{is_identifier, split_single_comparison};
+
 // ─── PredicateKind ───────────────────────────────────────────────────────────
 
+#[cfg(feature = "dynamic")]
 /// Classification of what an if-condition tests.
 ///
 /// Determined by heuristic analysis of the raw condition text.
@@ -32,18 +36,34 @@ pub enum PredicateKind {
     ///
     /// The **true branch is the REJECT path** (early return / panic / throw)
     /// and the **false branch is the validated path**.  Use inverted polarity
-    /// when applying branch predicates.
+    /// when applying branch predicates.  A shell sink counts the value as
+    /// guarded only once the rejected characters along the path cover
+    /// `SHELL_GUARD_CHARS` (see `shell_metachars_rejected`), or for the
+    /// dash-prefix argv check.
     ShellMetaValidated,
-    /// Inline relative-URL validation: `x.startsWith("/")` / `x.starts_with("/")`
-    /// / `x.startswith("/")` / `strpos(x, "/") === 0`.  The TRUE branch
-    /// constrains `x` to a relative path (no scheme, no `//host`), which is
-    /// the standard inline form of an open-redirect sanitiser when the
-    /// developer didn't extract a named helper.  Cap-aware: clears
-    /// [`crate::labels::Cap::OPEN_REDIRECT`] only on the validated branch
-    /// so non-redirect sinks downstream still fire on the residual taint.
-    /// Mirrors [`ShellMetaValidated`](Self::ShellMetaValidated) but with
-    /// non-inverted polarity (true branch is the validated path).
+    /// Inline relative-URL validation held in one undecomposed condition:
+    /// `x.startsWith("/") && !x.startsWith("//")`.  The TRUE branch
+    /// constrains `x` to a same-origin path (leading `/`, no `//host`).
+    /// Cap-aware: clears [`crate::labels::Cap::OPEN_REDIRECT`] only on the
+    /// validated branch so non-redirect sinks downstream still fire on the
+    /// residual taint.  The usual split form (one branch per clause) is
+    /// tracked by [`LeadingSlashCheck`](Self::LeadingSlashCheck) and
+    /// [`ProtocolRelativeCheck`](Self::ProtocolRelativeCheck) instead.
     RelativeUrlValidated,
+    /// One half of the inline relative-URL check: `x.startsWith("/")`,
+    /// `x.starts_with("/")`, `x.startswith("/")`, `strpos($x, "/") === 0`,
+    /// `x[0] === '/'`.  On its own it proves nothing about the host:
+    /// `//evil.com` and `/\evil.com` start with `/` and browsers resolve both
+    /// as protocol-relative.  The branch sets a predicate bit, and
+    /// OPEN_REDIRECT is cleared only once
+    /// [`ProtocolRelativeCheck`](Self::ProtocolRelativeCheck) has also been
+    /// seen false on the same path.
+    LeadingSlashCheck,
+    /// `x.startsWith("//")` / `x.startsWith("/\\")` / `x[1] === '/'`.  The
+    /// TRUE branch is the protocol-relative (reject) case; the FALSE branch
+    /// proves the value has no authority prefix.  Pairs with
+    /// [`LeadingSlashCheck`](Self::LeadingSlashCheck).
+    ProtocolRelativeCheck,
     /// Inline URL-parse + host-allowlist validation:
     /// `new URL(x).host === ALLOWED` (JS/TS),
     /// `urlparse(x).netloc == ALLOWED` (Python),
@@ -67,6 +87,156 @@ pub enum PredicateKind {
     /// CVE-2020-5221 (uftpd), whose fix moved the check from the unresolved
     /// `dir` onto the `realpath()`-resolved `rpath`.
     PathPrefixConfined,
+    /// A boolean predicate whose name states that a URL is safe to redirect
+    /// to (`safe_for_redirect(x)`, `is_safe_redirect_url(x)`).  The TRUE
+    /// branch is the validated path.  Cap-aware: clears
+    /// [`crate::labels::Cap::OPEN_REDIRECT`] only, so a `*_url` guard never
+    /// vouches for SQL, shell or file sinks.  Only recognised as a plain
+    /// call that is a conjunct of the condition, since a disjunction does
+    /// not hold the predicate on its true edge.
+    RedirectValidator,
+    /// A boolean predicate whose name states that a host or address is
+    /// internal or blocked (`IsHostnameInternal(host)`, `is_private_ip(ip)`).
+    /// Inverted polarity: the TRUE branch is the reject path and the FALSE
+    /// branch is the validated one.  Cap-aware: clears
+    /// [`crate::labels::Cap::SSRF`] only.  Only recognised as a plain call
+    /// that is a disjunct of the condition, since a conjunction does not
+    /// hold the predicate false on its false edge.
+    HostDenylistRejected,
+    /// Rust per-character allow-list over a plain variable:
+    /// `x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')`.  The TRUE
+    /// branch holds every character of `x` inside the admitted set.
+    /// Cap-aware: clears only the caps whose dangerous characters the set
+    /// excludes (see [`crate::taint::charset_allowlist`]); a set that admits
+    /// `.` keeps FILE_IO, one that admits a quote keeps SQL_QUERY.
+    CharsetAllowlist,
+    /// Bounded-length rejection: `x.len() > N` / `x.length < N` with N >= 2.
+    ///
+    /// Commonly paired with `ShellMetaValidated` in OR-chain rejection
+    /// idioms (`if x.len() > MAX || x.contains(";") { reject }`).  Counts as
+    /// a dominator guard for `cfg-unguarded-sink` purposes, but intentionally
+    /// does **not** mark variables as validated, the rejection direction is
+    /// ambiguous from the condition alone (a `.len() > 5 { sink(x) }`
+    /// gate is a precondition, not a rejection).
+    BoundedLength,
+    /// Comparison operators: `x == 5`, `x > threshold`
+    Comparison,
+    /// Generic boolean test, cannot classify further.
+    Unknown,
+}
+// ─── PredicateKind ───────────────────────────────────────────────────────────
+
+#[cfg(not(feature = "dynamic"))]
+/// Classification of what an if-condition tests.
+///
+/// Determined by heuristic analysis of the raw condition text.
+/// Classification is conservative: prefer [`Unknown`](PredicateKind::Unknown)
+/// over a wrong guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PredicateKind {
+    /// `x.is_none()`, `x == null`, `x == nil`, `x is None`
+    NullCheck,
+    /// `x.is_empty()`, `x.len() == 0`, `x == ""`
+    EmptyCheck,
+    /// `x.is_err()`, `x.is_ok()`, `err != nil`
+    ErrorCheck,
+    /// Call to a validation/guard function: `validate(x)`, `is_safe(x)`
+    ValidationCall,
+    /// Call to a sanitizer function: `sanitize(x)`, `escape(x)`
+    SanitizerCall,
+    /// Allowlist/membership check: `.includes(x)`, `x in ALLOWED`, `in_array(x, ...)`
+    AllowlistCheck,
+    /// Type-check guard: `typeof x`, `isinstance(x, int)`, `is_numeric(x)`
+    TypeCheck,
+    /// Negative-validation of shell metacharacters:
+    /// `x.contains(";")`, `x.match(/[;|&]/)`, `";" in x`, etc.
+    ///
+    /// The **true branch is the REJECT path** (early return / panic / throw)
+    /// and the **false branch is the validated path**.  Use inverted polarity
+    /// when applying branch predicates.  A shell sink counts the value as
+    /// guarded only once the rejected characters along the path cover
+    /// `SHELL_GUARD_CHARS` (see `shell_metachars_rejected`), or for the
+    /// dash-prefix argv check.
+    ShellMetaValidated,
+    /// Inline relative-URL validation held in one undecomposed condition:
+    /// `x.startsWith("/") && !x.startsWith("//")`.  The TRUE branch
+    /// constrains `x` to a same-origin path (leading `/`, no `//host`).
+    /// Cap-aware: clears [`crate::labels::Cap::OPEN_REDIRECT`] only on the
+    /// validated branch so non-redirect sinks downstream still fire on the
+    /// residual taint.  The usual split form (one branch per clause) is
+    /// tracked by [`LeadingSlashCheck`](Self::LeadingSlashCheck) and
+    /// [`ProtocolRelativeCheck`](Self::ProtocolRelativeCheck) instead.
+    RelativeUrlValidated,
+    /// One half of the inline relative-URL check: `x.startsWith("/")`,
+    /// `x.starts_with("/")`, `x.startswith("/")`, `strpos($x, "/") === 0`,
+    /// `x[0] === '/'`.  On its own it proves nothing about the host:
+    /// `//evil.com` and `/\evil.com` start with `/` and browsers resolve both
+    /// as protocol-relative.  The branch sets a predicate bit, and
+    /// OPEN_REDIRECT is cleared only once
+    /// [`ProtocolRelativeCheck`](Self::ProtocolRelativeCheck) has also been
+    /// seen false on the same path.
+    LeadingSlashCheck,
+    /// `x.startsWith("//")` / `x.startsWith("/\\")` / `x[1] === '/'`.  The
+    /// TRUE branch is the protocol-relative (reject) case; the FALSE branch
+    /// proves the value has no authority prefix.  Pairs with
+    /// [`LeadingSlashCheck`](Self::LeadingSlashCheck).
+    ProtocolRelativeCheck,
+    /// Inline URL-parse + host-allowlist validation:
+    /// `new URL(x).host === ALLOWED` (JS/TS),
+    /// `urlparse(x).netloc == ALLOWED` (Python),
+    /// `urlparse(x).hostname in ALLOWED_HOSTS` (Python).
+    /// The TRUE branch constrains the parsed URL's host to a developer-chosen
+    /// allowlist value, the canonical multi-statement open-redirect sanitiser
+    /// for absolute URLs.  Cap-aware: clears
+    /// [`crate::labels::Cap::OPEN_REDIRECT`] only on the validated branch so
+    /// non-redirect sinks downstream still fire on residual taint.
+    HostAllowlistValidated,
+    /// C path-prefix confinement: `strncmp(x, prefix, strlen(prefix))` /
+    /// `strncmp(x, prefix, N)` (also `strncasecmp`).  `strncmp` returns 0 when
+    /// `x` begins with `prefix`, so the idiomatic guard
+    /// `if (strncmp(x, prefix, strlen(prefix))) reject;` rejects paths that do
+    /// **not** start with the fixed prefix - a directory-confinement check.
+    /// Inverted polarity like [`ShellMetaValidated`](Self::ShellMetaValidated):
+    /// the TRUE (non-zero) branch is the reject path, the FALSE (starts-with)
+    /// branch is confined.  Cap-aware: clears
+    /// [`crate::labels::Cap::FILE_IO`] only on the confined branch so
+    /// non-file sinks downstream still fire on residual taint.  Surfaced by
+    /// CVE-2020-5221 (uftpd), whose fix moved the check from the unresolved
+    /// `dir` onto the `realpath()`-resolved `rpath`.
+    PathPrefixConfined,
+    /// A boolean predicate whose name states that a URL is safe to redirect
+    /// to (`safe_for_redirect(x)`, `is_safe_redirect_url(x)`).  The TRUE
+    /// branch is the validated path.  Cap-aware: clears
+    /// [`crate::labels::Cap::OPEN_REDIRECT`] only, so a `*_url` guard never
+    /// vouches for SQL, shell or file sinks.  Only recognised as a plain
+    /// call that is a conjunct of the condition, since a disjunction does
+    /// not hold the predicate on its true edge.
+    RedirectValidator,
+    /// A boolean predicate whose name states that a host or address is
+    /// internal or blocked (`IsHostnameInternal(host)`, `is_private_ip(ip)`).
+    /// Inverted polarity: the TRUE branch is the reject path and the FALSE
+    /// branch is the validated one.  Cap-aware: clears
+    /// [`crate::labels::Cap::SSRF`] only.  Only recognised as a plain call
+    /// that is a disjunct of the condition, since a conjunction does not
+    /// hold the predicate false on its false edge.
+    HostDenylistRejected,
+    /// PHP `filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE |
+    /// FILTER_FLAG_NO_RES_RANGE)` (or `FILTER_FLAG_GLOBAL_RANGE`): the call
+    /// returns the address only when it is an IP literal outside the private
+    /// and reserved ranges (loopback, link-local and the unspecified address
+    /// are reserved), and `false` otherwise.  The edge where the call is
+    /// truthy is the validated one.  Cap-aware: clears
+    /// [`crate::labels::Cap::SSRF`] only, through the SSA transfer, which
+    /// also reaches the host name and URL the address was resolved from
+    /// (`gethostbyname(parse_url($url, PHP_URL_HOST))`).
+    PublicAddressValidated,
+    /// Rust per-character allow-list over a plain variable:
+    /// `x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')`.  The TRUE
+    /// branch holds every character of `x` inside the admitted set.
+    /// Cap-aware: clears only the caps whose dangerous characters the set
+    /// excludes (see [`crate::taint::charset_allowlist`]); a set that admits
+    /// `.` keeps FILE_IO, one that admits a quote keeps SQL_QUERY.
+    CharsetAllowlist,
     /// Bounded-length rejection: `x.len() > N` / `x.length < N` with N >= 2.
     ///
     /// Commonly paired with `ShellMetaValidated` in OR-chain rejection
@@ -121,22 +291,179 @@ fn is_shell_metachar_rejection(text: &str) -> bool {
     }
     // Python membership form: `"<METACHAR>" in x` (but not `x in ALLOWED`)
     if let Some(needle) = extract_python_in_needle(text) {
-        if SHELL_METACHARS.contains(&needle.as_str()) {
+        if SHELL_METACHARS.contains(&unescape_control(&needle)) {
             return true;
         }
     }
     // Regex character-class form: `.match(/[;|&]/)` / `re.search(r"[…]", …)`
-    if is_metachar_regex_class(text) {
-        return true;
+    is_metachar_regex_class(text)
+}
+
+/// The shell metacharacters a rejection has to cover before it guards a
+/// shell-interpreted command, as bits of [`SHELL_METACHARS`]: the command
+/// separators `;`, `|`, `&` and newline, the substitutions `` ` `` and `$`,
+/// and the redirections `>` and `<`.  A value free of all of them can only
+/// add words to a command whose program the code fixes.
+pub(crate) const SHELL_GUARD_CHARS: u16 = 0b1111_1111;
+
+/// The bit of `needle` in [`SHELL_METACHARS`], or 0.
+fn shell_metachar_bit(needle: &str) -> u16 {
+    SHELL_METACHARS
+        .iter()
+        .position(|m| *m == needle)
+        .map_or(0, |i| 1 << i)
+}
+
+/// The shell metacharacters that a rejection condition (see
+/// [`is_shell_metachar_rejection`]) proves absent from its subject on the
+/// edge where it is false, as bits of [`SHELL_METACHARS`].  A disjunction
+/// held in one text contributes every operand when all of them test the
+/// same subject; a conjunction contributes nothing, since its false edge
+/// only says that one operand failed.  Conditions are usually split per
+/// operand, so the taint state unions the sets along a path.  A regular
+/// expression contributes its character class only when the match is
+/// unanchored.  The dash-prefix argv check is not a character set and
+/// yields 0.
+pub(crate) fn shell_metachars_rejected(text: &str) -> u16 {
+    let Some(atoms) = split_disjuncts(text) else {
+        return 0;
+    };
+    if atoms.len() == 1 {
+        return atom_rejected_metachars(atoms[0])
+            .map_or_else(|| unanchored_class_metachars(atoms[0]), |(_, set)| set);
     }
-    false
+    let mut subject: Option<&str> = None;
+    let mut set = 0;
+    for atom in atoms {
+        let Some((s, bits)) = atom_rejected_metachars(atom) else {
+            return 0;
+        };
+        if subject.is_some_and(|prev| prev != s) {
+            return 0;
+        }
+        subject = Some(s);
+        set |= bits;
+    }
+    set
+}
+
+/// Split `text` at top-level `||` / ` or `.  `None` when it also holds a
+/// conjunction (`&&` / ` and `).  Quoted text is skipped.
+fn split_disjuncts(text: &str) -> Option<smallvec::SmallVec<[&str; 4]>> {
+    let bytes = text.as_bytes();
+    let mut atoms = smallvec::SmallVec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'&' if bytes.get(i + 1) == Some(&b'&') => return None,
+            b' ' if text[i..].starts_with(" and ") => return None,
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                atoms.push(&text[start..i]);
+                start = i + 2;
+                i += 2;
+                continue;
+            }
+            b' ' if text[i..].starts_with(" or ") => {
+                atoms.push(&text[start..i]);
+                start = i + 4;
+                i += 4;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    atoms.push(&text[start..]);
+    Some(atoms)
+}
+
+/// The subject and the rejected metacharacter of one `x.contains("<c>")` /
+/// `x.includes("<c>")` / `x.include?("<c>")` / `"<c>" in x` operand.
+fn atom_rejected_metachars(atom: &str) -> Option<(&str, u16)> {
+    fn trim_subject(s: &str) -> &str {
+        s.trim()
+            .trim_start_matches(['(', '!', ' '])
+            .trim_start_matches("not ")
+            .trim_end_matches([')', ' '])
+    }
+    for method in [".contains(", ".includes(", ".include?("] {
+        if let Some(idx) = atom.find(method) {
+            let needle = extract_first_string_arg(&atom[idx + method.len()..])?;
+            let subject = trim_subject(&atom[..idx]);
+            return (!subject.is_empty()).then(|| (subject, shell_metachar_bit(&needle)));
+        }
+    }
+    let needle = extract_python_in_needle(atom)?;
+    let pos = atom.find(" in ")?;
+    let subject = trim_subject(&atom[pos + 4..]);
+    (!subject.is_empty()).then(|| (subject, shell_metachar_bit(unescape_control(&needle))))
+}
+
+/// The control character a quoted `\n`, `\r` or `\0` escape stands for, as
+/// [`extract_python_in_needle`] returns the needle's source text.
+fn unescape_control(needle: &str) -> &str {
+    match needle {
+        "\\n" => "\n",
+        "\\r" => "\r",
+        "\\0" => "\0",
+        other => other,
+    }
+}
+
+/// Metacharacters of a character class made only of metacharacters
+/// (see [`is_metachar_regex_class`]), when the match can hit any position of
+/// the subject.  Python `re.match` / `fullmatch`, Java `matches` and a class
+/// anchored with `^` or `$` only test part of the subject, so they give 0.
+fn unanchored_class_metachars(text: &str) -> u16 {
+    if text.contains("re.match(") || text.contains("fullmatch(") || text.contains(".matches(") {
+        return 0;
+    }
+    let mut set = 0;
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            break;
+        };
+        let inner = &after[..close];
+        if !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| SHELL_METACHARS.iter().any(|m| m.starts_with(c)))
+        {
+            let tail = after[close + 1..].trim_start_matches(['+', '*']);
+            if rest[..open].ends_with('^') || tail.starts_with('$') {
+                return 0;
+            }
+            for c in inner.chars() {
+                set |= shell_metachar_bit(c.encode_utf8(&mut [0; 4]));
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    set
 }
 
 /// Detect the C/C++ argv-injection guard used before exec-family calls:
 /// `host[0] == '-'` means the true branch rejects an argv element that would
 /// be interpreted as an option by ssh/git/etc., while the false branch is
 /// safe for shell/argv execution.
-fn is_dash_prefix_rejection(text: &str) -> bool {
+pub(crate) fn is_dash_prefix_rejection(text: &str) -> bool {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains("[0]=='-'")
         || compact.contains("[0]==\"-\"")
@@ -191,9 +518,10 @@ fn extract_first_string_arg(after_open: &str) -> Option<String> {
 /// that is an allowlist check, not a rejection.
 fn extract_python_in_needle(text: &str) -> Option<String> {
     let pos = text.find(" in ")?;
-    let left = text[..pos].trim();
+    let left = text[..pos].trim().trim_start_matches('(').trim();
     // Strip leading `!` / `not` for rejection contexts
     let left = left.strip_prefix('!').unwrap_or(left).trim();
+    let left = left.strip_prefix("not ").unwrap_or(left).trim();
     let bytes = left.as_bytes();
     let quote = *bytes.first()?;
     if quote != b'"' && quote != b'\'' {
@@ -331,103 +659,147 @@ fn split_top_level_args(args_part: &str) -> Vec<&str> {
     out
 }
 
-fn is_leading_slash_check(text: &str) -> bool {
+/// Every leading-prefix test in `text`, as `(needle, negated)`:
+/// `.startsWith(N)` / `.starts_with(N)` / `.startswith(N)` (all occurrences),
+/// `strpos($x, N) === 0` / `mb_strpos`, and the subscript forms
+/// `x[0] === '/'` (needle `/`) and `x[1] === '/'` (needle `//`).  `negated`
+/// is set when the test is directly preceded by `!` / `not`, which is how a
+/// clause of a conjunction says "does not start with".
+fn leading_prefix_tests(text: &str) -> smallvec::SmallVec<[(String, bool); 2]> {
     let lower = text.to_ascii_lowercase();
-    // Method-call form: `.startswith("/")` covers JS/TS/Java (`startsWith`
-    // lower-cases to `startswith`), Python (`startswith`), Rust
-    // (`starts_with` → `starts_with` after lower).  Keep the variants
-    // explicit so we don't miss the underscore form.
+    let mut out: smallvec::SmallVec<[(String, bool); 2]> = smallvec::SmallVec::new();
     for method in [".startswith(", ".starts_with("] {
-        if let Some(idx) = lower.find(method) {
+        for (idx, _) in lower.match_indices(method) {
             let args_start = idx + method.len();
             if let Some(needle) = extract_first_string_arg(&lower[args_start..]) {
-                if needle == "/" {
-                    return true;
-                }
+                out.push((needle, prefix_test_negated(&lower[..idx])));
             }
         }
     }
-    // PHP `strpos($x, "/") === 0` / `mb_strpos($x, "/") === 0` — leading-
-    // slash detection via offset-zero substring match.  Both equality
+    // PHP `strpos($x, "/") === 0` / `mb_strpos($x, "/") === 0`: leading-
+    // prefix detection via offset-zero substring match.  Both equality
     // forms (`===`, `==`) accepted; the `0` literal is the load-bearing
-    // bit.  Conservative: requires the closing `=== 0` form; bare
-    // `strpos(...)` (truthy check) is not recognised.
+    // bit.  Bare `strpos(...)` (truthy check) is not recognised.
     for prefix in ["strpos(", "mb_strpos("] {
-        if let Some(start) = lower.find(prefix) {
-            let after = &lower[start + prefix.len()..];
-            // Find the closing paren of the strpos call.
-            let mut depth = 1usize;
-            let bytes = after.as_bytes();
-            let mut close = None;
-            let mut i = 0;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            let Some(close) = close else { continue };
-            let args = &after[..close];
-            // Need at least one comma so we have two args.
-            let mut depth = 0i32;
-            let mut comma = None;
-            for (j, ch) in args.char_indices() {
-                match ch {
-                    '(' | '[' | '{' => depth += 1,
-                    ')' | ']' | '}' => depth -= 1,
-                    ',' if depth == 0 => {
-                        comma = Some(j);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            let Some(comma) = comma else { continue };
-            let second = args[comma + 1..].trim();
-            // Strip optional surrounding parens / quotes.
-            let needle = second.trim_matches(|c: char| c == '"' || c == '\'');
-            if needle != "/" {
+        for (start, _) in lower.match_indices(prefix) {
+            if prefix == "strpos(" && lower[..start].ends_with("mb_") {
                 continue;
             }
-            // Tail after the strpos `)` should compare against 0 with
-            // `===` / `==`.  Allow whitespace.
+            let after = &lower[start + prefix.len()..];
+            let Some(needle) = call_arg(after, 1) else {
+                continue;
+            };
+            let needle = needle.trim_matches(|c: char| c == '"' || c == '\'');
+            let Some(close) = matching_call_close(after) else {
+                continue;
+            };
             let tail = after[close + 1..].trim_start();
-            if let Some(rest) = tail.strip_prefix("===").or_else(|| tail.strip_prefix("==")) {
-                if rest.trim() == "0" {
-                    return true;
+            if let Some(rest) = tail.strip_prefix("===").or_else(|| tail.strip_prefix("=="))
+                && rest.trim_start().starts_with('0')
+                && !rest.trim_start()[1..].starts_with(|c: char| c.is_ascii_digit())
+            {
+                let negated = prefix_test_negated(&lower[..start]);
+                out.push((needle.replace("\\\\", "\\"), negated));
+            }
+        }
+    }
+    // Direct subscript form: `<X>[0] === '/'` / `<X>[1] == "/"`, with or
+    // without spaces around the operator.
+    for (index, needle) in [("[0]", "/"), ("[1]", "//")] {
+        for op in ["===", "=="] {
+            for probe in [format!("{index} {op}"), format!("{index}{op}")] {
+                for (idx, _) in lower.match_indices(probe.as_str()) {
+                    let after = lower[idx + probe.len()..].trim_start();
+                    if after.starts_with("'/'") || after.starts_with("\"/\"") {
+                        out.push((needle.to_string(), prefix_test_negated(&lower[..idx])));
+                    }
                 }
             }
         }
     }
-    // Direct subscript form: `<X>[0] === '/'` / `<X>[0] == "/"`.
-    // Conservative: the literal `[0]` immediately followed by an
-    // equality op and a single-char `/` literal.
-    for op in ["===", "=="] {
-        let probe = format!("[0] {}", op);
-        if let Some(idx) = lower.find(&probe) {
-            let after = lower[idx + probe.len()..].trim_start();
-            if after.starts_with("'/'") || after.starts_with("\"/\"") {
-                return true;
+    out
+}
+
+/// Byte index of the `)` closing a call whose argument list starts at
+/// `args_part`.
+fn matching_call_close(args_part: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (i, b) in args_part.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
             }
-        }
-        // Without spaces around the operator: `[0]==='/'`.
-        let probe_tight = format!("[0]{}", op);
-        if let Some(idx) = lower.find(&probe_tight) {
-            let after = lower[idx + probe_tight.len()..].trim_start();
-            if after.starts_with("'/'") || after.starts_with("\"/\"") {
-                return true;
-            }
+            _ => {}
         }
     }
-    false
+    None
+}
+
+/// True when the prefix test whose receiver ends `before` is negated on its
+/// own (`!x.startsWith(..)`, `not x.startswith(..)`): the clause of the
+/// enclosing condition it belongs to starts with a negation.
+fn prefix_test_negated(before: &str) -> bool {
+    let clause = before
+        .rsplit(['&', '|', '(', ','])
+        .next()
+        .unwrap_or(before)
+        .trim_start();
+    let clause = clause
+        .rsplit(" and ")
+        .next()
+        .unwrap_or(clause)
+        .rsplit(" or ")
+        .next()
+        .unwrap_or(clause)
+        .trim_start();
+    clause.starts_with('!') || clause.starts_with("not ")
+}
+
+/// `//` and `/\` both make a browser treat the rest as a host.
+fn is_protocol_relative_needle(needle: &str) -> bool {
+    matches!(needle, "//" | "/\\")
+}
+
+/// `x.startsWith("/")` and friends as a single test (see
+/// [`PredicateKind::LeadingSlashCheck`]).
+fn is_leading_slash_check(text: &str) -> bool {
+    leading_prefix_tests(text).iter().any(|(n, _)| n == "/")
+}
+
+/// `x.startsWith("//")` / `x.startsWith("/\\")` / `x[1] === '/'`, where every
+/// prefix test in the text is a protocol-relative one.
+fn is_protocol_relative_check(text: &str) -> bool {
+    let tests = leading_prefix_tests(text);
+    !tests.is_empty() && tests.iter().all(|(n, _)| is_protocol_relative_needle(n))
+}
+
+/// A condition with a top-level boolean connective, which the CFG would
+/// normally have split into one branch per clause.
+fn has_boolean_connective(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("&&")
+        || lower.contains("||")
+        || lower.contains(" and ")
+        || lower.contains(" or ")
+}
+
+/// The whole relative-URL check in one conjunction:
+/// `x.startsWith("/") && !x.startsWith("//")` (optionally also rejecting
+/// `/\`).  The TRUE edge holds both facts.
+fn is_relative_url_conjunction(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("||") || lower.contains(" or ") {
+        return false;
+    }
+    if !(lower.contains("&&") || lower.contains(" and ")) {
+        return false;
+    }
+    let tests = leading_prefix_tests(text);
+    tests.iter().any(|(n, neg)| n == "/" && !neg) && tests.iter().any(|(n, neg)| n == "//" && *neg)
 }
 
 /// Check whether `text` is an inline URL-parse + host-allowlist validation.
@@ -772,6 +1144,11 @@ fn parse_leading_uint(s: &str) -> Option<u64> {
 /// (`..`, `<script>`, etc.) that the shell-metachar carve-out deliberately
 /// excludes. Conservative: only fires when the first argument parses as a
 /// string literal, so `ALLOWED.includes(value)` (identifier arg) is untouched.
+///
+/// Two spellings put the needle somewhere other than the first method
+/// argument and are matched separately: the Python operator form
+/// `"<lit>" in x` and the Go free functions `strings.Contains(x, "<lit>")` /
+/// `bytes.Contains(x, "<lit>")`.
 fn is_literal_needle_membership(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     for method in [
@@ -791,45 +1168,51 @@ fn is_literal_needle_membership(text: &str) -> bool {
             }
         }
     }
+    if extract_python_in_needle(text).is_some() {
+        return true;
+    }
+    // `"<lit>" not in x` asks the same question with the opposite polarity;
+    // it is still a test on `x`, not an allowlist that validates it.
+    if let Some(pos) = text.find(" not in ") {
+        let left = text[..pos].trim().trim_start_matches('(').trim();
+        if extract_first_string_arg(left).is_some_and(|lit| lit.len() + 2 == left.len()) {
+            return true;
+        }
+    }
+    for func in ["strings.contains(", "bytes.contains("] {
+        if let Some(idx) = lower.find(func) {
+            let args = split_top_level_args(&text[idx + func.len()..]);
+            if args.len() == 2 && extract_first_string_arg(args[1]).is_some() {
+                return true;
+            }
+        }
+    }
     false
 }
 
-/// Detect the *negated* `indexOf`/`search`/`find` membership idiom whose TRUE
-/// branch is the NOT-in-list (reject) path:
+/// Detect the *negated* `search` / `find` membership idiom whose TRUE branch is
+/// the NOT-found (reject) path:
 ///
-/// * `ALLOWED.indexOf(x) === -1` / `== -1` (JS/TS — not found)
-/// * `ALLOWED.indexOf(x) < 0` (not found)
 /// * `s.find(x) == -1` (Python `str.find` / C++ `std::string::find` use
 ///   `npos`/`-1` for absent; `< 0` covers the common int form)
+/// * `s.search(x) < 0` (JS string search)
 ///
-/// Genuine allowlist membership classifies as [`PredicateKind::AllowlistCheck`]
-/// whose generic mechanic marks the receiver/arg validated on the TRUE branch.
-/// That polarity is only correct for the *positive* form
-/// (`indexOf(x) !== -1` / `>= 0` — found ⇒ in list ⇒ validated). For the
-/// `=== -1` / `< 0` form the TRUE branch means NOT-in-list, so marking the var
-/// validated there is inverted: it suppresses a genuine finding on the
-/// reject-then-sink shape and an FP on the correctly-guarded `=== -1; return`
-/// shape. The polarity-inversion machinery in `apply_branch_predicates`
-/// (mod.rs) only flips for Python `not in` / TypeCheck `!=`, not for indexOf
-/// result comparisons, so we conservatively drop these to
-/// [`PredicateKind::Unknown`] — neither branch is over-validated and the sink
-/// finding survives. The positive `!== -1` / `>= 0` form is intentionally left
-/// to fall through to `AllowlistCheck`, where the existing polarity is correct.
+/// These search a string, not a collection, so even the positive form proves
+/// little; the negated form is dropped to [`PredicateKind::Unknown`] so
+/// neither branch is validated.  `ALLOWED.indexOf(x) === -1` is a genuine
+/// collection membership test and is not claimed here: it classifies as
+/// [`PredicateKind::AllowlistCheck`] and [`sentinel_comparison_polarity`]
+/// puts the validation on the found branch.
 fn is_negated_indexof_membership(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    // Require an index-of / find-style search method whose result is being
-    // compared.  `.indexof(` covers JS/TS `indexOf` and Java `indexOf`;
-    // `.find(` / `.search(` cover Python/C++/JS string searches.
-    let has_index_search =
-        lower.contains(".indexof(") || lower.contains(".search(") || lower.contains(".find(");
+    let has_index_search = lower.contains(".search(") || lower.contains(".find(");
     if !has_index_search {
         return false;
     }
     // Strip whitespace so spacing variants (`=== -1`, `===-1`, `< 0`) collapse
     // to a single canonical form.
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    // Positive (found ⇒ in list) forms keep correct AllowlistCheck polarity —
-    // do NOT claim them here.
+    // Positive (found) forms keep the AllowlistCheck classification.
     if compact.contains("!==-1")
         || compact.contains("!=-1")
         || compact.contains(">=0")
@@ -837,7 +1220,6 @@ fn is_negated_indexof_membership(text: &str) -> bool {
     {
         return false;
     }
-    // Negated (not-found ⇒ reject) forms: inverted polarity, drop to Unknown.
     compact.contains("===-1")
         || compact.contains("==-1")
         || compact.contains("<0")
@@ -890,6 +1272,242 @@ fn is_value_first_membership_fn(text: &str) -> bool {
         .is_some_and(|leaf| VALUE_FIRST_MEMBERSHIP_FNS.contains(&leaf.as_str()))
 }
 
+/// PHP `ctype_*` checks whose accepted alphabet excludes shell, SQL and
+/// path metacharacters.  `ctype_punct` / `ctype_print` / `ctype_graph`
+/// accept `;`, `'`, `/` and friends, so they are not validators.
+const SAFE_CTYPE_FNS: &[&str] = &[
+    "ctype_digit(",
+    "ctype_alnum(",
+    "ctype_alpha(",
+    "ctype_xdigit(",
+    "ctype_upper(",
+    "ctype_lower(",
+];
+
+/// `typeof` results that pin a JS value to something that cannot carry a
+/// string payload: a non-string scalar, or a function (request data, JSON
+/// and query strings never produce one).
+const SAFE_TYPEOF_RESULTS: &[&str] = &["number", "bigint", "boolean", "function"];
+
+/// Python classes (last dotted segment, lowercased) whose instances render
+/// as plain numbers / booleans / UUIDs.
+const SCALAR_PY_CLASSES: &[&str] = &[
+    "int", "float", "bool", "complex", "decimal", "uuid", "number", "integral", "real", "rational",
+    "fraction",
+];
+
+/// Java / JS classes (last dotted segment, lowercased) for `instanceof`.
+/// `Character` is left out: a single quote is enough to break SQL.
+const SCALAR_INSTANCEOF_CLASSES: &[&str] = &[
+    "number",
+    "integer",
+    "long",
+    "short",
+    "byte",
+    "double",
+    "float",
+    "boolean",
+    "biginteger",
+    "bigdecimal",
+    "uuid",
+    "atomicinteger",
+    "atomiclong",
+];
+
+/// Ruby classes (last `::` segment, lowercased) for `is_a?` / `kind_of?`.
+const SCALAR_RUBY_CLASSES: &[&str] = &[
+    "integer",
+    "numeric",
+    "float",
+    "fixnum",
+    "bignum",
+    "rational",
+    "bigdecimal",
+    "complex",
+    "trueclass",
+    "falseclass",
+];
+
+/// True when every runtime type test in `lower` (already lowercased) pins
+/// the value to one of the types listed above.  A condition mixing such a
+/// test with any other type test, or a type test whose type cannot be
+/// read, does not qualify.
+fn type_check_proves_scalar(lower: &str) -> bool {
+    let mut saw_test = false;
+
+    if lower.contains("is_string(") {
+        return false;
+    }
+
+    if lower.contains("typeof ") {
+        // Every quoted literal in the condition must be a safe `typeof`
+        // result; this also covers the reversed `'number' === typeof x`.
+        let literals = quoted_literals(lower);
+        if literals.is_empty() || !literals.iter().all(|lit| SAFE_TYPEOF_RESULTS.contains(lit)) {
+            return false;
+        }
+        saw_test = true;
+    }
+
+    for (idx, _) in lower.match_indices("isinstance(") {
+        let args = split_top_level_args(&lower[idx + "isinstance(".len()..]);
+        let Some(classes) = args.get(1) else {
+            return false;
+        };
+        let classes = classes.trim().trim_start_matches('(').trim_end_matches(')');
+        let all_scalar = classes
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .all(|c| SCALAR_PY_CLASSES.contains(&c.rsplit('.').next().unwrap_or(c)));
+        if classes.trim().is_empty() || !all_scalar {
+            return false;
+        }
+        saw_test = true;
+    }
+
+    for (idx, _) in lower.match_indices(" instanceof ") {
+        let after = lower[idx + " instanceof ".len()..].trim_start();
+        let class: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        let leaf = class.rsplit('.').next().unwrap_or("");
+        if !SCALAR_INSTANCEOF_CLASSES.contains(&leaf) {
+            return false;
+        }
+        saw_test = true;
+    }
+
+    for method in [".is_a?(", ".kind_of?("] {
+        for (idx, _) in lower.match_indices(method) {
+            let Some(class) = first_call_arg(&lower[idx + method.len()..]) else {
+                return false;
+            };
+            let leaf = class.rsplit("::").next().unwrap_or(class).trim();
+            if !SCALAR_RUBY_CLASSES.contains(&leaf) {
+                return false;
+            }
+            saw_test = true;
+        }
+    }
+
+    saw_test
+}
+
+/// For a JS/TS regex-literal allowlist test, `/^[0-9]+$/.test(x)` (with an
+/// optional leading `!` / wrapping parens), return the tested argument `x`.
+///
+/// The literal must be anchored at both ends and its body must restrict the
+/// alphabet: no `.` wildcard outside a class, no negated class `[^...]` and
+/// no `\S` / `\W` / `\D`.  `/^.*$/` or an unanchored `/[0-9]/` proves nothing
+/// about the rest of the value.  The receiver-name rule in
+/// [`classify_condition`] (`SAFE_REGEX.test(x)`) covers named patterns;
+/// this covers inline literals, whose body is visible.
+fn anchored_regex_literal_test_arg(text: &str) -> Option<String> {
+    let t = text.trim().trim_start_matches(['(', '!', ' ', '\t']);
+    let bytes = t.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return None;
+    }
+    // Find the closing `/` of the literal: skip escapes and `/` inside a
+    // character class.
+    let mut i = 1usize;
+    let mut in_class = false;
+    let close = loop {
+        let b = *bytes.get(i)?;
+        match b {
+            b'\\' => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => break i,
+            _ => {}
+        }
+        i += 1;
+    };
+    let body = &t[1..close];
+    let after = &t[close + 1..];
+    let rest = after.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    // The `m` flag lets `^` and `$` match at every line break, so a payload
+    // can ride on a second line of a value that passes the test.
+    if after[..after.len() - rest.len()].contains('m') {
+        return None;
+    }
+    let args = rest.strip_prefix(".test(")?;
+    let anchored = body.len() >= 2
+        && body.starts_with('^')
+        && body.ends_with('$')
+        && !body[..body.len() - 1].ends_with('\\');
+    if !anchored || !regex_body_restricts_alphabet(body) {
+        return None;
+    }
+    let arg = first_call_arg(args)?.trim();
+    is_identifier(arg).then(|| arg.to_string())
+}
+
+/// True when a regex body has no construct that matches an open-ended
+/// alphabet (see [`anchored_regex_literal_test_arg`]).
+fn regex_body_restricts_alphabet(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut group_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if matches!(bytes.get(i + 1), Some(b'S' | b'W' | b'D')) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            b'[' if !in_class => {
+                if bytes.get(i + 1) == Some(&b'^') {
+                    return false;
+                }
+                in_class = true;
+            }
+            b']' => in_class = false,
+            b'.' if !in_class => return false,
+            b'(' if !in_class => group_depth += 1,
+            b')' if !in_class => group_depth = group_depth.saturating_sub(1),
+            // `^a|b$` anchors each branch on one side only.
+            b'|' if !in_class && group_depth == 0 => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Contents of every `'...'`, `"..."` and `` `...` `` literal in `text`.
+fn quoted_literals(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' || q == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != q {
+                if bytes[j] == b'\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                break;
+            }
+            out.push(&text[start..j]);
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Classify a raw condition text into a [`PredicateKind`].
 ///
 /// # Rules
@@ -901,6 +1519,26 @@ fn is_value_first_membership_fn(text: &str) -> bool {
 /// - Prefers [`Unknown`](PredicateKind::Unknown) over false positives.
 pub fn classify_condition(text: &str) -> PredicateKind {
     if text.is_empty() {
+        return PredicateKind::Unknown;
+    }
+
+    // ── Rust per-character allow-list ────────────────────────────────────
+    //
+    // `x.chars().all(|c| ...)`: the admitted set is read and judged per sink
+    // class.  Checked first because the closure body can hold text the
+    // later arms match (`"/._-".contains(c)`).  A scan whose set cannot be
+    // read, or that admits a dangerous character for every class, proves
+    // nothing; neither does one buried in a compound condition, which
+    // names no single tested value.
+    if let Some(check) = crate::taint::charset_allowlist::rust_chars_all_check(text) {
+        // `guard_caps` holds `caps`; the taint arm clears only `caps`.
+        return if check.guard_caps.is_empty() {
+            PredicateKind::Unknown
+        } else {
+            PredicateKind::CharsetAllowlist
+        };
+    }
+    if crate::taint::charset_allowlist::mentions_char_scan(text) {
         return PredicateKind::Unknown;
     }
 
@@ -962,12 +1600,22 @@ pub fn classify_condition(text: &str) -> PredicateKind {
     // ── Inline relative-URL validation ──────────────────────────────────
     //
     // `x.startsWith("/")` (JS/TS/Java/Kotlin), `x.starts_with("/")` (Rust),
-    // `x.startswith("/")` (Python), `strpos($x, "/") === 0` (PHP).
-    // The TRUE branch constrains `x` to a leading-slash relative path —
-    // the canonical inline open-redirect sanitiser.  Matched BEFORE
-    // AllowlistCheck (which would otherwise capture `.starts_with(`).
-    if is_leading_slash_check(text) {
+    // `x.startswith("/")` (Python), `strpos($x, "/") === 0` (PHP), and the
+    // protocol-relative rejection `x.startsWith("//")`.  A leading slash
+    // alone does not keep a redirect on-site (`//evil.com`), so the two
+    // tests are separate kinds whose facts meet on the path; only a
+    // single-text conjunction of both is the full check.  A compound text
+    // in any other shape is left to the generic classifier.
+    if is_relative_url_conjunction(text) {
         return PredicateKind::RelativeUrlValidated;
+    }
+    if !has_boolean_connective(text) {
+        if is_protocol_relative_check(text) {
+            return PredicateKind::ProtocolRelativeCheck;
+        }
+        if is_leading_slash_check(text) {
+            return PredicateKind::LeadingSlashCheck;
+        }
     }
 
     // ── Host-allowlist URL-parse validation ─────────────────────────────
@@ -979,6 +1627,16 @@ pub fn classify_condition(text: &str) -> PredicateKind {
     // doesn't classify generically.
     if is_host_allowlist_check(text) {
         return PredicateKind::HostAllowlistValidated;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // ── PHP public-address filter ───────────────────────────────────────
+    //
+    // `filter_var($ip, FILTER_VALIDATE_IP, <no private, no reserved>)`.
+    // Matched before the generic Comparison branch, which would otherwise
+    // take the `=== false` form.
+    if lower.contains("filter_var") && public_address_filter_subject(text).is_some() {
+        return PredicateKind::PublicAddressValidated;
     }
 
     // ── C path-prefix confinement ───────────────────────────────────────
@@ -1053,26 +1711,40 @@ pub fn classify_condition(text: &str) -> PredicateKind {
     }
 
     // ── Type-check guards ──────────────────────────────────────────────
-    if lower.contains("typeof ")
-        || lower.contains("isinstance(")
-        || lower.contains(" instanceof ")
-        || lower.contains(".matches(")
+    //
+    // Value-shape checks that pin the value to a digit / alnum alphabet.
+    if lower.contains(".matches(")
         || lower.contains("is_numeric(")
         || lower.contains("is_int(")
-        || lower.contains("is_string(")
         || lower.contains("is_float(")
-        || lower.contains("ctype_")
-        || lower.contains(".is_a?(")
-        || lower.contains(".kind_of?(")
-        // Rust character-class validation: `.chars().all(|c| c.is_ascii_*())`
-        // and similar per-character validations.  Presence of `is_ascii_`
-        // inside an `.all(…)` / `.iter().all(…)` call is a strong validation
-        // signal equivalent to a TypeCheck.
+        || SAFE_CTYPE_FNS.iter().any(|f| lower.contains(f))
+        // Per-element validations such as `.iter().all(|b| b.is_ascii_*())`.
+        // `.chars().all` and `.bytes().all` never reach here: the
+        // allow-list arm above reads their admitted set.
         || (lower.contains(".all(") && lower.contains("is_ascii_"))
         || (lower.contains(".all(") && lower.contains("is_alphanumeric"))
         || (lower.contains(".all(") && lower.contains("is_numeric("))
     {
         return PredicateKind::TypeCheck;
+    }
+    // Runtime type tests validate only when the tested type cannot carry
+    // an injection payload (a non-string scalar, or a JS function).  `typeof x === 'string'` /
+    // `isinstance(x, str)` / `x instanceof String` / `is_string($x)` /
+    // `x.is_a?(String)` describe the type every payload already has; in
+    // Express they mostly reject `qs` arrays.  Those return Unknown here
+    // (not Comparison) so neither branch is validated.
+    if lower.contains("typeof ")
+        || lower.contains("isinstance(")
+        || lower.contains(" instanceof ")
+        || lower.contains("is_string(")
+        || lower.contains(".is_a?(")
+        || lower.contains(".kind_of?(")
+    {
+        return if type_check_proves_scalar(&lower) {
+            PredicateKind::TypeCheck
+        } else {
+            PredicateKind::Unknown
+        };
     }
 
     // ── Bounded-length rejection ─────────────────────────────────────────
@@ -1090,6 +1762,13 @@ pub fn classify_condition(text: &str) -> PredicateKind {
 
     // ── Call-based kinds (require `(` to be present) ─────────────────────
     if lower.contains('(') {
+        // Inline anchored regex literal: `/^[0-9]+$/.test(x)`.  Checked on
+        // the case-preserved text (`\S` and `\s` differ) and before the
+        // callee split below, which stops at the first `(` and would cut
+        // a regex containing a group.
+        if anchored_regex_literal_test_arg(text).is_some() {
+            return PredicateKind::ValidationCall;
+        }
         // Strip leading wrappers (parens, `!`, whitespace) before locating
         // the callee token.  Without this, idiomatic forms like
         // `(!validate(x))` (TypeScript / JS) or `not validate(x)` (Python)
@@ -1141,6 +1820,11 @@ pub fn classify_condition(text: &str) -> PredicateKind {
             || bare_snake.starts_with("is_authenticated")
         {
             return PredicateKind::ValidationCall;
+        }
+
+        // Cap-scoped predicates named for what they establish.
+        if let Some((kind, _)) = scoped_predicate_call(text) {
+            return kind;
         }
 
         // Regex / pattern allowlist `<X>.test(value)` / `<X>.match(value)` calls
@@ -1199,6 +1883,366 @@ pub fn classify_condition(text: &str) -> PredicateKind {
     PredicateKind::Unknown
 }
 
+/// Whether a null, error or empty check is written in its negated form.
+///
+/// The predicate bits for these kinds record a fact about the value: bit set
+/// in `known_true` means the value is null / holds an error / is empty.  The
+/// condition text can state either side (`x == null` or `x != null`,
+/// `err != nil` or `err == nil`), so the branch that makes the fact true
+/// depends on the operator.  Returns `Some(true)` for the negated form
+/// (`x != null`, `err == nil`, `.length != 0`), `Some(false)` for the plain
+/// form, and `None` when the text holds both forms (`a != null && b == null`),
+/// where no single bit describes the condition, or for kinds that carry no
+/// predicate bit.  The leading-slash and protocol-relative URL checks have a
+/// single spelling, so they return `Some(false)`.
+///
+/// The negated markers are matched first and blanked out, because the `==`
+/// inside `!==` would otherwise read as the plain form.
+pub fn predicate_bit_negative_form(kind: PredicateKind, text: &str) -> Option<bool> {
+    let (negated, plain): (&[&str], &[&str]) = match kind {
+        PredicateKind::NullCheck => (
+            &[
+                "!== null",
+                "!= null",
+                "!= nil",
+                "!= none",
+                "is not none",
+                "is_some",
+            ],
+            &[
+                "=== null", "== null", "== nil", "== none", "is none", "is_none",
+            ],
+        ),
+        PredicateKind::ErrorCheck => (
+            &["err == nil", "error == nil", "is_ok"],
+            &["err != nil", "error != nil", "is_err"],
+        ),
+        PredicateKind::EmptyCheck => (
+            &[
+                ".len() != 0",
+                ".length !== 0",
+                ".length != 0",
+                "!== \"\"",
+                "!= \"\"",
+                "!== ''",
+                "!= ''",
+            ],
+            &[
+                "is_empty",
+                ".len() == 0",
+                ".length === 0",
+                ".length == 0",
+                "== \"\"",
+                "== ''",
+            ],
+        ),
+        // One spelling only: the branch polarity alone states the fact.
+        PredicateKind::LeadingSlashCheck | PredicateKind::ProtocolRelativeCheck => {
+            return Some(false);
+        }
+        _ => return None,
+    };
+    let mut rest = text.to_ascii_lowercase();
+    let mut has_negated = false;
+    for marker in negated {
+        if rest.contains(marker) {
+            has_negated = true;
+            rest = rest.replace(marker, " ");
+        }
+    }
+    let has_plain = plain.iter().any(|m| rest.contains(m));
+    match (has_negated, has_plain) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Recognise a canonical open-redirect URL-safety validator callee by name.
+///
+/// These are the ecosystem-standard boolean guards that pin a redirect target
+/// to the current host / a relative URL before it is used: Django's
+/// `url_has_allowed_host_and_scheme` (and its legacy `is_safe_url` alias),
+/// Flask / Flask-AppBuilder's `is_safe_redirect_url`, and app-local helpers
+/// named `*safe*redirect*` / `*safe*url*` / `*valid*redirect*`.  Their bodies
+/// are frequently library-internal (Django's live in `django.utils.http`), so
+/// name recognition is the only available signal.  Conservative: the name must
+/// carry an explicit redirect/URL-safety token, so a generic `is_valid_email`
+/// does not match.
+pub(crate) fn is_open_redirect_validator_name(name: &str) -> bool {
+    let leaf = name.rsplit(['.', ':']).next().unwrap_or(name);
+    let l = leaf.to_ascii_lowercase();
+    l == "url_has_allowed_host_and_scheme"
+        || l == "is_safe_url"
+        || l == "url_is_safe"
+        || (l.contains("safe") && l.contains("redirect"))
+        || (l.contains("safe") && l.contains("url"))
+        || (l.contains("valid") && l.contains("redirect"))
+}
+
+/// Leading verbs of functions that return a value rather than a boolean, so
+/// a `safe`/`url` token in the rest of the name does not make them guards.
+const VALUE_PRODUCING_PREFIXES: [&str; 14] = [
+    "get_",
+    "make_",
+    "build_",
+    "create_",
+    "generate_",
+    "sanitize_",
+    "sanitise_",
+    "clean_",
+    "escape_",
+    "fix_",
+    "normalize_",
+    "normalise_",
+    "resolve_",
+    "parse_",
+];
+
+/// A boolean predicate whose name states that a redirect target is safe
+/// (`safe_for_redirect`, `is_safe_redirect_url`,
+/// `url_has_allowed_host_and_scheme`).  Narrower than
+/// [`is_open_redirect_validator_name`], which also admits helpers that return
+/// the confined URL.
+pub(crate) fn is_redirect_safety_predicate_name(leaf: &str) -> bool {
+    let snake = to_snake_lower(leaf);
+    if VALUE_PRODUCING_PREFIXES
+        .iter()
+        .any(|p| snake.starts_with(p))
+        || snake.contains("unsafe")
+        || snake.contains("not_safe")
+        || !is_open_redirect_validator_name(&snake)
+    {
+        return false;
+    }
+    // A bare `safe_url(x)` / `url_safe_quote(x)` is as likely to return an
+    // escaped or confined value (truthy for any input) as to answer a
+    // question.  Accept the known boolean names, or a name that carries a
+    // predicate verb or states the redirect target is safe.
+    matches!(
+        snake.as_str(),
+        "url_has_allowed_host_and_scheme" | "is_safe_url" | "url_is_safe"
+    ) || BOOLEAN_PREFIXES.iter().any(|p| snake.starts_with(p))
+        || snake.contains("safe_for_redirect")
+        || snake.ends_with("_is_safe")
+}
+
+/// Leading verbs that mark a function as answering a yes/no question.
+const BOOLEAN_PREFIXES: [&str; 8] = [
+    "is_",
+    "has_",
+    "check_",
+    "validate_",
+    "verify_",
+    "can_",
+    "should_",
+    "allow",
+];
+
+/// Subject nouns of a host / address denylist predicate.
+const DENYLIST_SUBJECTS: [&str; 12] = [
+    "host", "hostname", "ip", "addr", "address", "url", "uri", "domain", "remote", "target",
+    "endpoint", "server",
+];
+
+/// Property words of a host / address denylist predicate.
+const DENYLIST_PROPERTIES: [&str; 11] = [
+    "internal",
+    "private",
+    "loopback",
+    "local",
+    "reserved",
+    "blocked",
+    "blacklisted",
+    "denied",
+    "disallowed",
+    "forbidden",
+    "unsafe",
+];
+
+/// A boolean predicate whose name states that a host or address is internal
+/// or blocked: `is_` followed only by subject and property words, at least
+/// one of each (`IsHostnameInternal`, `is_private_ip`, `isInternalURL`).
+/// `is_local_file`, `isInternalUser` and `is_blocked_user` do not match: a
+/// word outside both sets means the predicate is about something else.
+fn is_host_denylist_predicate_name(leaf: &str) -> bool {
+    let snake = to_snake_lower(leaf);
+    let Some(rest) = snake.strip_prefix("is_") else {
+        return false;
+    };
+    let mut has_subject = false;
+    let mut has_property = false;
+    for word in rest.split('_') {
+        if DENYLIST_SUBJECTS.contains(&word) {
+            has_subject = true;
+        } else if DENYLIST_PROPERTIES.contains(&word) {
+            has_property = true;
+        } else if word != "link" {
+            return false;
+        }
+    }
+    has_subject && has_property
+}
+
+/// If `clause` is exactly a call `name(args)` (no leading `!` / `not`, nothing
+/// after the closing paren) whose leaf name passes `name_ok`, return the
+/// clause when its first argument is a bare identifier.
+fn plain_predicate_call(clause: &str, name_ok: fn(&str) -> bool) -> Option<String> {
+    let clause = crate::abstract_interp::path_domain::strip_outer_parens(clause.trim());
+    if !clause.ends_with(')') {
+        return None;
+    }
+    let open = clause.find('(')?;
+    let callee = clause[..open].trim();
+    if callee.is_empty()
+        || !callee
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '$'))
+    {
+        return None;
+    }
+    let leaf = callee.rsplit(['.', ':']).next().unwrap_or(callee);
+    if !name_ok(leaf) {
+        return None;
+    }
+    // The parenthesis opened after the callee must be the one the clause ends
+    // with, so `f(a) || g(b)` is not read as one call.
+    let mut depth = 0i32;
+    for (i, b) in clause.bytes().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 && i + 1 != clause.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let first = first_call_arg(&clause[open + 1..])?;
+    let first = first.strip_prefix('&').unwrap_or(first).trim();
+    // Keyword form `url=next` names the argument after `=`.
+    let first = match first.split_once('=') {
+        Some((kw, value)) if is_identifier(kw.trim()) && !value.starts_with('=') => value.trim(),
+        _ => first,
+    };
+    let first = first.strip_prefix('$').unwrap_or(first);
+    (is_identifier(first) && !first.contains('.')).then(|| first.to_string())
+}
+
+/// Recognise a scope-limited predicate call in `text`, returning its kind and
+/// the identifier it tests.
+///
+/// The call must stand alone as a clause on the edge that carries its
+/// meaning: a redirect-safety predicate as a conjunct (true edge), a host
+/// denylist predicate as a disjunct (false edge).  The one wrapper allowed
+/// around a lone call is the leading negation the CFG reports as
+/// `condition_negated`.
+fn scoped_predicate_call(text: &str) -> Option<(PredicateKind, String)> {
+    use crate::abstract_interp::path_domain::{
+        split_top_level_and, split_top_level_or, strip_leading_not, strip_outer_parens,
+    };
+    let mut t = strip_outer_parens(text.trim());
+    if !has_boolean_connective(t) {
+        while let Some(rest) = strip_leading_not(t) {
+            t = strip_outer_parens(rest.trim_start());
+        }
+    } else if let Some(rest) = strip_leading_not(t)
+        && rest.trim_start().starts_with('(')
+        && strip_outer_parens(rest.trim_start()).len() < rest.trim_start().len()
+    {
+        // `!(a || f(x))`: the whole-condition negation is the caller's.
+        t = strip_outer_parens(rest.trim_start());
+    }
+    let disjuncts = split_top_level_or(t);
+    if disjuncts.len() == 1 {
+        for clause in split_top_level_and(t) {
+            if let Some(arg) = plain_predicate_call(clause, is_redirect_safety_predicate_name) {
+                return Some((PredicateKind::RedirectValidator, arg));
+            }
+        }
+    }
+    if !crate::abstract_interp::path_domain::has_top_level_and(t) {
+        for clause in disjuncts {
+            // One argument only: with several, which one is the host is a guess.
+            if count_call_args(strip_outer_parens(clause.trim())) == Some(1)
+                && let Some(arg) = plain_predicate_call(clause, is_host_denylist_predicate_name)
+            {
+                return Some((PredicateKind::HostDenylistRejected, arg));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The variable tested by a PHP public-address filter, or `None`.
+///
+/// The condition must be exactly
+/// `filter_var($x, FILTER_VALIDATE_IP, <flags>)`, optionally negated or
+/// compared with a boolean literal (the caller reads the polarity from
+/// [`sentinel_comparison_polarity`]), where `<flags>` is a `|` list of
+/// `FILTER_FLAG_*` constants that holds both `FILTER_FLAG_NO_PRIV_RANGE` and
+/// `FILTER_FLAG_NO_RES_RANGE`, or `FILTER_FLAG_GLOBAL_RANGE`.  Without the
+/// reserved-range flag loopback addresses pass, so the call proves nothing
+/// about the request target.  An options array or a computed flag value is
+/// not read.  PHP constants are case-sensitive and matched exactly.
+fn public_address_filter_subject(text: &str) -> Option<String> {
+    fn peel(mut t: &str) -> &str {
+        use crate::abstract_interp::path_domain::{strip_leading_not, strip_outer_parens};
+        t = strip_outer_parens(t.trim());
+        while let Some(rest) = strip_leading_not(t) {
+            t = strip_outer_parens(rest.trim_start());
+        }
+        t
+    }
+    if has_boolean_connective(text) {
+        return None;
+    }
+    let mut t = peel(text);
+    if let Some((lhs, _, rhs)) = split_single_comparison(t) {
+        let is_bool = |s: &str| {
+            let s = s.trim();
+            s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false")
+        };
+        t = match (is_bool(lhs), is_bool(rhs)) {
+            (false, true) => peel(lhs),
+            (true, false) => peel(rhs),
+            _ => return None,
+        };
+    }
+    let t = t.strip_prefix('\\').unwrap_or(t);
+    let subject = plain_predicate_call(t, |leaf| leaf.eq_ignore_ascii_case("filter_var"))?;
+    let open = t.find('(')?;
+    let args = split_top_level_args(&t[open + 1..]);
+    let [_, filter, flags] = args.as_slice() else {
+        return None;
+    };
+    let constant = |s: &str| {
+        let s = s.trim();
+        s.strip_prefix('\\').unwrap_or(s).to_string()
+    };
+    if constant(filter) != "FILTER_VALIDATE_IP" {
+        return None;
+    }
+    let mut no_priv = false;
+    let mut no_res = false;
+    for flag in flags.split('|').map(constant) {
+        match flag.as_str() {
+            "FILTER_FLAG_NO_PRIV_RANGE" => no_priv = true,
+            "FILTER_FLAG_NO_RES_RANGE" => no_res = true,
+            "FILTER_FLAG_GLOBAL_RANGE" => (no_priv, no_res) = (true, true),
+            f if f.starts_with("FILTER_FLAG_")
+                && f[12..]
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') => {}
+            _ => return None,
+        }
+    }
+    (no_priv && no_res).then_some(subject)
+}
+
 /// Classify a condition AND extract the specific validated variable target.
 ///
 /// For `ValidationCall`/`SanitizerCall`, tries to extract the first argument
@@ -1244,6 +2288,10 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
             let target = extract_type_check_target(text);
             (kind, target)
         }
+        PredicateKind::CharsetAllowlist => (
+            kind,
+            crate::taint::charset_allowlist::rust_chars_all_check(text).map(|c| c.subject),
+        ),
         PredicateKind::ShellMetaValidated => {
             // The receiver of `.contains(…)` / `.includes(…)` is the value
             // being validated.  Reuses the validation extractor which already
@@ -1251,7 +2299,9 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
             let target = extract_validation_target(text);
             (kind, target)
         }
-        PredicateKind::RelativeUrlValidated => {
+        PredicateKind::RelativeUrlValidated
+        | PredicateKind::LeadingSlashCheck
+        | PredicateKind::ProtocolRelativeCheck => {
             // Receiver of `.startsWith("/")` / `.startswith("/")` /
             // `.starts_with("/")`, or first arg of `strpos($x, "/")`.
             // Same machinery as ShellMetaValidated.
@@ -1264,6 +2314,13 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
             let target = extract_host_allowlist_target(text);
             (kind, target)
         }
+        PredicateKind::RedirectValidator | PredicateKind::HostDenylistRejected => {
+            let target = scoped_predicate_call(text).map(|(_, arg)| arg);
+            (kind, target)
+        }
+        #[cfg(not(feature = "dynamic"))]
+        PredicateKind::PublicAddressValidated => (kind, public_address_filter_subject(text)),
+
         PredicateKind::PathPrefixConfined => {
             // Subject (arg 0) of `strncmp(x, prefix, strlen(prefix))`.  Scoping
             // the FILE_IO clear to just the subject is what distinguishes the
@@ -1275,8 +2332,9 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
         PredicateKind::Comparison => {
             // `x === '/login'`, `x == 5`, `null != obj`, when exactly one
             // side is a literal, extract the identifier side as the target.
-            // Downstream `apply_branch_predicates` uses this to mark the
-            // variable as `validated_may` on the true (equal) branch.
+            // This only narrows which condition vars the branch touches;
+            // the equal-edge validation itself comes from
+            // [`equality_literal_guard`].
             let target = extract_comparison_target(text);
             (kind, target)
         }
@@ -1293,7 +2351,8 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
 /// - `null != obj` → `Some("obj")`
 /// - `x === y` → `None` (neither side is a literal)
 /// - `'a' == 'b'` → `None` (both sides are literals)
-/// - `obj.field == 3` → `None` (not a bare identifier)
+/// - `obj.field == 3` → `Some("obj.field")` ([`is_identifier`] accepts
+///   dots; the consumer only uses it when it names a condition var)
 ///
 /// Best-effort text analysis, kept conservative to avoid false validation.
 fn extract_comparison_target(text: &str) -> Option<String> {
@@ -1343,23 +2402,185 @@ fn is_comparison_literal(s: &str) -> bool {
         return true;
     }
 
-    // Numeric literal: optional sign + digits, optional decimal point.
-    let mut chars = s.chars();
-    let first = chars.next().unwrap();
-    let rest_start = if first == '-' || first == '+' {
-        match chars.next() {
-            Some(c) => c,
-            None => return false,
+    is_numeric_literal(s)
+}
+
+/// A comparison of a parsed URL's authority against another value:
+/// `u.host === X`, `u.hostname != X`, `u.origin == X`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlHostCompare {
+    /// The identifier holding the parsed URL (`u`).
+    pub subject: String,
+    /// True for `==` / `===`, false for `!=` / `!==`.
+    pub is_eq: bool,
+    /// Text of the other operand.
+    pub rhs: String,
+}
+
+/// True when the `(` at the start of `text` closes at its last byte.
+fn outer_parens_wrap(text: &str) -> bool {
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == text.len() - 1;
+                }
+            }
+            _ => {}
         }
-    } else {
-        first
-    };
-    if !rest_start.is_ascii_digit() {
-        return false;
     }
-    s.chars()
-        .skip(if first == '-' || first == '+' { 1 } else { 0 })
-        .all(|c| c.is_ascii_digit() || c == '.' || c == '_')
+    false
+}
+
+/// Recognise `<ident>.host|hostname|origin <op> <expr>` as a whole condition.
+///
+/// Text only: the caller must confirm `subject` really holds a parsed URL
+/// (`const u = new URL(..)`), because `.host` on any other object is just a
+/// field comparison.  Compound conditions, a leading `!` or `(`, and a
+/// left-hand side that is not a plain `ident.accessor` return `None`.
+pub fn url_host_compare(text: &str) -> Option<UrlHostCompare> {
+    let mut text = text.trim();
+    // `if (a.host === b)` may reach us with the parentheses still on.
+    while text.starts_with('(') && text.ends_with(')') && outer_parens_wrap(text) {
+        text = text[1..text.len() - 1].trim();
+    }
+    if text.contains("&&") || text.contains("||") || text.contains('?') {
+        return None;
+    }
+    let (pos, op) = ["!==", "===", "!=", "=="]
+        .iter()
+        .filter_map(|op| text.find(op).map(|i| (i, *op)))
+        .min_by_key(|(i, op)| (*i, std::cmp::Reverse(op.len())))?;
+    let lhs = text[..pos].trim();
+    let rhs = text[pos + op.len()..].trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    let (subject, accessor) = lhs.split_once('.')?;
+    if !matches!(accessor, "host" | "hostname" | "origin") {
+        return None;
+    }
+    let mut chars = subject.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    {
+        return None;
+    }
+    Some(UrlHostCompare {
+        subject: subject.to_string(),
+        is_eq: op.starts_with('=') || op == "==",
+        rhs: rhs.to_string(),
+    })
+}
+
+/// A single equality test of a bare variable against a constant literal:
+/// `dir === 'asc'`, `order != "desc"`, `$n === 5`, `'asc' == dir`.
+///
+/// Returns `(variable, op_is_eq)`.  On the edge where the values are equal
+/// the variable holds the literal, so an `a == 'x' || a == 'y'` chain (which
+/// the CFG splits into one branch per clause) is an inline allowlist.
+///
+/// Conservative on purpose:
+/// * the variable must be a plain identifier (an optional PHP `$` is
+///   stripped), not a member path like `x.length`;
+/// * the literal must be a plain string (no `${..}` / `#{..}` / PHP `"$x"`
+///   interpolation) or a number; `null` / `true` / `false` and friends are
+///   other idioms;
+/// * PHP loose `==` against a number is rejected, since before PHP 8
+///   `"1 OR 1=1" == 1` holds;
+/// * a whole-condition `!` / `not` returns `None` rather than guessing.
+pub fn equality_literal_guard(text: &str) -> Option<(String, bool)> {
+    use crate::abstract_interp::path_domain::{strip_leading_not, strip_outer_parens};
+
+    let t = strip_outer_parens(text.trim());
+    if strip_leading_not(t).is_some() {
+        return None;
+    }
+    let (lhs, op, rhs) = split_single_comparison(t)?;
+    let op_is_eq = match op {
+        "==" | "===" => true,
+        "!=" | "!==" => false,
+        _ => return None,
+    };
+    let strict = op.len() == 3;
+    let (ident, literal) = match (equality_literal(lhs), equality_literal(rhs)) {
+        (None, Some(lit)) => (lhs.trim(), lit),
+        (Some(lit), None) => (rhs.trim(), lit),
+        _ => return None,
+    };
+    let (ident, php_var) = match ident.strip_prefix('$') {
+        Some(rest) => (rest, true),
+        None => (ident, false),
+    };
+    if !is_identifier(ident) && !is_const_index_read(ident) || ident.contains('.') {
+        return None;
+    }
+    if php_var && !strict && literal == EqLiteral::Number {
+        return None;
+    }
+    Some((ident.to_string(), op_is_eq))
+}
+
+/// `ident[<decimal literal>]`, the spelling Go lowering uses for a
+/// constant-index element read (see [`crate::cfg::NodeInfo::elem_reads`]).
+/// Only a condition that lists the same spelling among its variables can
+/// narrow on it, which the Go CFG does and no other language does.
+fn is_const_index_read(s: &str) -> bool {
+    let Some((base, rest)) = s.split_once('[') else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(']') else {
+        return false;
+    };
+    is_identifier(base)
+        && !base.contains('.')
+        && !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EqLiteral {
+    String,
+    Number,
+}
+
+/// A constant string or numeric literal operand of an equality test.
+fn equality_literal(operand: &str) -> Option<EqLiteral> {
+    let s = operand.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        let q = bytes[0];
+        if matches!(q, b'"' | b'\'' | b'`') && bytes[bytes.len() - 1] == q {
+            let inner = &s[1..s.len() - 1];
+            if inner.contains(q as char) || inner.contains("${") || inner.contains("#{") {
+                return None;
+            }
+            // PHP / shell style `"$name"` interpolation.
+            let dollar_var = q == b'"'
+                && inner
+                    .split('$')
+                    .skip(1)
+                    .any(|rest| rest.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+            if dollar_var {
+                return None;
+            }
+            return Some(EqLiteral::String);
+        }
+    }
+    is_numeric_literal(s).then_some(EqLiteral::Number)
+}
+
+/// Optional sign, then digits with optional `.` / `_` separators.
+fn is_numeric_literal(s: &str) -> bool {
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '_')
 }
 
 /// Count positional arguments in a call-shaped condition text.
@@ -1408,10 +2629,17 @@ fn count_call_args(text: &str) -> Option<usize> {
 /// `(!ALLOWED.includes(cmd))` where naïve `strip_suffix(')')` would leave
 /// `cmd)` and lose the argument.
 fn first_call_arg(args_part: &str) -> Option<&str> {
+    call_arg(args_part, 0)
+}
+
+/// The `n`th top-level argument of the call whose argument list starts at
+/// `args_part` (just after the opening paren).  Same scan as
+/// [`first_call_arg`].
+fn call_arg(args_part: &str, n: usize) -> Option<&str> {
     let bytes = args_part.as_bytes();
     let mut depth: usize = 1;
     let mut end: Option<usize> = None;
-    let mut first_comma: Option<usize> = None;
+    let mut commas: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1424,7 +2652,7 @@ fn first_call_arg(args_part: &str) -> Option<&str> {
                     break;
                 }
             }
-            b',' if depth == 1 && first_comma.is_none() => first_comma = Some(i),
+            b',' if depth == 1 => commas.push(i),
             b'"' | b'\'' => {
                 let quote = b;
                 i += 1;
@@ -1444,8 +2672,9 @@ fn first_call_arg(args_part: &str) -> Option<&str> {
         i += 1;
     }
     let end = end?;
-    let cut = first_comma.unwrap_or(end);
-    Some(args_part[..cut].trim())
+    let from = if n == 0 { 0 } else { *commas.get(n - 1)? + 1 };
+    let to = commas.get(n).copied().unwrap_or(end);
+    Some(args_part[from..to].trim())
 }
 
 /// Extract the validated variable from a condition text.
@@ -1454,6 +2683,9 @@ fn first_call_arg(args_part: &str) -> Option<&str> {
 /// - Function call: `validate(x, ...)` → `"x"`
 /// - Method call: `x.validate(...)` → `"x"`
 fn extract_validation_target(text: &str) -> Option<String> {
+    if let Some(arg) = anchored_regex_literal_test_arg(text) {
+        return Some(arg);
+    }
     let trimmed = text.trim();
 
     // Strip leading wrappers (parens, `!`, `not `) so idiomatic forms like
@@ -1547,10 +2779,18 @@ fn extract_allowlist_target(text: &str) -> Option<String> {
         if let Some(pos) = lower.find(method) {
             let args_start = pos + method.len();
             let args_part = &trimmed[args_start..];
-            if let Some(first_arg) = first_call_arg(args_part) {
-                let first_arg = first_arg.strip_prefix('$').unwrap_or(first_arg);
-                if !first_arg.is_empty() && is_identifier(first_arg) {
-                    return Some(first_arg.to_string());
+            // Go's generic `slices.Contains(list, v)` (and the samber/lo and
+            // go-funk equivalents) is a package function: the collection is
+            // argument 0 and the value under test argument 1.
+            let pkg_second = (*method == ".contains(" && is_go_collection_pkg(&lower[..pos]))
+                .then(|| call_arg(args_part, 1))
+                .flatten();
+            let value_arg = pkg_second.or_else(|| first_call_arg(args_part));
+            if let Some(arg) = value_arg {
+                let arg = strip_borrow_and_view(arg);
+                let arg = arg.strip_prefix('$').unwrap_or(arg);
+                if !arg.is_empty() && is_identifier(arg) {
+                    return Some(arg.to_string());
                 }
             }
         }
@@ -1618,6 +2858,43 @@ fn extract_allowlist_target(text: &str) -> Option<String> {
     }
 
     None
+}
+
+/// True when `before` (the text up to a `.contains(` call) ends in a bare Go
+/// collection-helper package name rather than a receiver value.
+fn is_go_collection_pkg(before: &str) -> bool {
+    let start = before
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .map_or(0, |i| i + 1);
+    matches!(&before[start..], "slices" | "lo" | "funk")
+}
+
+/// Peel borrows and identity views off a membership argument so the value
+/// under test lines up with its variable name: Rust `&x`, `&mut x`, `*x`,
+/// `&x.as_str()`, `x.as_ref()`, `x.to_string()`.  Conversions that change
+/// the value (`trim`, `to_lowercase`) are left alone, so the argument is no
+/// longer a bare identifier and no target is extracted.
+fn strip_borrow_and_view(arg: &str) -> &str {
+    let mut a = arg.trim();
+    loop {
+        let before = a;
+        a = a.strip_prefix("&mut ").unwrap_or(a).trim_start();
+        a = a.trim_start_matches(['&', '*']).trim_start();
+        for view in [
+            ".as_str()",
+            ".as_ref()",
+            ".to_string()",
+            ".as_slice()",
+            ".as_bytes()",
+        ] {
+            if let Some(rest) = a.strip_suffix(view) {
+                a = rest.trim_end();
+            }
+        }
+        if a == before {
+            return a;
+        }
+    }
 }
 
 /// Detect map-membership style indexing such as `allowed[cmd]` without
@@ -1750,14 +3027,6 @@ fn extract_type_check_target(text: &str) -> Option<String> {
     None
 }
 
-/// Check if a string is a simple identifier (letters, digits, underscores, dots).
-fn is_identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-        && !s.starts_with(|c: char| c.is_ascii_digit())
-}
-
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1801,6 +3070,36 @@ mod tests {
             classify_condition("x.length === 0"),
             PredicateKind::EmptyCheck
         );
+    }
+
+    #[test]
+    fn predicate_bit_negative_form_reads_the_operator() {
+        use PredicateKind::*;
+        let neg = |k, t| predicate_bit_negative_form(k, t);
+        // Null checks: the `==` inside `!==` / `!=` must not read as equality.
+        assert_eq!(neg(NullCheck, "x === null"), Some(false));
+        assert_eq!(neg(NullCheck, "x == null"), Some(false));
+        assert_eq!(neg(NullCheck, "x !== null"), Some(true));
+        assert_eq!(neg(NullCheck, "x != nil"), Some(true));
+        assert_eq!(neg(NullCheck, "cfg is None"), Some(false));
+        assert_eq!(neg(NullCheck, "cfg is not None"), Some(true));
+        assert_eq!(neg(NullCheck, "y.is_none()"), Some(false));
+        assert_eq!(neg(NullCheck, "y.is_some()"), Some(true));
+        // Error checks: the plain form is "an error is present".
+        assert_eq!(neg(ErrorCheck, "err != nil"), Some(false));
+        assert_eq!(neg(ErrorCheck, "err == nil"), Some(true));
+        assert_eq!(neg(ErrorCheck, "r.is_err()"), Some(false));
+        assert_eq!(neg(ErrorCheck, "r.is_ok()"), Some(true));
+        // Empty checks.
+        assert_eq!(neg(EmptyCheck, "xs.length === 0"), Some(false));
+        assert_eq!(neg(EmptyCheck, "xs.length !== 0"), Some(true));
+        assert_eq!(neg(EmptyCheck, "s !== \"\""), Some(true));
+        assert_eq!(neg(EmptyCheck, "v.is_empty()"), Some(false));
+        // Both forms in one condition: no single bit applies.
+        assert_eq!(neg(NullCheck, "a != null && b == null"), None);
+        assert_eq!(neg(ErrorCheck, "err != nil || error == nil"), None);
+        // Other kinds carry no predicate bit.
+        assert_eq!(neg(ValidationCall, "validate(x)"), None);
     }
 
     #[test]
@@ -2208,21 +3507,44 @@ mod tests {
     // silencing a real reject-then-sink finding and producing an FP on the
     // correctly-guarded `=== -1; return; sink` shape).  Drop to Unknown.
     #[test]
-    fn classify_negated_indexof_eq_minus_one_not_allowlist() {
+    fn classify_negated_indexof_eq_minus_one_is_flipped_allowlist() {
+        // Membership is still the atom; the `=== -1` comparison puts it on
+        // the FALSE edge (see `sentinel_comparison_polarity`).
+        for text in ["ALLOWED.indexOf(cmd) === -1", "ALLOWED.indexOf(cmd) == -1"] {
+            assert_eq!(
+                classify_condition_with_target(text),
+                (PredicateKind::AllowlistCheck, Some("cmd".to_string())),
+                "{text}"
+            );
+            assert_eq!(
+                sentinel_comparison_polarity(text),
+                SentinelPolarity::Flip,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_negated_indexof_lt_zero_is_flipped_allowlist() {
         assert_eq!(
-            classify_condition("ALLOWED.indexOf(cmd) === -1"),
-            PredicateKind::Unknown
+            classify_condition("allowed.indexOf(x) < 0"),
+            PredicateKind::AllowlistCheck
         );
         assert_eq!(
-            classify_condition("ALLOWED.indexOf(cmd) == -1"),
-            PredicateKind::Unknown
+            sentinel_comparison_polarity("allowed.indexOf(x) < 0"),
+            SentinelPolarity::Flip
         );
     }
 
     #[test]
-    fn classify_negated_indexof_lt_zero_not_allowlist() {
+    fn classify_negated_string_find_stays_unknown() {
+        // String search, not collection membership.
         assert_eq!(
-            classify_condition("allowed.indexOf(x) < 0"),
+            classify_condition("s.find(x) == -1"),
+            PredicateKind::Unknown
+        );
+        assert_eq!(
+            classify_condition("s.search(x) < 0"),
             PredicateKind::Unknown
         );
     }
@@ -2318,6 +3640,95 @@ mod tests {
     }
 
     #[test]
+    fn relative_url_checks_split_into_two_facts() {
+        use PredicateKind::*;
+        let cases = [
+            ("next.startsWith('/')", LeadingSlashCheck),
+            ("!next.startsWith('/')", LeadingSlashCheck),
+            ("x.starts_with(\"/\")", LeadingSlashCheck),
+            ("not nxt.startswith(\"/\")", LeadingSlashCheck),
+            ("strpos($x, '/') === 0", LeadingSlashCheck),
+            ("u[0] === '/'", LeadingSlashCheck),
+            ("next.startsWith('//')", ProtocolRelativeCheck),
+            ("next.startsWith('/\\\\')", ProtocolRelativeCheck),
+            ("u[1] === '/'", ProtocolRelativeCheck),
+            ("strpos($x, '//') === 0", ProtocolRelativeCheck),
+            // the whole check in one undecomposed conjunction
+            (
+                "x.startsWith('/') && !x.startsWith('//')",
+                RelativeUrlValidated,
+            ),
+            (
+                "!(x.startsWith('/') && !x.startsWith('//'))",
+                RelativeUrlValidated,
+            ),
+            (
+                "nxt.startswith('/') and not nxt.startswith('//')",
+                RelativeUrlValidated,
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(classify_condition(text), want, "{text}");
+        }
+        // Compound texts that are not the full check are not a URL fact.
+        for text in [
+            "!(x.startsWith('/') || x.startsWith('//'))",
+            "x.startsWith('/') && x.length < 100",
+            "!x.startsWith('/') || x.startsWith('//')",
+        ] {
+            let k = classify_condition(text);
+            assert!(
+                !matches!(
+                    k,
+                    LeadingSlashCheck | ProtocolRelativeCheck | RelativeUrlValidated
+                ),
+                "{text}: {k:?}"
+            );
+        }
+        // Targets resolve to the receiver.
+        assert_eq!(
+            classify_condition_with_target("!next.startsWith('//')")
+                .1
+                .as_deref(),
+            Some("next")
+        );
+    }
+
+    #[test]
+    fn membership_target_go_package_contains_and_rust_borrows() {
+        // Go `slices.Contains(list, v)`: the value is the second argument.
+        for text in [
+            "!slices.Contains(allowed, x)",
+            "slices.Contains(allowed, x)",
+            "!lo.Contains(allowed, x)",
+        ] {
+            let (k, t) = classify_condition_with_target(text);
+            assert_eq!(k, PredicateKind::AllowlistCheck, "{text}");
+            assert_eq!(t.as_deref(), Some("x"), "{text}");
+        }
+        // A method on a receiver keeps its first argument.
+        let (_, t) = classify_condition_with_target("allowed.contains(x)");
+        assert_eq!(t.as_deref(), Some("x"));
+        let (_, t) = classify_condition_with_target("myslices.Contains(x)");
+        assert_eq!(t.as_deref(), Some("x"));
+        // Rust borrows and identity views resolve to the variable.
+        for text in [
+            "!ALLOWED.contains(&x)",
+            "!ALLOWED.contains(&x.as_str())",
+            "ALLOWED.contains(&mut x)",
+            "ALLOWED.contains(*x)",
+            "ALLOWED.contains(x.as_ref())",
+        ] {
+            let (k, t) = classify_condition_with_target(text);
+            assert_eq!(k, PredicateKind::AllowlistCheck, "{text}");
+            assert_eq!(t.as_deref(), Some("x"), "{text}");
+        }
+        // A value-changing conversion is not the variable itself.
+        let (_, t) = classify_condition_with_target("ALLOWED.contains(&x.trim())");
+        assert_eq!(t, None);
+    }
+
+    #[test]
     fn value_first_membership_does_not_capture_unrelated_calls() {
         // `.contains(` is handled by the dedicated method branch, not the
         // value-first free-function recogniser (its leaf isn't in the set).
@@ -2375,6 +3786,43 @@ mod tests {
             classify_condition("ctype_digit($x)"),
             PredicateKind::TypeCheck
         );
+    }
+
+    // ── Rust per-character allow-lists ───────────────────────────────
+
+    #[test]
+    fn classify_rust_charset_allowlist() {
+        let (kind, target) = classify_condition_with_target(
+            "!name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')",
+        );
+        assert_eq!(kind, PredicateKind::CharsetAllowlist);
+        assert_eq!(target.as_deref(), Some("name"));
+        // The closure holds `.contains(`, which must not make it a
+        // membership test on `c`.
+        assert_eq!(
+            classify_condition(
+                "url.chars().all(|c| c.is_ascii_alphanumeric() || \"/._\".contains(c))"
+            ),
+            PredicateKind::CharsetAllowlist
+        );
+        // Where the conjunction holds, its one scan holds.
+        assert_eq!(
+            classify_condition_with_target(
+                "!(n.len() < 9 && n.chars().all(char::is_alphanumeric))"
+            ),
+            (PredicateKind::CharsetAllowlist, Some("n".to_string()))
+        );
+        // A set that is unsafe for every sink class, or cannot be read,
+        // validates nothing (it used to count as a TypeCheck).
+        for text in [
+            "name.chars().all(|c| c.is_ascii_graphic())",
+            "name.chars().all(|c| c.is_alphanumeric() || ALLOWED.contains(&c))",
+            "name.chars().all(|c| c.is_alphanumeric() || c == ';' || c == '/')",
+            "name.trim().chars().all(char::is_alphanumeric)",
+            "!(n.len() < 9 || n.chars().all(char::is_alphanumeric))",
+        ] {
+            assert_eq!(classify_condition(text), PredicateKind::Unknown, "{text}");
+        }
     }
 
     // ── Allowlist target extraction ───────────────────────────────────
@@ -2490,16 +3938,22 @@ mod tests {
     #[test]
     fn classify_instanceof_is_type_check() {
         assert_eq!(
-            classify_condition("x instanceof String"),
+            classify_condition("x instanceof Integer"),
             PredicateKind::TypeCheck
+        );
+        // A String instance is exactly what an injection payload is, so the
+        // check validates nothing.
+        assert_eq!(
+            classify_condition("x instanceof String"),
+            PredicateKind::Unknown
         );
     }
 
     #[test]
     fn target_instanceof_x_string() {
         let (kind, target) = classify_condition_with_target("x instanceof String");
-        assert_eq!(kind, PredicateKind::TypeCheck);
-        assert_eq!(target.as_deref(), Some("x"));
+        assert_eq!(kind, PredicateKind::Unknown);
+        assert_eq!(target, None);
     }
 
     #[test]
@@ -2563,6 +4017,10 @@ mod tests {
         );
         assert_eq!(
             classify_condition("'|' in cmd"),
+            PredicateKind::ShellMetaValidated
+        );
+        assert_eq!(
+            classify_condition("\"\\n\" in cmd"),
             PredicateKind::ShellMetaValidated
         );
     }
@@ -2713,6 +4171,48 @@ mod tests {
     }
 
     #[test]
+    fn rejected_shell_metachars_collects_one_subject() {
+        let all = SHELL_GUARD_CHARS;
+        assert_eq!(shell_metachars_rejected("x.contains(';')"), 1);
+        assert_eq!(
+            shell_metachars_rejected("x.contains(';') || x.contains('&') || x.contains('|')"),
+            0b111
+        );
+        let chain = "x.contains(';') || x.contains('|') || x.contains('&') || x.contains('`') \
+                     || x.contains('$') || x.contains('>') || x.contains('<') || x.contains('\\n')";
+        assert_eq!(shell_metachars_rejected(chain), all);
+        let python = r#"";" in x or "|" in x or "&" in x or "`" in x or "$" in x or ">" in x or "<" in x or "\n" in x"#;
+        assert_eq!(shell_metachars_rejected(python), all);
+        // A second subject or a conjunction proves nothing about `x`.
+        assert_eq!(
+            shell_metachars_rejected("x.contains(';') || y.contains('|')"),
+            0
+        );
+        assert_eq!(
+            shell_metachars_rejected("x.contains(';') && x.contains('|')"),
+            0
+        );
+        // Only characters of the shell set count.
+        assert_eq!(shell_metachars_rejected("x.contains(\"..\")"), 0);
+        // The dash-prefix argv check is not a character set.
+        assert_eq!(shell_metachars_rejected("host[0] == '-'"), 0);
+    }
+
+    #[test]
+    fn rejected_shell_metachars_reads_unanchored_classes_only() {
+        assert_eq!(shell_metachars_rejected("cmd.match(/[;|&]/)"), 0b111);
+        assert_eq!(
+            shell_metachars_rejected("preg_match('/[;&|`$<>]/', $cmd)"),
+            0b111_1111
+        );
+        // Anchored or whole-string matches test part of the value only.
+        assert_eq!(shell_metachars_rejected("cmd.match(/^[;|&]/)"), 0);
+        assert_eq!(shell_metachars_rejected("cmd.match(/[;|&]$/)"), 0);
+        assert_eq!(shell_metachars_rejected("re.match(\"[;|&]\", cmd)"), 0);
+        assert_eq!(shell_metachars_rejected("cmd.matches(\"[;|&]\")"), 0);
+    }
+
+    #[test]
     fn bounded_length_rejects_zero_and_one() {
         assert!(!is_bounded_length_check("x.len() > 0"));
         assert!(!is_bounded_length_check("x.len() >= 1"));
@@ -2723,6 +4223,34 @@ mod tests {
     fn bounded_length_accepts_small_bounds() {
         assert!(is_bounded_length_check("x.len() > 2"));
         assert!(is_bounded_length_check("x.len() <= 256"));
+    }
+
+    // ── UrlHostCompare ────────────────────────────────────────────────────
+
+    #[test]
+    fn url_host_compare_parses_eq_and_neq() {
+        let c = url_host_compare("url.host === this.ctx.host").unwrap();
+        assert_eq!(c.subject, "url");
+        assert!(c.is_eq);
+        assert_eq!(c.rhs, "this.ctx.host");
+        let c = url_host_compare("apiUrl.host !== new URL(apiEndPoint).host").unwrap();
+        assert_eq!(c.subject, "apiUrl");
+        assert!(!c.is_eq);
+        assert_eq!(c.rhs, "new URL(apiEndPoint).host");
+        let c = url_host_compare("(target.origin == base.origin)").unwrap();
+        assert_eq!(c.subject, "target");
+        assert!(c.is_eq);
+    }
+
+    #[test]
+    fn url_host_compare_rejects_other_shapes() {
+        assert!(url_host_compare("a.port === 80").is_none());
+        assert!(url_host_compare("a.b.host === x").is_none());
+        assert!(url_host_compare("a.host === x && ok").is_none());
+        assert!(url_host_compare("a.host === x || ok").is_none());
+        assert!(url_host_compare("!a.host").is_none());
+        assert!(url_host_compare("a.host ===").is_none());
+        assert!(url_host_compare("(a).host === x").is_none());
     }
 
     // ── HostAllowlistValidated ────────────────────────────────────────────
@@ -2979,5 +4507,314 @@ mod ghsa_h8cj_hpmg_636v_tests {
             classify_condition_with_target("strncmp(buf[0], home, strlen(home))").1,
             None
         );
+    }
+
+    // ── Runtime type tests: only scalar types validate ───────────────────
+
+    #[test]
+    fn type_tests_validate_only_scalar_types() {
+        let scalar = [
+            "typeof x !== 'number'",
+            "'number' === typeof x",
+            "typeof flag === \"boolean\"",
+            "typeof cb === 'function'",
+            "isinstance(x, (int, float))",
+            "not isinstance(u, uuid.UUID)",
+            "x instanceof Integer",
+            "x instanceof java.lang.Long",
+            "x.is_a?(Integer)",
+            "!x.kind_of?(Numeric)",
+            "is_numeric($x)",
+            "ctype_digit($x)",
+        ];
+        for text in scalar {
+            assert_eq!(classify_condition(text), PredicateKind::TypeCheck, "{text}");
+        }
+        let non_scalar = [
+            "typeof x !== 'string'",
+            "typeof x === 'object'",
+            "typeof x === 'number' || typeof x === 'string'",
+            "isinstance(x, str)",
+            "isinstance(x, (int, str))",
+            "x instanceof String",
+            "is_string($x)",
+            "!is_string($cmd)",
+            "x.is_a?(String)",
+            "x.kind_of?(Hash)",
+        ];
+        for text in non_scalar {
+            assert_eq!(classify_condition(text), PredicateKind::Unknown, "{text}");
+        }
+        // `ctype_punct` / `ctype_print` accept metacharacters.
+        assert_ne!(
+            classify_condition("ctype_punct($x)"),
+            PredicateKind::TypeCheck
+        );
+        assert_ne!(
+            classify_condition("ctype_print($x)"),
+            PredicateKind::TypeCheck
+        );
+    }
+
+    // ── Literal-needle tests are not allowlists ──────────────────────────
+
+    #[test]
+    fn literal_needle_operator_and_go_forms_are_not_allowlists() {
+        for text in [
+            "\"..\" in name",
+            "'x' in host",
+            "\"admin\" not in name",
+            "strings.Contains(name, \"..\")",
+            "bytes.Contains(body, \"<script\")",
+        ] {
+            assert_eq!(classify_condition(text), PredicateKind::Unknown, "{text}");
+        }
+        // Genuine membership keeps its classification.
+        assert_eq!(
+            classify_condition_with_target("cmd in ALLOWED"),
+            (PredicateKind::AllowlistCheck, Some("cmd".to_string()))
+        );
+        assert_eq!(
+            classify_condition_with_target("cmd not in ALLOWED"),
+            (PredicateKind::AllowlistCheck, Some("cmd".to_string()))
+        );
+    }
+
+    // ── Inline anchored regex literal validators ─────────────────────────
+
+    #[test]
+    fn anchored_regex_literal_test_is_validation_call() {
+        for (text, target) in [
+            ("!/^[0-9]+$/.test(id)", "id"),
+            ("/^[a-z_]+$/i.test(name)", "name"),
+            ("(!/^(ls|pwd)$/.test(cmd))", "cmd"),
+            ("/^\\d{1,6}$/.test(n)", "n"),
+        ] {
+            assert_eq!(
+                classify_condition_with_target(text),
+                (PredicateKind::ValidationCall, Some(target.to_string())),
+                "{text}"
+            );
+        }
+        for text in [
+            "/[0-9]/.test(id)",
+            "/^[0-9]+/.test(id)",
+            "/^.*$/.test(id)",
+            "/^[^;]+$/.test(id)",
+            "/^\\S+$/.test(id)",
+            // `m` anchors per line; a top-level `|` splits the anchors.
+            "/^[0-9]+$/m.test(id)",
+            "/^[0-9]+|[a-z]+$/.test(id)",
+        ] {
+            assert_ne!(
+                classify_condition(text),
+                PredicateKind::ValidationCall,
+                "{text}"
+            );
+        }
+    }
+
+    // ── Sentinel comparison polarity ─────────────────────────────────────
+
+    #[test]
+    fn equality_literal_guard_table() {
+        let some = |v: &str, eq: bool| Some((v.to_string(), eq));
+        // (text, expected)
+        let cases: &[(&str, Option<(String, bool)>)] = &[
+            ("(dir === 'asc')", some("dir", true)),
+            ("dir !== 'asc'", some("dir", false)),
+            ("order != \"desc\"", some("order", false)),
+            ("'asc' == dir", some("dir", true)),
+            ("$dir !== 'asc'", some("dir", false)),
+            ("$n === 5", some("n", true)),
+            ("x == 5", some("x", true)),
+            // PHP loose `==` against a number: "1 OR 1=1" == 1 before PHP 8
+            ("$n == 5", None),
+            ("x.length === 5", None),
+            ("x === `${y}`", None),
+            ("x == \"#{y}\"", None),
+            ("$x == \"a$y\"", None),
+            ("x === true", None),
+            ("x == null", None),
+            ("x === y", None),
+            ("!(x === 'a')", None),
+            ("x === 'a' || y === 'b'", None),
+            ("x >= 5", None),
+            ("x is 'a'", None),
+            // Constant-index element reads keep their `base[idx]` spelling.
+            ("parts[1] != \"asc\"", some("parts[1]", false)),
+            ("\"asc\" == parts[10]", some("parts[10]", true)),
+            ("parts[i] == \"asc\"", None),
+            ("parts[] == \"asc\"", None),
+            ("a.b[0] == \"asc\"", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(&equality_literal_guard(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn sentinel_comparison_polarity_table() {
+        use SentinelPolarity::*;
+        let cases = [
+            ("(ALLOWED.includes(cmd) === false)", Flip),
+            ("(isValidName(cmd) === false)", Flip),
+            ("is_valid_name(name) == False", Flip),
+            ("is_valid_name(name) is False", Flip),
+            ("is_valid(x) is not True", Flip),
+            ("(false === in_array($cmd, $allowed, true))", Flip),
+            ("(ALLOWED[cmd] === undefined)", Flip),
+            ("(ALLOWED[cmd] !== true)", Flip),
+            ("(ALLOWED.indexOf(cmd) === -1)", Flip),
+            ("ALLOWED.indexOf(cmd) < 0", Flip),
+            ("-1 === ALLOWED.indexOf(cmd)", Flip),
+            ("(!isValidName(cmd) === true)", Flip),
+            ("!(isValidName(cmd) === false)", Flip),
+            ("not is_valid(x) == False", Flip),
+            ("ok === false", Flip),
+            ("ALLOWED.includes(cmd) !== false", Same),
+            ("(ALLOWED[cmd] !== undefined)", Same),
+            ("ALLOWED.indexOf(cmd) >= 0", Same),
+            ("ALLOWED.indexOf(cmd) > -1", Same),
+            ("(!isValidName(cmd) === false)", Same),
+            ("isinstance(x, int) == True", Same),
+            ("(ALLOWED[cmd] === false)", Opaque),
+            ("ALLOWED.indexOf(cmd) === 0", Opaque),
+            ("typeof x !== 'string'", NoComparison),
+            ("isValid(x === false)", NoComparison),
+            ("a && isValid(x) === false", NoComparison),
+            ("isValid(x) === false || other", NoComparison),
+            ("ALLOWED.includes(cmd)", NoComparison),
+            ("strpos($x, '/') === 0", NoComparison),
+            ("$obj->isValid() === false", Flip),
+            ("count === 0", NoComparison),
+            ("x == null", NoComparison),
+        ];
+        for (text, want) in cases {
+            assert_eq!(sentinel_comparison_polarity(text), want, "{text}");
+        }
+    }
+    // ── RedirectValidator / HostDenylistRejected ─────────────────────────
+
+    #[test]
+    fn redirect_safety_predicate_is_a_scoped_kind() {
+        for (text, arg) in [
+            ("safe_for_redirect(redirect_url)", "redirect_url"),
+            (
+                "redirect_url and safe_for_redirect(redirect_url)",
+                "redirect_url",
+            ),
+            ("next && safeForRedirect(next)", "next"),
+            ("not safe_for_redirect(u)", "u"),
+        ] {
+            let (kind, target) = classify_condition_with_target(text);
+            assert_eq!(kind, PredicateKind::RedirectValidator, "{text}");
+            assert_eq!(target.as_deref(), Some(arg), "{text}");
+        }
+        // Names that do not state redirect safety, helpers that return a
+        // value, and a predicate that is only one arm of a disjunction.
+        for text in [
+            "is_valid_email(x)",
+            "get_safe_redirect_url(x)",
+            "make_safe_url(x)",
+            "x or safe_for_redirect(x)",
+            "safe_for_redirect(x) || other",
+            "safe_for_redirect(a.b)",
+            "is_unsafe_redirect(x)",
+            "safe_url(x)",
+            "url_safe_quote(x)",
+        ] {
+            assert_ne!(
+                classify_condition(text),
+                PredicateKind::RedirectValidator,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_denylist_predicate_is_a_scoped_kind() {
+        for (text, arg) in [
+            ("IsHostnameInternal(host)", "host"),
+            ("(IsHostnameInternal(host))", "host"),
+            ("!IsHostnameInternal(host)", "host"),
+            ("is_private_ip(ip)", "ip"),
+            ("isInternalURL(u)", "u"),
+            ("blocked || IsHostnameInternal(host)", "host"),
+            ("utils.IsHostnameInternal(host)", "host"),
+        ] {
+            let (kind, target) = classify_condition_with_target(text);
+            assert_eq!(kind, PredicateKind::HostDenylistRejected, "{text}");
+            assert_eq!(target.as_deref(), Some(arg), "{text}");
+        }
+        for text in [
+            "is_local_file(path)",
+            "isInternalUser(u)",
+            "is_blocked_user(u)",
+            "IsHostnameInternal(a, b)",
+            "ok && IsHostnameInternal(host)",
+            "IsHostnameInternal(host) && ok",
+            "isPrivate(x)",
+            "IsHostnameInternal(a.b)",
+        ] {
+            assert_ne!(
+                classify_condition(text),
+                PredicateKind::HostDenylistRejected,
+                "{text}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // ── PublicAddressValidated ──────────────────────────────────────────
+    #[test]
+    fn php_public_address_filter_is_a_scoped_kind() {
+        for (text, arg) in [
+            (
+                "(filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false)",
+                "ip",
+            ),
+            (
+                "!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_RES_RANGE | FILTER_FLAG_NO_PRIV_RANGE)",
+                "ip",
+            ),
+            (
+                "filter_var($addr, \\FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false",
+                "addr",
+            ),
+            (
+                "\\filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+                "ip",
+            ),
+            (
+                "false === filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+                "ip",
+            ),
+        ] {
+            let (kind, target) = classify_condition_with_target(text);
+            assert_eq!(kind, PredicateKind::PublicAddressValidated, "{text}");
+            assert_eq!(target.as_deref(), Some(arg), "{text}");
+        }
+        // Loopback still passes without the reserved-range flag; other
+        // filters, unread flag expressions, member subjects, disjunctions and
+        // non-boolean comparisons prove nothing.
+        for text in [
+            "filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE) === false",
+            "filter_var($ip, FILTER_VALIDATE_IP) === false",
+            "filter_var($ip, FILTER_VALIDATE_URL, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)",
+            "filter_var($ip, FILTER_VALIDATE_IP, $flags)",
+            "filter_var($ip, FILTER_VALIDATE_IP, ['flags' => FILTER_FLAG_GLOBAL_RANGE])",
+            "filter_var($a->ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+            "$ok || filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+            "filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) === $ip",
+            "filter_var($ip, filter_validate_ip, FILTER_FLAG_GLOBAL_RANGE)",
+            "filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) && $ok",
+        ] {
+            assert_ne!(
+                classify_condition(text),
+                PredicateKind::PublicAddressValidated,
+                "{text}"
+            );
+        }
     }
 }

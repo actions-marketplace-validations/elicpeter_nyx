@@ -255,6 +255,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -327,6 +329,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -546,6 +550,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -586,6 +592,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -620,6 +628,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -664,6 +674,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = run_forward(&cfg, entry, &transfer, ProductState::initial());

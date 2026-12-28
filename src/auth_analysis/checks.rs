@@ -1,7 +1,12 @@
 use super::config::AuthAnalysisRules;
 use super::model::{
     AnalysisUnit, AnalysisUnitKind, AuthCheck, AuthCheckKind, AuthorizationModel, OperationKind,
-    SensitiveOperation, ValueRef, ValueSourceKind,
+    SensitiveOperation, SinkClass, UnitRuntime, ValueRef, ValueSourceKind,
+};
+use super::naming::{
+    is_actor_object, is_caller_identity_name, is_caller_scope_entity_name,
+    is_request_payload_segment, is_request_scope_path, is_request_scope_segment,
+    is_session_identity_ref,
 };
 use crate::patterns::Severity;
 
@@ -25,6 +30,9 @@ pub fn run_checks(model: &AuthorizationModel, rules: &AuthAnalysisRules) -> Vec<
     findings.extend(check_stale_authorization(model, rules, web_signal, lang));
     findings.extend(check_token_override_without_validation(
         model, rules, web_signal, lang,
+    ));
+    findings.extend(super::client_authz::check_client_controlled_authorization(
+        model, rules,
     ));
     findings.sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.rule_id.cmp(&b.rule_id)));
     findings.dedup_by(|a, b| a.span == b.span && a.rule_id == b.rule_id);
@@ -82,12 +90,23 @@ fn check_ownership_gaps(
             continue;
         }
         for op in &unit.operations {
-            if op.kind == OperationKind::TokenLookup {
+            if op.kind == OperationKind::TokenLookup || op_is_admin_gated(unit, op) {
                 continue;
             }
             // `InMemoryLocal` sinks (HashMap/HashSet/Vec/… local
             // bookkeeping) are never authorization-relevant.
             if op.sink_class.is_some_and(|c| !c.is_auth_relevant()) {
+                continue;
+            }
+            // An HTTP-client request made from a JS/TS helper that is not a
+            // route handler and does not sit in a server file is the browser
+            // calling its own backend.  The server end is where the check
+            // belongs.
+            if op.sink_class == Some(SinkClass::OutboundNetwork)
+                && matches!(lang, "javascript" | "typescript")
+                && unit.kind != AnalysisUnitKind::RouteHandler
+                && unit.runtime != UnitRuntime::Server
+            {
                 continue;
             }
             // NextAuth callbacks are themselves the authentication
@@ -100,10 +119,28 @@ fn check_ownership_gaps(
             if op.kind == OperationKind::Read && unit_is_auth_helper(unit) {
                 continue;
             }
+            // The call is itself the authorization query
+            // (`privileges.topics.get(tid, uid)`, `permitted_document_ids(user)`,
+            // `can_view_chat(user, id)`): looking up what the caller may do
+            // with an id is the check, not an unchecked access.
+            if op.kind == OperationKind::Read && is_authorization_query_callee(&op.callee) {
+                continue;
+            }
+            // The lookup's own name says the caller's scope selects the rows
+            // (`Cipher::find_by_uuid_and_user(id, &headers.user.uuid)`,
+            // `getChatByIdAndUserId(id, req.user.id)`) and the call passes
+            // the caller as that scope, so it cannot return another owner's
+            // row.  A scope that is a plain local or a request value
+            // (`find_for_user(id, uid)` with `uid` from the request) proves
+            // nothing and still goes through the checks below.
+            if is_scope_qualified_lookup(&op.callee) && scope_argument_is_caller(op, unit) {
+                continue;
+            }
             let relevant_subjects: Vec<&ValueRef> = op
                 .subjects
                 .iter()
-                .filter(|s| is_relevant_target_subject(s, unit))
+                .filter(|s| is_relevant_target_subject(s, unit, lang))
+                .filter(|s| !is_row_derived_subject(s, unit, op))
                 .collect();
             if relevant_subjects.is_empty() {
                 continue;
@@ -132,24 +169,90 @@ fn check_ownership_gaps(
                 // `me.id` does not qualify, so unrelated co-occurrences
                 // do not over-suppress.
                 //
-                // Trade-off: a privesc-via-`data` shape like
-                // `db.update({where: {id: input.id}, data: {ownerId: ctx.user.id}})`
-                // would also be suppressed because both subjects appear
-                // at the call site without arg-position info.  That
-                // pattern is rare and would need its own rule.  The
+                // Written documents of filter-then-update calls
+                // (`Note.findOneAndUpdate({_id: id}, {owner: req.user.id})`)
+                // are skipped via `payload_subjects_start`: storing the caller
+                // as owner is a write, not a scope.  Other call shapes
+                // (`db.update({where: {id}, data: {ownerId: ctx.user.id}})`)
+                // have no argument positions to tell apart and stay
+                // suppressed.  The
                 // owner-eq common case removes ~70 cal.com FPs and
                 // matches the canonical Express / TRPC scoping idiom.
-                let has_actor_co_subject = op
+                //
+                // The caller as a whole object (`owner=request.user`,
+                // `author: current_user`) pins a lookup, but in a write it is
+                // just a field being stored (`create(project_id=pid,
+                // created_by=request.user)`), so it counts as the owner pin
+                // only for a lookup callee.
+                let lookup = is_lookup_callee(&op.callee);
+                // A pin inside an earlier lookup of the chain scopes the rows
+                // the final call acts on:
+                // `Note.objects.filter(owner=request.user, pk=pk).update(..)`.
+                let receiver_lookup = op
+                    .callee
+                    .rsplit_once('.')
+                    .is_some_and(|(receiver, _)| receiver.split('.').any(is_lookup_callee));
+                //
+                // The receiver chain of the callee is not a co-subject:
+                // `req.user.constructor.findById(id)` and
+                // `req.user.createMembership(..)` start at the caller, but
+                // whether that scopes the call is for `is_owner_scoped_callee`
+                // to say, by what the method does.
+                let has_actor_co_subject = sql_actor_pin(op, unit).unwrap_or_else(|| {
+                    op.subjects.iter().enumerate().any(|(i, s)| {
+                        !is_callee_receiver(s, &op.callee)
+                            && op.payload_subjects_start.is_none_or(|start| i < start)
+                            && ((is_actor_context_subject(s, unit)
+                                && (lookup
+                                    || (receiver_lookup && i < op.receiver_subjects)
+                                    || !is_whole_actor_object(s)))
+                                || is_viewer_argument_of_view_read(op, s, unit, lang))
+                    })
+                });
+                if has_actor_co_subject {
+                    continue;
+                }
+                // Association scoping: `current_user.notes.find(params[:id])`,
+                // `request.user.documents.filter(id=doc_id)`.  The query
+                // starts at the caller, so it can only return their rows.
+                if is_owner_scoped_callee(&op.callee, rules)
+                    || is_request_scope_rooted_lookup(&op.callee, unit)
+                    || is_authorization_scoped_var_lookup(&op.callee, unit)
+                {
+                    continue;
+                }
+                // Scope co-subject: the same call also binds the caller's
+                // scope entity (`GetLabelInRepoByID(ctx, repo.ID, labelID)`,
+                // `filter(organization_id=organization.id, id=env_id)`), so
+                // the lookup is confined to a scope the caller already holds.
+                // An unscoped `GetLabelByID(ctx, labelID)` has no such
+                // subject and still fires.
+                let has_scope_co_subject = op
                     .subjects
                     .iter()
-                    .any(|s| is_actor_context_subject(s, unit));
-                if has_actor_co_subject {
+                    .any(|s| is_caller_scope_entity_subject(s, unit));
+                if has_scope_co_subject {
+                    continue;
+                }
+                // Tenant pin from an authorised row: the same call also binds
+                // the tenant of a row an earlier check covers
+                // (`Attachment.findAll({ where: { teamId: document.teamId, id:
+                // ids } })` after `authorize(user, "read", document)`), so the
+                // lookup cannot leave the tenant the caller was cleared for.
+                if has_authorised_tenant_pin(unit, op) {
                     continue;
                 }
                 if !has_prior_subject_auth(unit, op, &relevant_subjects) {
                     findings.push(AuthFinding {
                         rule_id: rules.rule_id("missing_ownership_check"),
-                        severity: Severity::High,
+                        // Medium, not High: this is a structural guess with no
+                        // data-flow proof that the id reaches the row
+                        // unchecked.  Guards in other functions, base
+                        // classes, middleware, repository layers and policy
+                        // helpers are invisible to it, and on 91 open-source
+                        // apps it produced 5,620 High findings with no true
+                        // positive.
+                        severity: Severity::Medium,
                         span: op.span,
                         message: format!(
                             "operation `{}` uses scoped identifier input without a preceding ownership or membership check",
@@ -178,7 +281,7 @@ fn check_partial_batch_authorization(
         }
         for op in &unit.operations {
             // In-memory bookkeeping is never a batch sink.
-            if op.sink_class.is_some_and(|c| !c.is_auth_relevant()) {
+            if op.sink_class.is_some_and(|c| !c.is_auth_relevant()) || op_is_admin_gated(unit, op) {
                 continue;
             }
             let batch_subjects: Vec<&ValueRef> = op
@@ -235,6 +338,7 @@ fn check_stale_authorization(
         for op in unit.operations.iter().filter(|operation| {
             operation.kind == OperationKind::Mutation
                 && operation.sink_class.is_none_or(|c| c.is_auth_relevant())
+                && !op_is_admin_gated(unit, operation)
         }) {
             let session_subject = op.subjects.iter().any(is_stale_session_subject);
             if !session_subject {
@@ -290,11 +394,14 @@ fn check_token_override_without_validation(
         if !unit_has_user_input_evidence(unit, web_signal, lang) {
             continue;
         }
-        let Some(token_lookup) = unit
-            .operations
-            .iter()
-            .find(|operation| operation.kind == OperationKind::TokenLookup)
-        else {
+        // A session lookup authenticates the caller; it accepts no token.
+        let Some(token_lookup) = unit.operations.iter().find(|operation| {
+            operation.kind == OperationKind::TokenLookup
+                && !operation
+                    .sql
+                    .as_ref()
+                    .is_some_and(|sql| sql.statement.is_session_lookup())
+        }) else {
             continue;
         };
         let Some(final_write) = unit.operations.iter().rev().find(|operation| {
@@ -327,6 +434,9 @@ fn check_token_override_without_validation(
                 .subjects
                 .iter()
                 .any(|subject| subject.source_kind != ValueSourceKind::TokenField);
+        let lookup_sql = token_lookup.sql.as_ref().map(|sql| &sql.statement);
+        // `SELECT .. FROM reset_tokens WHERE token = ? AND expires_at > NOW()`
+        // only finds a token that has not expired.
         let has_expiry_check = unit
             .auth_checks
             .iter()
@@ -334,7 +444,11 @@ fn check_token_override_without_validation(
             || unit
                 .condition_texts
                 .iter()
-                .any(|condition| rules.has_expiry_field(condition));
+                .any(|condition| rules.has_expiry_field(condition))
+            || lookup_sql.is_some_and(|sql| rules.has_expiry_field(&sql.where_clause));
+        // Only an invitation is addressed to someone other than whoever holds
+        // it.  A reset, refresh or verification token found by SQL text is
+        // itself the proof of identity, so there is no recipient to compare.
         let has_recipient_check = unit
             .auth_checks
             .iter()
@@ -342,7 +456,8 @@ fn check_token_override_without_validation(
             || unit
                 .condition_texts
                 .iter()
-                .any(|condition| rules.has_recipient_field(condition));
+                .any(|condition| rules.has_recipient_field(condition))
+            || lookup_sql.is_some_and(|sql| !sql.touches_table(is_invitation_table_name));
 
         if override_pattern || !has_expiry_check || !has_recipient_check {
             let mut missing = Vec::new();
@@ -369,6 +484,39 @@ fn check_token_override_without_validation(
     }
 
     findings
+}
+
+/// A table of invitations: `invitations`, `team_invites`.
+fn is_invitation_table_name(name: &str) -> bool {
+    name.contains("invit")
+}
+
+/// The operation sits in a part of the unit that only runs for an admin.
+fn op_is_admin_gated(unit: &AnalysisUnit, op: &SensitiveOperation) -> bool {
+    unit.admin_gated_spans
+        .iter()
+        .any(|&(start, end)| op.span.0 >= start && op.span.1 <= end)
+}
+
+/// For a call that runs a literal SQL statement with known binds, whether
+/// the caller's own id selects the rows: it fills a placeholder of the
+/// `WHERE`, `ON` or `FROM` part (`DELETE FROM items WHERE id = ? AND
+/// owner_id = ?`).  A value written by `UPDATE .. SET owner_id = ?` selects
+/// nothing, and neither does a filter the `WHERE` joins with `OR`.  `None`
+/// when the statement or its binds are unknown.
+fn sql_actor_pin(op: &SensitiveOperation, unit: &AnalysisUnit) -> Option<bool> {
+    let sql = op.sql.as_ref()?;
+    let binds = sql.binds.as_ref()?;
+    if !sql.statement.filters_all_hold() {
+        return Some(false);
+    }
+    let is_actor = |ordinal: usize| {
+        binds.get(ordinal).is_some_and(|refs| {
+            refs.iter()
+                .any(|s| is_actor_context_subject(s, unit) && !is_whole_actor_object(s))
+        })
+    };
+    Some(sql.statement.filter_ordinals().any(is_actor))
 }
 
 fn route_is_admin_sensitive(unit: &AnalysisUnit) -> bool {
@@ -404,6 +552,39 @@ fn has_prior_subject_auth(
     })
 }
 
+/// The call binds a tenant field of a row that an earlier authorization check
+/// already covers (`teamId: document.teamId` after `authorize(user, "read",
+/// document)`).  Only a tenant-like field qualifies: the row's own fields say
+/// nothing about which other rows the caller may reach.
+fn has_authorised_tenant_pin(unit: &AnalysisUnit, op: &SensitiveOperation) -> bool {
+    op.subjects.iter().any(|s| {
+        !is_callee_receiver(s, &op.callee)
+            && s.base.is_some()
+            && !matches!(
+                s.source_kind,
+                ValueSourceKind::RequestParam
+                    | ValueSourceKind::RequestBody
+                    | ValueSourceKind::RequestQuery
+                    | ValueSourceKind::Session
+            )
+            && s.base
+                .as_deref()
+                .map(|b| b.split(['.', '[', '(']).next().unwrap_or(b))
+                .is_some_and(|root| !unit.request_roots.contains(root))
+            && s.field.as_deref().is_some_and(is_actor_tenant_field)
+            && unit.auth_checks.iter().any(|check| {
+                check.line <= op.line
+                    && !matches!(
+                        check.kind,
+                        AuthCheckKind::LoginGuard
+                            | AuthCheckKind::TokenExpiry
+                            | AuthCheckKind::TokenRecipient
+                    )
+                    && auth_check_covers_subject(check, s, unit)
+            })
+    })
+}
+
 /// Row-fetch exemption.
 ///
 /// Recognises the "fetch-then-authorize" idiom: a handler fetches a
@@ -423,22 +604,23 @@ fn has_prior_subject_auth(
 /// require the operation to be a row-fetch site to apply the
 /// exemption.
 fn has_row_fetch_exemption(unit: &AnalysisUnit, op: &SensitiveOperation) -> bool {
-    // Find the row var (if any) declared at this op's line.
-    let row_var: Option<&str> = unit
+    // Row vars declared at this op's line.  One line can bind several rows
+    // (`const [a, b] = await Promise.all([A.find(x), B.find(y)])`).
+    let row_vars: Vec<&str> = unit
         .row_population_data
         .iter()
-        .find_map(|(var, (line, _))| {
-            if *line == op.line {
-                Some(var.as_str())
-            } else {
-                None
-            }
-        });
-    let Some(row_var) = row_var else {
+        .filter(|(_, bindings)| bindings.iter().any(|(line, _)| *line == op.line))
+        .map(|(var, _)| var.as_str())
+        .collect();
+    if row_vars.is_empty() {
         return false;
-    };
+    }
+    // A check on a row fetched through this row's own foreign key
+    // (`let community = Community::read(pool, tag.community_id)`) authorises
+    // the fetch of the child as well.
+    let row_vars = rows_with_derived(unit, row_vars);
 
-    // Look for any non-login auth check whose subjects mention the row.
+    // Look for any non-login auth check whose subjects mention a row.
     // Match against the *root* of the subject's chain (`a.b.c` → `a`)
     // so an auth check on a row's nested field, e.g.
     // `is_mod_or_admin(pool, &user, comment_view.community.id)` ,
@@ -453,7 +635,7 @@ fn has_row_fetch_exemption(unit: &AnalysisUnit, op: &SensitiveOperation) -> bool
         check
             .subjects
             .iter()
-            .any(|subj| chain_root(subj) == row_var)
+            .any(|subj| row_vars.contains(&chain_root(subj)))
     })
 }
 
@@ -517,6 +699,12 @@ fn auth_check_covers_subject(check: &AuthCheck, subject: &ValueRef, unit: &Analy
     if check.is_route_level {
         return true;
     }
+    // A body-level admin gate that propagates failure dominates every later
+    // operation, and an admin may act on any resource.  Line ordering is
+    // applied by the callers (`check.line <= op.line`).
+    if check.dominates_body && check.kind == AuthCheckKind::AdminGuard {
+        return true;
+    }
     let subject_key = canonical_subject_name(subject);
     let subject_related_base = related_subject_base(subject);
     // A2 + B3: walk the row-binding chain from this subject so a
@@ -559,11 +747,11 @@ fn auth_check_covers_subject(check: &AuthCheck, subject: &ValueRef, unit: &Analy
     } else {
         None
     };
-    let subject_populates: Vec<&str> = unit
+    let direct_populates: Vec<&str> = unit
         .row_population_data
         .iter()
-        .filter_map(|(row_var, (_line, args))| {
-            let matches_arg = args.iter().any(|arg| {
+        .filter_map(|(row_var, bindings)| {
+            let matches_arg = bindings.iter().flat_map(|(_line, args)| args).any(|arg| {
                 if canonical_subject_name(arg) == subject_key {
                     return true;
                 }
@@ -581,6 +769,10 @@ fn auth_check_covers_subject(check: &AuthCheck, subject: &ValueRef, unit: &Analy
             }
         })
         .collect();
+    // Authorising a row reached through the foreign key of a populated row
+    // (fetch the child by the request id, then its parent by `child.parent_id`,
+    // then check the parent) covers the request id too.
+    let subject_populates = rows_with_derived(unit, direct_populates);
 
     check.subjects.iter().any(|check_subject| {
         let check_key = canonical_subject_name(check_subject);
@@ -608,11 +800,62 @@ fn auth_check_covers_subject(check: &AuthCheck, subject: &ValueRef, unit: &Analy
         // B3: SQL synth checks name the auth-gated row var directly.
         // If our subject's row chain leads into the same authorized
         // var family this check anchors to, accept the coverage.
-        if subject_anchor_authorized && unit.authorized_sql_vars.contains(&check_key) {
-            return true;
-        }
-        false
+        subject_anchor_authorized && unit.authorized_sql_vars.contains(&check_key)
     })
+}
+
+/// Close `seed` over rows fetched with an argument rooted at a row already in
+/// the set (`let parent = Parent::read(pool, child.parent_id)` adds `parent`
+/// once `child` is in).  Only row-to-row derivations are followed, so a parent
+/// fetched with an unrelated request id is never added.  Bounded by the number
+/// of rows in the unit, and cycle-safe because rows are only ever added.
+fn rows_with_derived<'a>(unit: &'a AnalysisUnit, seed: Vec<&'a str>) -> Vec<&'a str> {
+    let mut rows = seed;
+    if rows.is_empty() {
+        return rows;
+    }
+    loop {
+        let before = rows.len();
+        for (row_var, bindings) in &unit.row_population_data {
+            if rows.contains(&row_var.as_str()) {
+                continue;
+            }
+            let derived = bindings.iter().flat_map(|(_line, args)| args).any(|arg| {
+                arg.base.is_some()
+                    && rows.contains(&chain_root(arg))
+                    && is_parent_link(row_var, arg)
+            });
+            if derived {
+                rows.push(row_var.as_str());
+            }
+        }
+        if rows.len() == before {
+            return rows;
+        }
+    }
+}
+
+/// Whether `arg` (`child.<field>`) reads like the foreign key to the row
+/// bound as `row_var`: the field stem (`community_id` -> `community`) must be
+/// the row variable's name or its trailing word (`parent_community`).  A field
+/// such as `sibling_id` fetched into `sib` names a peer, not an owner, so a
+/// check on that peer does not authorise the child.  When the naming does not
+/// line up the derivation is not followed and the finding stays.
+fn is_parent_link(row_var: &str, arg: &ValueRef) -> bool {
+    let field = arg.name.rsplit('.').next().unwrap_or(arg.name.as_str());
+    let lower = field.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix("_id")
+        .or_else(|| lower.strip_suffix("id"))
+        .unwrap_or(lower.as_str())
+        .trim_end_matches('_');
+    if stem.is_empty() {
+        return false;
+    }
+    let row = row_var.to_ascii_lowercase();
+    let norm = |v: &str| v.replace('_', "");
+    let (row_n, stem_n) = (norm(&row), norm(stem));
+    row_n == stem_n || row_n.ends_with(&stem_n)
 }
 
 /// Walk `unit.row_field_vars` transitively from `start` (inclusive)
@@ -664,12 +907,310 @@ fn related_subject_base(subject: &ValueRef) -> Option<String> {
     }
 }
 
-fn is_relevant_target_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
-    is_id_like(subject)
+fn is_relevant_target_subject(subject: &ValueRef, unit: &AnalysisUnit, lang: &str) -> bool {
+    (is_id_like(subject) || is_route_primary_key(subject, unit))
         && !is_actor_context_subject(subject, unit)
         && !is_const_bound_subject(subject, unit)
         && !is_typed_bounded_subject(subject, unit)
         && !is_caller_scope_entity_subject(subject, unit)
+        && !is_package_level_subject(subject, unit)
+        && !is_model_selector_subject(subject, unit, lang)
+}
+
+/// True iff `subject` is read off a row the unit already holds, so it names
+/// something the code found rather than something the caller supplied.
+///
+/// A subject counts when its root variable is
+///   * a row bound earlier in the unit by a modelled fetch (`pv := Get(..)`,
+///     `const doc = await Doc.findByPk(id)`), including an insert's result,
+///     whose id the database minted,
+///   * a local read off such a row (`const id = res[0].id`), a loop variable
+///     over one (`for _, t := range tasks`), or a callback parameter of one
+///     (`rows.map(row => ..)`), or
+///   * outside a route handler, an entity parameter (`document` in
+///     `move(document)`): the caller hands the helper an entity it already
+///     loaded.
+///
+/// The fetch itself is what must be authorised.  In request-bearing code the
+/// row only counts when that fetch was keyed by an id or pinned to the
+/// caller's scope, so it either reports on its own or is covered by a check.
+/// A row found by a bare request-supplied name has no such site, and its
+/// fields keep reporting.
+fn is_row_derived_subject(
+    subject: &ValueRef,
+    unit: &AnalysisUnit,
+    op: &SensitiveOperation,
+) -> bool {
+    if matches!(
+        subject.source_kind,
+        ValueSourceKind::RequestParam
+            | ValueSourceKind::RequestBody
+            | ValueSourceKind::RequestQuery
+            | ValueSourceKind::Session
+    ) {
+        return false;
+    }
+    let chain = subject.base.as_deref().unwrap_or(subject.name.as_str());
+    let root = chain.split(['.', '[', '(']).next().unwrap_or(chain);
+    if root.is_empty() || unit.request_roots.contains(root) {
+        return false;
+    }
+    var_is_held_row(unit, root, op, 0)
+}
+
+/// The unit is a route handler or reads the request or request context
+/// directly.  A helper that only takes an options bag named `params` or `input`
+/// is not: whoever calls it owns the question of where the bag came from.
+fn unit_handles_request(unit: &AnalysisUnit) -> bool {
+    const REQUEST_NAMES: &[&str] = &["req", "request", "ctx", "event", "res", "response"];
+    let is_request_name = |name: &str| REQUEST_NAMES.contains(&name.to_ascii_lowercase().as_str());
+    unit.kind == AnalysisUnitKind::RouteHandler
+        || !unit.request_roots.is_empty()
+        || unit.params.iter().any(|p| is_request_name(p))
+        || unit.context_inputs.iter().any(|input| {
+            let chain = input.base.as_deref().unwrap_or(input.name.as_str());
+            is_request_name(chain.split(['.', '[', '(']).next().unwrap_or(chain))
+        })
+}
+
+fn var_is_held_row(unit: &AnalysisUnit, var: &str, op: &SensitiveOperation, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if let Some(bindings) = unit.row_population_data.get(var) {
+        let mut prior = bindings
+            .iter()
+            .filter(|(line, _)| *line < op.line)
+            .peekable();
+        if prior.peek().is_none() {
+            return false;
+        }
+        return prior.all(|(line, args)| fetch_site_is_authorised_elsewhere(unit, *line, args));
+    }
+    if let Some(sources) = unit.row_derived_from.get(var) {
+        return !sources.is_empty()
+            && sources
+                .iter()
+                .all(|source| source != var && var_is_held_row(unit, source, op, depth + 1));
+    }
+    // A helper is handed an entity it did not load; a registered handler or a
+    // function holding the framework request context is not.
+    unit.kind != AnalysisUnitKind::RouteHandler
+        && unit.request_roots.is_empty()
+        && unit.params.iter().any(|p| p == var)
+        && is_entity_param_name(var)
+}
+
+/// The fetch at `line` is a data fetch, and it either minted the row (an
+/// insert), or it is not in request-bearing code, or it was keyed by an id or
+/// scoped to the caller.  A pure conversion such as `parseInt(id)` is not a
+/// fetch.
+fn fetch_site_is_authorised_elsewhere(unit: &AnalysisUnit, line: usize, args: &[ValueRef]) -> bool {
+    let callees = unit.row_fetch_callees.get(&line);
+    if callees.is_some_and(|callees| callees.iter().any(|c| is_minting_callee(c))) {
+        return true;
+    }
+    // A SQL lookup by a secret token (`SELECT user_id FROM reset_tokens WHERE
+    // token = ?`): holding the token is the grant to that row.
+    if unit.operations.iter().any(|o| {
+        o.line == line
+            && o.kind == OperationKind::TokenLookup
+            && o.sql
+                .as_ref()
+                .is_some_and(|sql| sql.statement.is_secret_keyed())
+    }) {
+        return true;
+    }
+    let modelled = unit
+        .operations
+        .iter()
+        .any(|o| o.line == line && o.sink_class.is_none_or(|c| c.is_auth_relevant()));
+    let fetch_like = callees.is_some_and(|callees| callees.iter().any(|c| is_row_fetch_callee(c)));
+    if !modelled && !fetch_like {
+        return false;
+    }
+    if !unit_handles_request(unit) {
+        return true;
+    }
+    // Pinned to the caller or to a scope the caller holds: nothing outside it
+    // can come back, so there is no first fetch left to report.
+    if args
+        .iter()
+        .any(|s| is_actor_context_subject(s, unit) || is_caller_scope_entity_subject(s, unit))
+    {
+        return true;
+    }
+    // Keyed by an id: the fetch is a modelled operation that reports, or is
+    // covered by a check, on its own.
+    unit.operations.iter().any(|o| {
+        o.line == line
+            && o.sink_class.is_none_or(|c| c.is_auth_relevant())
+            && o.subjects
+                .iter()
+                .any(|s| is_id_like(s) || is_route_primary_key(s, unit))
+    })
+}
+
+/// A call that reads rows: a lookup, or a query, load, list or search.
+fn is_row_fetch_callee(callee: &str) -> bool {
+    if is_lookup_callee(callee) {
+        return true;
+    }
+    let method = callee.rsplit('.').next().unwrap_or(callee);
+    let lower = method
+        .trim_end_matches(['!', '?'])
+        .trim_end_matches("()")
+        .to_ascii_lowercase();
+    [
+        "query", "select", "read", "load", "list", "search", "lookup", "retrieve",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// `insert`, `create`, `createMany`: the call writes a new row, so the id on
+/// the result was minted by the database.  `createQueryBuilder` only starts a
+/// query.
+fn is_minting_callee(callee: &str) -> bool {
+    // The write must be the last real step of the chain. Earlier segments are
+    // scopes or accessors (`createdBy`, `createSession().findOne`), so a read
+    // after a create/insert-named segment means the row was looked up, not
+    // inserted. Only builder and promise tails may follow the write.
+    const TAILS: &[&str] = &[
+        "then",
+        "catch",
+        "finally",
+        "execute",
+        "exec",
+        "values",
+        "into",
+        "returning",
+        "save",
+    ];
+    let normalise = |s: &str| {
+        s.trim_end_matches(['!', '?'])
+            .trim_end_matches("()")
+            .to_ascii_lowercase()
+    };
+    // Drop call arguments so a dot inside `insert(params.data)` does not
+    // split the chain.
+    let mut depth = 0usize;
+    let bare: String = callee
+        .chars()
+        .filter(|&c| match c {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect();
+    for segment in bare.rsplit(['.', ':']).filter(|s| !s.is_empty()) {
+        let lower = normalise(segment);
+        if TAILS.contains(&lower.as_str()) {
+            continue;
+        }
+        return (lower.starts_with("create") && !lower.starts_with("createquery"))
+            || lower.starts_with("insert")
+            || lower == "bulkcreate";
+    }
+    false
+}
+
+/// A parameter named for a domain entity, as opposed to an id, a request or an
+/// options bag.
+fn is_entity_param_name(name: &str) -> bool {
+    if is_id_like_name(name) || is_external_input_param_name_for_lang(name, "") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    const BAGS: &[&str] = &[
+        "args",
+        "arguments",
+        "body",
+        "criteria",
+        "data",
+        "dto",
+        "event",
+        "filter",
+        "filters",
+        "form",
+        "headers",
+        "input",
+        "opts",
+        "options",
+        "params",
+        "payload",
+        "props",
+        "query",
+        "req",
+        "request",
+        "settings",
+        "this",
+        "self",
+    ];
+    if BAGS.contains(&lower.as_str()) {
+        return false;
+    }
+    const BAG_SUFFIXES: &[&str] = &[
+        "form", "opts", "options", "request", "req", "dto", "payload", "input", "params", "args",
+        "body", "data", "query", "filter", "filters", "criteria",
+    ];
+    !BAG_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+}
+
+/// `pk`, the Django and DRF name for the row id a viewset action receives
+/// (`def destroy(self, request, pk=None)`).  Inside a route handler it is as
+/// much a request-supplied id as `doc_id`.  Elsewhere `pk` is too common a name
+/// in framework internals to count as one.
+fn is_route_primary_key(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
+    unit.kind == AnalysisUnitKind::RouteHandler
+        && subject.source_kind == ValueSourceKind::Identifier
+        && subject.name == "pk"
+}
+
+/// `uid`, `targetUid`, `componentUID` outside a route handler.  In Strapi and
+/// similar codebases a `uid` names a content type (`api::article.article`),
+/// and the calls it feeds (`strapi.getModel(uid)`, `db.query(uid)`) select a
+/// model rather than a row.  A route handler's `uid` is a path or body value
+/// and stays a subject, as does any `uid` read off a request chain or copied
+/// from one.
+fn is_model_selector_subject(subject: &ValueRef, unit: &AnalysisUnit, lang: &str) -> bool {
+    if !matches!(lang, "javascript" | "typescript")
+        || unit.kind == AnalysisUnitKind::RouteHandler
+        || matches!(
+            subject.source_kind,
+            ValueSourceKind::RequestParam
+                | ValueSourceKind::RequestBody
+                | ValueSourceKind::RequestQuery
+                | ValueSourceKind::Session
+        )
+    {
+        return false;
+    }
+    let name = subject
+        .field
+        .as_deref()
+        .or(subject.base.as_deref())
+        .unwrap_or(&subject.name);
+    super::naming::is_uid_name(name) && !unit.var_alias_chain.contains_key(&subject.name)
+}
+
+/// True iff `subject` is rooted at a Go package-level name: an imported
+/// package (`common.LDAPUID`, `grid.GetByteBuffer()`) or a file const.  The
+/// unit builder already removed every name the function shadows, so what is
+/// left names a declaration and cannot carry a per-request value.
+fn is_package_level_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
+    if unit.package_names.is_empty() {
+        return false;
+    }
+    let chain = subject.base.as_deref().unwrap_or(subject.name.as_str());
+    let root = chain.split(['.', '[', '(']).next().unwrap_or(chain);
+    unit.package_names.contains(root)
 }
 
 /// True iff `subject` is a member-access of form `<entity>.id` /
@@ -709,42 +1250,29 @@ fn is_caller_scope_entity_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bo
         return false;
     };
     let root = base.split('.').next().unwrap_or(base);
-    if !is_caller_scope_entity_name(root) {
-        return false;
+    if is_caller_scope_entity_name(root) && unit.params.iter().any(|p| p == root) {
+        return true;
     }
-    unit.params.iter().any(|p| p == root)
+    is_request_context_scope_subject(base, root, unit)
 }
 
-/// Recognises parameter names that conventionally carry a *scope*
-/// entity — the multi-tenant ownership boundary inherited from the
-/// caller — rather than a user-controlled target identifier.  Used
-/// only by `is_caller_scope_entity_subject` to suppress
-/// `missing_ownership_check` on `<entity>.id` arguments to ORM /
-/// query / mutation calls.
+/// `<ctx>.Repo.Repository.ID`, `<ctx>.Org.Organization.ID`,
+/// `<ctx>.Package.Owner.ID`: Go frameworks such as gitea resolve the repo,
+/// organisation or package owner named in the URL, and check the caller's
+/// access to it, before the handler runs.  The chain reads that scope entity
+/// off the request context.  A local copy of the entity (`repo :=
+/// ctx.Repo.Repository`) counts the same way.
 ///
-/// Vocabulary matches the canonical multi-tenant primitives across
-/// Django (Sentry, Saleor), Rails (Discourse, Mastodon), and Laravel
-/// /  Symfony idioms.  Both singular and short forms are matched
-/// (`organization` / `org`, `repository` / `repo`).  Excluded:
-/// `user`, `member`, `actor` (actor semantics, covered by
-/// `is_actor_context_subject` and per-actor self-id detectors).
-fn is_caller_scope_entity_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "organization"
-            | "org"
-            | "project"
-            | "team"
-            | "workspace"
-            | "tenant"
-            | "account"
-            | "community"
-            | "group"
-            | "repository"
-            | "repo"
-            | "company"
-    )
+/// Chains that pass through request payload (`ctx.Req.Form.ID`) do not.
+fn is_request_context_scope_subject(base: &str, root: &str, unit: &AnalysisUnit) -> bool {
+    if unit.request_roots.is_empty() || base.contains('(') || !unit.request_roots.contains(root) {
+        return false;
+    }
+    let rest: Vec<&str> = base.split('.').skip(1).collect();
+    if rest.is_empty() {
+        return is_request_scope_segment(root);
+    }
+    is_request_scope_path(&rest)
 }
 
 /// True iff `subject` is a plain identifier whose declaration binds
@@ -810,6 +1338,24 @@ fn is_actor_context_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
         return true;
     }
 
+    // Go request-context actor: `ctx.Doer.ID`, `c.User.ID`.  The framework
+    // resolves the signed-in user onto the context before the handler runs.
+    if let Some(base) = subject.base.as_deref()
+        && is_request_context_actor_base(base, unit)
+        && subject.field.as_deref().is_some_and(is_self_actor_id_field)
+    {
+        return true;
+    }
+
+    // `requester.id`, `requestor.pk`: resolvers receive the authenticated
+    // caller under these names, and its own id is not a foreign target.
+    if let Some(base) = subject.base.as_deref()
+        && is_caller_identity_name(base)
+        && subject.field.as_deref().is_some_and(is_self_actor_id_field)
+    {
+        return true;
+    }
+
     // A3: `V.id`-shape subjects where `V` is bound from a login-guard /
     // auth-check call (or from a typed self-actor extractor parameter)
     // are the caller's own id. `V.group_id` / `V.workspace_id` stay
@@ -818,7 +1364,10 @@ fn is_actor_context_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
     if let Some(base) = subject.base.as_deref() {
         let root = base.split('.').next().unwrap_or(base);
         if unit.self_actor_vars.contains(root)
-            && subject.field.as_deref().is_some_and(is_self_actor_id_field)
+            && subject
+                .field
+                .as_deref()
+                .is_some_and(|f| is_self_actor_id_field(f) || is_actor_tenant_field(f))
         {
             return true;
         }
@@ -830,6 +1379,14 @@ fn is_actor_context_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
     // as actor context.
     if unit.self_actor_id_vars.contains(&subject.name) {
         return true;
+    }
+
+    // A field named like an owner pin (`ownerId`, `createdBy`) is the caller's
+    // identity only when the caller supplied it.  `req.query.ownerId` or an
+    // `ownerId` route parameter is chosen by whoever sends the request, so
+    // pinning a query to it scopes nothing, and writing it reassigns the row.
+    if is_request_supplied_subject(subject, unit) {
+        return false;
     }
 
     matches!(
@@ -846,11 +1403,83 @@ fn is_actor_context_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
     )
 }
 
+/// True when the value comes from the request: a request param, body or query
+/// chain, a local copied from one, or a route handler's own bound parameter.
+fn is_request_supplied_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
+    if matches!(
+        subject.source_kind,
+        ValueSourceKind::RequestParam
+            | ValueSourceKind::RequestBody
+            | ValueSourceKind::RequestQuery
+    ) {
+        return true;
+    }
+    if let Some(chain) = unit.var_alias_chain.get(&subject.name) {
+        let root = chain.split('.').next().unwrap_or(chain);
+        if matches!(
+            root,
+            "req" | "request" | "params" | "body" | "query" | "input"
+        ) {
+            return true;
+        }
+    }
+    // A bare identifier that is a parameter of a route handler is bound from
+    // the path, query or body by the framework, unless the framework fills it
+    // in itself (a `Depends(..)` default, a custom parameter decorator, an
+    // `@AuthenticationPrincipal`).
+    unit.kind == AnalysisUnitKind::RouteHandler
+        && subject.source_kind == ValueSourceKind::Identifier
+        && !unit.injected_params.contains(&subject.name)
+        && unit.params.iter().any(|param| param == &subject.name)
+}
+
+/// `<root>.Doer`, `<root>.User`, `<root>.Session.User`: the authenticated
+/// actor read off a Go request context.
+fn is_request_context_actor_base(base: &str, unit: &AnalysisUnit) -> bool {
+    if unit.request_roots.is_empty() || base.contains('(') {
+        return false;
+    }
+    let mut segments = base.split('.');
+    let (Some(root), Some(_)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    unit.request_roots.contains(root)
+        && base
+            .rsplit('.')
+            .next()
+            .is_some_and(is_request_actor_segment)
+}
+
+pub(super) fn is_request_actor_segment(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "doer" | "user" | "signeduser" | "currentuser" | "actor" | "authuser"
+    )
+}
+
+/// The authenticated actor's own tenant: `user.teamId`, `actor.organizationId`.
+/// Reading the caller's own team is not reaching for a foreign one, and a
+/// write stamped with it (`create({ userId: user.id, teamId: user.teamId })`)
+/// is confined to the caller's tenant.  `workspace_id` and `group_id` are left
+/// out on purpose: a user can belong to several, so the field is not
+/// necessarily the one the request names.
+fn is_actor_tenant_field(field: &str) -> bool {
+    let key: String = field
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        key.as_str(),
+        "teamid" | "organizationid" | "orgid" | "tenantid" | "accountid"
+    )
+}
+
 fn is_self_actor_id_field(field: &str) -> bool {
     let lower = field.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "id" | "user_id" | "userid" | "uid"
+        "id" | "_id" | "pk" | "uuid" | "user_id" | "userid" | "uid"
             // Self-publish / self-channel fields: when the receiver
             // is bound from `require_auth(..)`, `user.email` /
             // `user.username` / `user.handle` reference the actor's
@@ -878,11 +1507,269 @@ fn subject_identity_key(subject: &ValueRef) -> Option<String> {
 }
 
 fn is_self_scoped_session_subject(subject: &ValueRef) -> bool {
-    subject.source_kind == ValueSourceKind::Session
-        && subject
-            .base
-            .as_deref()
-            .is_some_and(is_self_scoped_session_base)
+    // The caller as an object (`owner=current_user`, `owner: req.user`).  A
+    // bare `current_user` is an identifier, not a session chain, so this does
+    // not depend on the source kind.
+    if is_actor_object(&subject.name) {
+        return true;
+    }
+    if subject.source_kind != ValueSourceKind::Session {
+        return false;
+    }
+    // The identity key of a session container: `session.user_id`,
+    // `req.session.userId`, `request.session.uid`, `session[:user_id]`.
+    if is_session_identity_ref(&subject.name) {
+        return true;
+    }
+    // `req.session.user.id` has base `req.session.user`; `req.session.userId`
+    // has base `req.session` and the whole chain is the entry the allowlist
+    // names.  Match either.
+    if subject
+        .base
+        .as_deref()
+        .is_some_and(is_self_scoped_session_base)
+        || is_self_scoped_session_base(&subject.name)
+    {
+        return true;
+    }
+    // One of the caller's own identifiers: `current_user.id`, `request.user.pk`.
+    subject.base.as_deref().is_some_and(is_actor_object)
+        && subject.field.as_deref().is_some_and(is_self_actor_id_field)
+}
+
+/// The caller as a whole object (`current_user`, `request.user`) rather than
+/// one of its fields.
+fn is_whole_actor_object(subject: &ValueRef) -> bool {
+    is_actor_object(&subject.name)
+}
+
+/// Rust read-model lookup that takes the viewer: `CommentView::read(pool,
+/// comment_id, Some(&local_user_view.local_user), ..)`.  A `*View` type is a
+/// joined read model, and its `read`/`list` entry points take the signed-in
+/// viewer to filter what the row exposes (blocked, hidden and private
+/// content).  The viewer is a sub-object of the self-actor extractor binding
+/// (`local_user`, `person`, ...), so it is not an id the generic owner-pin
+/// rule can match.  Mutations never qualify: a viewer passed to a write is
+/// data being stored.
+fn is_viewer_argument_of_view_read(
+    op: &SensitiveOperation,
+    subject: &ValueRef,
+    unit: &AnalysisUnit,
+    lang: &str,
+) -> bool {
+    if !matches!(lang, "rust" | "rs") || op.kind != OperationKind::Read {
+        return false;
+    }
+    // Callees are normalized to `.` separators (`CommentView.read`).
+    let mut segments = op.callee.rsplit('.');
+    let (Some(method), Some(ty)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    let is_read_entry = method == "read"
+        || method == "list"
+        || method.starts_with("read_")
+        || method.starts_with("list_");
+    let is_view_type = ty.len() > 4
+        && ty.ends_with("View")
+        && ty.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    if !is_read_entry || !is_view_type {
+        return false;
+    }
+    let root = subject
+        .base
+        .as_deref()
+        .map(|b| b.split('.').next().unwrap_or(b))
+        .unwrap_or(subject.name.as_str());
+    if !unit.self_actor_vars.contains(root) {
+        return false;
+    }
+    match subject.field.as_deref() {
+        None => subject.base.is_none(),
+        Some(f) => matches!(f, "local_user" | "person" | "user" | "account" | "profile"),
+    }
+}
+
+/// True when the subject is (a prefix of) the callee's own receiver chain:
+/// `req.user` and `req.user.documents` for `req.user.documents.find`.
+fn is_callee_receiver(subject: &ValueRef, callee: &str) -> bool {
+    callee
+        .strip_prefix(subject.name.as_str())
+        .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// True when the callee's method looks rows up or removes them by a key or a
+/// filter (`find`, `find_by!`, `get`, `getPosts`, `filter`, `where`, `first`,
+/// `findOne`, `updateOne`, `delete_widget`) and so takes the owner pin as part
+/// of the query.  Creating, linking and updating methods are not lookups: their
+/// arguments are the data being written.
+fn is_lookup_callee(callee: &str) -> bool {
+    let method = callee.rsplit('.').next().unwrap_or(callee);
+    let lower = method
+        .trim_end_matches(['!', '?'])
+        .trim_end_matches("()")
+        .to_ascii_lowercase();
+    if lower.contains("create") || lower.starts_with("get_or_") {
+        return false;
+    }
+    lower.starts_with("find")
+        || lower.starts_with("get")
+        || lower.starts_with("filter")
+        // Removing by key through a caller-rooted association
+        // (`request.user.dashboard.delete_widget(id)`) selects within it.
+        || lower.starts_with("delete")
+        || lower.starts_with("destroy")
+        || lower.starts_with("remove")
+        || matches!(
+            lower.as_str(),
+            "where" | "first" | "last" | "take" | "fetch" | "exists" | "one" | "one_or_none"
+                | "all"
+        )
+        // Filter-taking writes: the first argument selects the rows.
+        || matches!(
+            lower.as_str(),
+            "update_one" | "updateone" | "update_many" | "updatemany" | "delete_one"
+                | "deleteone" | "delete_many" | "deletemany"
+        )
+}
+
+/// True when the callee reads through a scope that only holds what the caller
+/// may reach: `current_user.notes.find`, `request.user.documents.filter`,
+/// `req.user.getPosts`, Pundit's `policy_scope(Note).find` and CanCanCan's
+/// `Note.accessible_by(ability).find`.
+///
+/// The scope proves which rows a lookup can return.  It proves nothing about
+/// an id passed as data, so a creating or linking method
+/// (`current_user.memberships.create(project_id: id)`, `req.user.setRoles(ids)`)
+/// is not covered, and neither is a lookup that leaves the caller for its
+/// model (`current_user.class.find(id)`).
+fn is_owner_scoped_callee(callee: &str, rules: &AuthAnalysisRules) -> bool {
+    let Some((receiver, _method)) = callee.rsplit_once('.') else {
+        return false;
+    };
+    // The lookup is either the callee itself (`current_user.notes.find`) or an
+    // earlier call of the chain that the callee then acts on
+    // (`current_user.notes.find(id).destroy`).
+    if !is_lookup_callee(callee) && !receiver.split('.').any(is_lookup_callee) {
+        // `current_user.update(..)` changes the caller's own record, which is
+        // the caller's to change.
+        return is_actor_object(receiver)
+            && matches!(
+                callee
+                    .rsplit('.')
+                    .next()
+                    .map(|m| m.trim_end_matches(['!', '?'])),
+                Some("update" | "update_attributes" | "save" | "touch")
+            );
+    }
+    // A chain (`current_user.notes.where(..).find`) is still rooted at the
+    // caller as long as its first segments name it.
+    let mut prefix_end = 0;
+    let mut scoped = false;
+    for (idx, segment) in receiver.split('.').enumerate() {
+        let name = segment.trim_end_matches("()");
+        if scoped
+            && matches!(
+                name,
+                "class" | "klass" | "constructor" | "__class__" | "model" | "_default_manager"
+            )
+        {
+            return false;
+        }
+        if !scoped
+            && (name == "accessible_by"
+                || (idx == 0 && name == "policy_scope")
+                || rules
+                    .authorization_scope_segments
+                    .iter()
+                    .any(|scope| scope == name))
+        {
+            scoped = true;
+        }
+        prefix_end += segment.len();
+        if !scoped && is_actor_object(&receiver[..prefix_end]) {
+            scoped = true;
+        }
+        prefix_end += 1;
+    }
+    scoped
+}
+
+/// `scope = Project.visible; scope.find(params[:id])`: the receiver is a local
+/// bound to a relation an authorization scope already confined.  The callee
+/// must be a lookup, like the chain form.
+fn is_authorization_scoped_var_lookup(callee: &str, unit: &AnalysisUnit) -> bool {
+    if unit.authorization_scoped_vars.is_empty() {
+        return false;
+    }
+    let Some((receiver, _)) = callee.rsplit_once('.') else {
+        return false;
+    };
+    let root = receiver.split('.').next().unwrap_or(receiver);
+    unit.authorization_scoped_vars.contains(root)
+        && (is_lookup_callee(callee) || receiver.split('.').any(is_lookup_callee))
+        && !receiver.split('.').any(|seg| {
+            matches!(
+                seg,
+                "class" | "klass" | "constructor" | "__class__" | "model" | "_default_manager"
+            )
+        })
+}
+
+/// `GetUserByID`, `FindMemberByName`: a fetch of a user, member or team by key.
+/// Reaching it through a scope entity does not confine it, since the method
+/// reads the entity type's table, not the scope's own rows.
+fn is_keyed_identity_fetch(lower_method: &str) -> bool {
+    let rest = ["get", "find", "load", "fetch", "lookup"]
+        .iter()
+        .find_map(|p| lower_method.strip_prefix(p))
+        .unwrap_or(lower_method);
+    [
+        "user",
+        "member",
+        "team",
+        "org",
+        "account",
+        "collaborator",
+        "owner",
+    ]
+    .iter()
+    .any(|entity| {
+        rest.strip_prefix(entity)
+            .is_some_and(|tail| tail.trim_start_matches('s').starts_with("by"))
+    })
+}
+
+/// Go: a read through the scope entity the request context already holds,
+/// `ctx.Repo.GitRepo.GetCommit(sha)` or `gitRepo.GetCommit(sha)` after
+/// `gitRepo := ctx.Repo.GitRepo`.  The router middleware resolved that entity
+/// and checked the caller's access to it, so a lookup on it returns only what
+/// lies inside.  Only reading methods qualify: removing or adding through the
+/// entity (`ctx.Org.Team.RemoveRepository(id)`) acts on a foreign id and
+/// still fires, as does a lookup that goes through request payload.
+fn is_request_scope_rooted_lookup(callee: &str, unit: &AnalysisUnit) -> bool {
+    if unit.request_roots.is_empty() || callee.contains('(') {
+        return false;
+    }
+    let Some((receiver, method)) = callee.rsplit_once('.') else {
+        return false;
+    };
+    if !is_lookup_callee(method) {
+        return false;
+    }
+    let lower = method.to_ascii_lowercase();
+    if lower.starts_with("delete") || lower.starts_with("destroy") || lower.starts_with("remove") {
+        return false;
+    }
+    if is_keyed_identity_fetch(&lower) {
+        return false;
+    }
+    let mut segments = receiver.split('.');
+    let root = segments.next().unwrap_or(receiver);
+    let rest: Vec<&str> = segments.collect();
+    if unit.request_scope_roots.contains(root) {
+        return !rest.iter().any(|seg| is_request_payload_segment(seg));
+    }
+    unit.request_roots.contains(root) && is_request_scope_path(&rest)
 }
 
 fn is_self_scoped_session_base(base: &str) -> bool {
@@ -902,24 +1789,9 @@ fn is_self_scoped_session_base(base: &str) -> bool {
             | "ctx.session.currentUser"
             | "ctx.state.user"
             | "ctx.state.currentUser"
-            // The caller's own id from the session is self-scoped: fetching
-            // your own record with it is not IDOR (only a foreign,
-            // request-supplied id is). The `.user` forms above missed the
-            // `req.session.userId` / `session.uid` idiom.
-            | "req.session.userId"
-            | "request.session.userId"
-            | "session.userId"
-            | "req.session.userid"
-            | "request.session.userid"
-            | "session.userid"
-            | "req.session.uid"
-            | "request.session.uid"
-            | "session.uid"
-            | "ctx.session.userId"
-            | "ctx.session.userid"
-            | "ctx.session.uid"
-            | "ctx.state.userId"
-            | "ctx.state.uid"
+            | "ctx.state.auth.user"
+            | "g.user"
+            | "self.request.user"
     )
 }
 
@@ -927,6 +1799,168 @@ fn is_stale_session_subject(subject: &ValueRef) -> bool {
     subject.source_kind == ValueSourceKind::Session
         && is_id_like(subject)
         && !is_self_scoped_session_subject(subject)
+}
+
+/// Lower-cased method name of `callee` with `_` removed, so `find_by_uuid_and_user`
+/// and `findByUuidAndUser` compare equal.
+fn normalized_method(callee: &str) -> String {
+    callee
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(callee)
+        .trim_end_matches(['!', '?'])
+        .trim_end_matches("()")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// A call whose purpose is to answer "may the caller do this?": a privilege
+/// or permission lookup (`privileges.topics.get`, `permissions.for_user`),
+/// or a predicate named for access (`can_view_chat`, `has_access_to_file`,
+/// `permitted_document_ids`, `isUserInRoom`).
+fn is_authorization_query_callee(callee: &str) -> bool {
+    const AUTHZ_SEGMENTS: &[&str] = &[
+        "privileges",
+        "privilege",
+        "permissions",
+        "permission",
+        "abilities",
+        "ability",
+        "authz",
+    ];
+    let receiver_segments = callee
+        .rsplit_once('.')
+        .map(|(receiver, _)| receiver)
+        .unwrap_or("");
+    if receiver_segments
+        .split(['.', ':'])
+        .map(|s| s.trim_end_matches("()").to_ascii_lowercase())
+        .any(|s| AUTHZ_SEGMENTS.contains(&s.as_str()))
+    {
+        return true;
+    }
+    let method = normalized_method(callee);
+    let access_word = method.contains("access")
+        || method.contains("permission")
+        || method.contains("permitted")
+        || method.contains("privilege")
+        || method.contains("allowed")
+        || method.contains("authoriz");
+    let predicate = [
+        "can", "has", "is", "check", "assert", "ensure", "verify", "require",
+    ]
+    .iter()
+    .any(|p| method.starts_with(p));
+    (predicate && access_word)
+        || method.starts_with("permitted")
+        || (method.starts_with("can")
+            && [
+                "canread",
+                "canview",
+                "canedit",
+                "canwrite",
+                "candelete",
+                "canaccess",
+                "canmanage",
+                "cansee",
+            ]
+            .iter()
+            .any(|p| method.starts_with(p)))
+        || (method.starts_with("isuserin") || method.starts_with("ismember"))
+}
+
+/// A lookup whose name binds the caller's or tenant's scope next to the id
+/// (`find_by_uuid_and_user`, `getChatByIdAndUserId`, `find_by_uuid_and_org`,
+/// `findOneForUser`).  The scope argument selects the rows, so the id alone
+/// cannot reach another owner's row.
+/// Whether a call passes the signed-in caller among its arguments: a value
+/// the analysis already ties to the caller, or a member chain through the
+/// caller object (`req.user.id`, `headers.user.uuid`, `ctx.session.userId`).
+fn scope_argument_is_caller(op: &SensitiveOperation, unit: &AnalysisUnit) -> bool {
+    op.subjects
+        .iter()
+        .skip(op.receiver_subjects)
+        .any(|subject| {
+            if matches!(
+                subject.source_kind,
+                ValueSourceKind::RequestParam
+                    | ValueSourceKind::RequestBody
+                    | ValueSourceKind::RequestQuery
+            ) {
+                return false;
+            }
+            is_actor_context_subject(subject, unit) || is_caller_member_chain(&subject.name)
+        })
+}
+
+/// `req.user.id`, `headers.user.uuid`, `session.auth.user_id`: a member chain
+/// whose object part names the caller.  A bare `user` or `uid` does not count,
+/// since a local of that name can hold anything.
+fn is_caller_member_chain(name: &str) -> bool {
+    let segments: Vec<String> = name
+        .split(['.', ':'])
+        .map(|segment| {
+            segment
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some((_, objects)) = segments.split_last() else {
+        return false;
+    };
+    !objects.is_empty()
+        && objects.iter().any(|segment| {
+            matches!(
+                segment.as_str(),
+                "user"
+                    | "currentuser"
+                    | "session"
+                    | "auth"
+                    | "claims"
+                    | "principal"
+                    | "viewer"
+                    | "actor"
+                    | "caller"
+                    | "requester"
+                    | "identity"
+            )
+        })
+}
+
+fn is_scope_qualified_lookup(callee: &str) -> bool {
+    let last_segment = callee.rsplit(['.', ':']).next().unwrap_or(callee);
+    if !is_lookup_callee(last_segment) {
+        return false;
+    }
+    let method = normalized_method(callee);
+    const SCOPE_WORDS: &[&str] = &[
+        "user",
+        "owner",
+        "member",
+        "org",
+        "organization",
+        "organisation",
+        "account",
+        "team",
+        "workspace",
+        "tenant",
+        "household",
+        "group",
+    ];
+    // `and` / `for` must follow the id part of the name
+    // (`findbyuuidanduser`), not open it (`forusers`).
+    let after_start = |needle: &str| method.match_indices(needle).any(|(idx, _)| idx > 0);
+    SCOPE_WORDS
+        .iter()
+        .any(|scope| after_start(&format!("and{scope}")) || after_start(&format!("for{scope}")))
+        || ["byowner", "ofuser", "ofowner"]
+            .iter()
+            .any(|needle| after_start(needle))
 }
 
 fn unit_is_auth_helper(unit: &AnalysisUnit) -> bool {
@@ -1037,18 +2071,10 @@ fn is_id_like(subject: &ValueRef) -> bool {
 }
 
 /// String-level analogue of `is_id_like` for working with parameter
-/// names (which carry no `ValueRef` structure).  Mirrors the same
-/// suffix vocabulary so a parameter `doc_id` / `groupId` / `userIds`
-/// is recognised as an id-bearing input.
+/// names (which carry no `ValueRef` structure).  A parameter `doc_id` /
+/// `groupId` / `userIds` is recognised as an id-bearing input.
 fn is_id_like_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "id"
-        || lower.ends_with("id")
-        || lower.ends_with("_id")
-        || lower.ends_with("ids")
-        || lower.contains("workspaceid")
-        || lower.contains("projectid")
-        || lower.contains("noteid")
+    super::naming::is_id_like_name(name)
 }
 
 /// True when the analysis unit shows positive evidence of receiving
@@ -1075,6 +2101,12 @@ fn unit_has_user_input_evidence(unit: &AnalysisUnit, web_signal: Option<bool>, l
     if unit.kind == AnalysisUnitKind::RouteHandler {
         return true;
     }
+    // Browser code (React components, hooks, SPA helpers) cannot enforce
+    // authorization, so its calls into stores and SDKs are not unchecked
+    // data access.
+    if unit.runtime == UnitRuntime::Browser {
+        return false;
+    }
     // Project-level web-framework gate.  When the project's manifest
     // was inspected and named no web framework matching the file's
     // language, AND no per-file import override applied, the file
@@ -1092,6 +2124,11 @@ fn unit_has_user_input_evidence(unit: &AnalysisUnit, web_signal: Option<bool>, l
     }
     if !unit.context_inputs.is_empty() {
         return true;
+    }
+    // A module-private Python helper that only non-route code calls is not
+    // an entry point (see `AnalysisUnit::internal_helper`).
+    if unit.internal_helper {
+        return false;
     }
     unit.params
         .iter()
@@ -1150,7 +2187,12 @@ fn is_external_input_param_name_for_lang(name: &str, lang: &str) -> bool {
     if name.starts_with("mock_") || name.starts_with("mocked_") {
         return false;
     }
-    if is_id_like_name(name) {
+    // In JS/TS a `uid` parameter is as likely a schema selector (Strapi's
+    // content-type UID) as a row id, so it does not mark a helper as an
+    // entry point on its own.
+    let uid_selector =
+        matches!(lang, "javascript" | "typescript") && super::naming::is_uid_name(name);
+    if is_id_like_name(name) && !uid_selector {
         return true;
     }
     let lower = name.to_ascii_lowercase();
@@ -1197,18 +2239,26 @@ fn is_external_input_param_name_for_lang(name: &str, lang: &str) -> bool {
 
 fn is_batch_collection(subject: &ValueRef) -> bool {
     subject.source_kind == ValueSourceKind::Identifier
-        && subject.name.to_ascii_lowercase().ends_with("ids")
+        && super::naming::is_id_collection_name(&subject.name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         auth_check_covers_subject, is_actor_context_subject, is_caller_scope_entity_name,
-        is_caller_scope_entity_subject, is_external_input_param_name, is_relevant_target_subject,
+        is_caller_scope_entity_subject, is_external_input_param_name,
+        is_external_input_param_name_for_lang, is_relevant_target_subject as relevant_in,
         unit_has_user_input_evidence,
     };
-    use crate::auth_analysis::model::{AnalysisUnit, AnalysisUnitKind, ValueRef, ValueSourceKind};
+    use crate::auth_analysis::model::{
+        AnalysisUnit, AnalysisUnitKind, UnitRuntime, ValueRef, ValueSourceKind,
+    };
     use std::collections::{HashMap, HashSet};
+
+    /// `is_relevant_target_subject` as the JS/TS pass calls it.
+    fn is_relevant_target_subject(subject: &ValueRef, unit: &AnalysisUnit) -> bool {
+        relevant_in(subject, unit, "typescript")
+    }
 
     fn empty_unit() -> AnalysisUnit {
         AnalysisUnit {
@@ -1226,6 +2276,8 @@ mod tests {
             row_field_vars: HashMap::new(),
             var_alias_chain: HashMap::new(),
             row_population_data: HashMap::new(),
+            row_derived_from: HashMap::new(),
+            row_fetch_callees: HashMap::new(),
             self_actor_vars: HashSet::new(),
             self_actor_id_vars: HashSet::new(),
             authorized_sql_vars: HashSet::new(),
@@ -1233,7 +2285,17 @@ mod tests {
             typed_bounded_vars: HashSet::new(),
             typed_bounded_dto_fields: HashMap::new(),
             self_scoped_session_bases: HashSet::new(),
+            injected_params: HashSet::new(),
             is_nextauth_options_factory: false,
+            package_names: HashSet::new(),
+            runtime: UnitRuntime::Unknown,
+            internal_helper: false,
+            request_roots: HashSet::new(),
+            request_scope_roots: HashSet::new(),
+            authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 
@@ -1727,7 +2789,7 @@ mod tests {
         // `let community = Community::read(pool, data.community_id)?;` at line 10
         unit.row_population_data.insert(
             "community".to_string(),
-            (10, vec![member("data", "community_id")]),
+            vec![(10, vec![member("data", "community_id")])],
         );
         // Auth check at line 20 with `community` as a subject base.
         unit.auth_checks.push(AuthCheck {
@@ -1739,6 +2801,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         });
 
         let fetch_op = SensitiveOperation {
@@ -1746,9 +2809,12 @@ mod tests {
             sink_class: None,
             callee: "Community.read".into(),
             subjects: vec![member("data", "community_id")],
+            receiver_subjects: 0,
+            payload_subjects_start: None,
             span: (0, 0),
             line: 10,
             text: String::new(),
+            sql: None,
         };
         assert!(has_row_fetch_exemption(&unit, &fetch_op));
 
@@ -1759,9 +2825,12 @@ mod tests {
             sink_class: None,
             callee: "delete_post".into(),
             subjects: vec![member("data", "post_id")],
+            receiver_subjects: 0,
+            payload_subjects_start: None,
             span: (0, 0),
             line: 15,
             text: String::new(),
+            sql: None,
         };
         assert!(!has_row_fetch_exemption(&unit, &mid_op));
     }
@@ -1774,7 +2843,7 @@ mod tests {
         let mut unit = empty_unit();
         unit.row_population_data.insert(
             "community".to_string(),
-            (10, vec![member("data", "community_id")]),
+            vec![(10, vec![member("data", "community_id")])],
         );
         // No auth check pushed, exemption must NOT apply.
 
@@ -1783,9 +2852,12 @@ mod tests {
             sink_class: None,
             callee: "Community.read".into(),
             subjects: vec![member("data", "community_id")],
+            receiver_subjects: 0,
+            payload_subjects_start: None,
             span: (0, 0),
             line: 10,
             text: String::new(),
+            sql: None,
         };
         assert!(!has_row_fetch_exemption(&unit, &fetch_op));
     }
@@ -1800,7 +2872,7 @@ mod tests {
         let mut unit = empty_unit();
         unit.row_population_data.insert(
             "community".to_string(),
-            (10, vec![member("data", "community_id")]),
+            vec![(10, vec![member("data", "community_id")])],
         );
         // Login-only check on the row should NOT exempt the row-fetch
         //, login proves identity, not authorization.
@@ -1813,6 +2885,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         });
 
         let fetch_op = SensitiveOperation {
@@ -1820,9 +2893,12 @@ mod tests {
             sink_class: None,
             callee: "Community.read".into(),
             subjects: vec![member("data", "community_id")],
+            receiver_subjects: 0,
+            payload_subjects_start: None,
             span: (0, 0),
             line: 10,
             text: String::new(),
+            sql: None,
         };
         assert!(!has_row_fetch_exemption(&unit, &fetch_op));
     }
@@ -1843,7 +2919,7 @@ mod tests {
         let mut unit = empty_unit();
         unit.row_population_data.insert(
             "community".to_string(),
-            (10, vec![member("data", "community_id")]),
+            vec![(10, vec![member("data", "community_id")])],
         );
         let check = AuthCheck {
             kind: AuthCheckKind::Membership,
@@ -1854,6 +2930,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         };
 
         // Direct member subject `data.community_id` (the original
@@ -1891,8 +2968,10 @@ mod tests {
         use crate::auth_analysis::model::{AuthCheck, AuthCheckKind};
 
         let mut unit = empty_unit();
-        unit.row_population_data
-            .insert("community".to_string(), (10, vec![plain("community_id")]));
+        unit.row_population_data.insert(
+            "community".to_string(),
+            vec![(10, vec![plain("community_id")])],
+        );
         let check = AuthCheck {
             kind: AuthCheckKind::Membership,
             callee: "check_community_mod_action".into(),
@@ -1902,6 +2981,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         };
 
         assert!(auth_check_covers_subject(
@@ -1930,7 +3010,7 @@ mod tests {
         let mut unit = empty_unit();
         unit.row_population_data.insert(
             "community".to_string(),
-            (10, vec![member("req", "community_id")]),
+            vec![(10, vec![member("req", "community_id")])],
         );
         unit.var_alias_chain
             .insert("community_id".to_string(), "req.community_id".to_string());
@@ -1943,6 +3023,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         };
 
         // Sink subject is the bare alias, covered via the chain.
@@ -1990,6 +3071,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: true,
+            dominates_body: false,
         };
 
         // Any subject is covered when the check is route-level ,
@@ -2025,11 +3107,371 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         };
         assert!(!auth_check_covers_subject(
             &in_body_check,
             &plain("dag_id"),
             &unit
         ));
+    }
+
+    fn session_member(base: &str, field: &str) -> ValueRef {
+        ValueRef {
+            source_kind: ValueSourceKind::Session,
+            ..member(base, field)
+        }
+    }
+
+    #[test]
+    fn session_user_id_chains_are_self_scoped() {
+        let unit = empty_unit();
+        for (base, field) in [
+            ("req.session", "userId"),
+            ("request.session", "uid"),
+            ("session", "userId"),
+            ("ctx.session", "userId"),
+            ("ctx.state.user", "id"),
+            ("ctx.state.auth.user", "id"),
+        ] {
+            assert!(
+                is_actor_context_subject(&session_member(base, field), &unit),
+                "{base}.{field}"
+            );
+        }
+        // A foreign id carried on the session is not the caller.
+        assert!(!is_actor_context_subject(
+            &session_member("req.session", "workspaceId"),
+            &unit
+        ));
+    }
+
+    #[test]
+    fn actor_tenant_fields_are_the_callers_own_tenant() {
+        let mut unit = empty_unit();
+        unit.self_actor_vars.insert("user".into());
+        assert!(is_actor_context_subject(&member("user", "teamId"), &unit));
+        assert!(is_actor_context_subject(
+            &member("user", "organization_id"),
+            &unit
+        ));
+        // A variable that is not the actor keeps its tenant ids relevant.
+        assert!(!is_actor_context_subject(
+            &member("target", "teamId"),
+            &unit
+        ));
+    }
+
+    #[test]
+    fn request_context_chains_resolve_scope_and_actor() {
+        let mut unit = empty_unit();
+        unit.request_roots.insert("ctx".into());
+        let repo_id = member("ctx.Repo.Repository", "ID");
+        assert!(is_caller_scope_entity_subject(&repo_id, &unit));
+        assert!(!is_relevant_target_subject(&repo_id, &unit));
+        assert!(is_caller_scope_entity_subject(
+            &member("ctx.Package.Owner", "ID"),
+            &unit
+        ));
+        // Payload chains and unrelated entities are not scope.
+        assert!(!is_caller_scope_entity_subject(
+            &member("ctx.Req.Form", "ID"),
+            &unit
+        ));
+        assert!(!is_caller_scope_entity_subject(
+            &member("ctx.Issue", "ID"),
+            &unit
+        ));
+        // Only request roots count.
+        assert!(!is_caller_scope_entity_subject(
+            &member("other.Repo.Repository", "ID"),
+            &unit
+        ));
+        // `ctx.Doer.ID` is the signed-in user.
+        assert!(is_actor_context_subject(&member("ctx.Doer", "ID"), &unit));
+        assert!(!is_actor_context_subject(&member("ctx.Issue", "ID"), &unit));
+        // A local copy of a scope entity read off the context.
+        unit.request_roots.insert("repo".into());
+        assert!(is_caller_scope_entity_subject(&member("repo", "ID"), &unit));
+    }
+
+    #[test]
+    fn package_level_names_are_not_subjects_unless_shadowed() {
+        let mut unit = empty_unit();
+        unit.package_names.insert("common".into());
+        unit.package_names.insert("storageRESTDiskID".into());
+        assert!(!is_relevant_target_subject(
+            &member("common", "LDAPUID"),
+            &unit
+        ));
+        assert!(!is_relevant_target_subject(
+            &plain("storageRESTDiskID"),
+            &unit
+        ));
+        // The unit builder removes shadowed names from the set, so an id on
+        // anything else stays a subject.
+        assert!(is_relevant_target_subject(&member("event", "ID"), &unit));
+    }
+
+    #[test]
+    fn uid_is_a_model_selector_outside_route_handlers() {
+        let mut unit = empty_unit();
+        assert!(!is_relevant_target_subject(&plain("uid"), &unit));
+        assert!(!is_relevant_target_subject(&plain("targetUid"), &unit));
+        // Only JS/TS read a `uid` as a schema selector.
+        assert!(relevant_in(&plain("uid"), &unit, "python"));
+        // A real identifier keeps its meaning.
+        assert!(is_relevant_target_subject(&plain("userId"), &unit));
+        assert!(is_relevant_target_subject(&plain("uuid"), &unit));
+        // A `uid` copied from a request chain stays a subject.
+        unit.var_alias_chain
+            .insert("uid".into(), "req.params.uid".into());
+        assert!(is_relevant_target_subject(&plain("uid"), &unit));
+        // So does one in a route handler.
+        let mut route = empty_unit();
+        route.kind = AnalysisUnitKind::RouteHandler;
+        assert!(is_relevant_target_subject(&plain("uid"), &route));
+    }
+
+    #[test]
+    fn browser_units_have_no_user_input_evidence() {
+        let mut unit = empty_unit();
+        unit.params.push("userId".into());
+        assert!(unit_has_user_input_evidence(&unit, None, "typescript"));
+        unit.runtime = UnitRuntime::Browser;
+        assert!(!unit_has_user_input_evidence(&unit, None, "typescript"));
+        // A registered route handler is never browser code.
+        unit.kind = AnalysisUnitKind::RouteHandler;
+        assert!(unit_has_user_input_evidence(&unit, None, "typescript"));
+    }
+
+    #[test]
+    fn uid_param_is_not_evidence_but_user_id_is() {
+        assert!(!is_external_input_param_name_for_lang("uid", "typescript"));
+        assert!(!is_external_input_param_name_for_lang(
+            "targetUid",
+            "javascript"
+        ));
+        assert!(is_external_input_param_name_for_lang(
+            "userId",
+            "typescript"
+        ));
+        assert!(is_external_input_param_name_for_lang("uuid", "typescript"));
+        // Other languages keep `uid` as an id.
+        assert!(is_external_input_param_name("uid"));
+    }
+
+    #[test]
+    fn caller_objects_and_their_own_ids_are_actor_context() {
+        let unit = empty_unit();
+        // A bare `current_user` is an identifier, not a session chain.
+        for name in ["current_user", "current_account", "g.user", "request.user"] {
+            assert!(
+                is_actor_context_subject(&plain(name), &unit),
+                "whole object {name}"
+            );
+        }
+        for (base, field) in [
+            ("current_user", "id"),
+            ("current_user", "pk"),
+            ("g.user", "id"),
+            ("request.user", "pk"),
+            ("req.user", "_id"),
+        ] {
+            assert!(
+                is_actor_context_subject(&session_member(base, field), &unit),
+                "{base}.{field}"
+            );
+        }
+        // Other fields of `current_user` are not the caller's identity.
+        assert!(!is_actor_context_subject(
+            &session_member("current_user", "organization_id"),
+            &unit
+        ));
+        // Another object with an id is not the caller.
+        assert!(!is_actor_context_subject(&member("note", "id"), &unit));
+    }
+
+    #[test]
+    fn owner_scoped_callees_start_at_the_caller_or_a_policy_scope() {
+        let rules = crate::auth_analysis::config::build_auth_rules(
+            &crate::utils::config::Config::default(),
+            "ruby",
+        );
+        let scoped = |callee: &str| super::is_owner_scoped_callee(callee, &rules);
+        assert!(scoped("current_user.notes.find"));
+        assert!(scoped("current_user.notes.where().find"));
+        assert!(scoped("request.user.documents.filter"));
+        assert!(scoped("req.user.getPosts"));
+        assert!(scoped("current_account.projects.find_by!"));
+        assert!(scoped("policy_scope.find"));
+        assert!(scoped("Note.accessible_by.find"));
+        // The scope proves which rows a lookup returns, not that an id passed
+        // as data may be linked to the caller.
+        assert!(!scoped("current_user.memberships.create"));
+        assert!(!scoped("req.user.setRoles"));
+        assert!(!scoped("request.user.favorites.create"));
+        assert!(!scoped("current_user.notes.find_or_create_by"));
+        assert!(scoped("current_user.notes.destroy"));
+        assert!(scoped("request.user.dashboard.delete_widget"));
+        assert!(scoped("current_user.update!"));
+        assert!(scoped("current_user.save"));
+        assert!(!scoped("current_user.notes.update"));
+        // A lookup earlier in the chain is what selects the row.
+        assert!(scoped("current_user.notes.find().destroy"));
+        // A lookup that leaves the caller for its model is unscoped.
+        assert!(!scoped("current_user.class.find"));
+        assert!(!scoped("req.user.constructor.findById"));
+        // A view's loaded object is only as scoped as the queryset it came
+        // from, which this check cannot see.
+        assert!(!scoped("self.object.items.filter"));
+        assert!(!scoped("Note.find"));
+        assert!(!scoped("notes.find"));
+        assert!(!scoped("find"));
+        // The user's name in a later segment does not scope the query.
+        assert!(!scoped("Note.current_user.find"));
+        // An authorization scope confines the lookup that follows it.
+        assert!(scoped("Issue.viewable_by.find"));
+        assert!(scoped("project.issues.readable_by.find_by"));
+        assert!(scoped("User.viewable_by.active.find"));
+        assert!(!scoped("Issue.viewable_by"));
+        assert!(!scoped("Issue.find"));
+        assert!(!scoped("Issue.where.visible_by.find"));
+        assert!(!scoped("Issue.viewable_by.klass.find"));
+        assert!(!scoped("Issue.viewable_by.model.find"));
+        // Bare `visible` is usually a publish flag, so it scopes nothing.
+        assert!(!scoped("Issue.visible.find"));
+        // Other languages carry no such scope vocabulary.
+        let py = crate::auth_analysis::config::build_auth_rules(
+            &crate::utils::config::Config::default(),
+            "python",
+        );
+        assert!(!super::is_owner_scoped_callee(
+            "Issue.viewable_by.find",
+            &py
+        ));
+    }
+
+    #[test]
+    fn request_supplied_owner_pins_are_not_actor_context() {
+        let mut unit = empty_unit();
+        let owner_from = |kind: ValueSourceKind| ValueRef {
+            source_kind: kind,
+            ..member("req.query", "ownerId")
+        };
+        assert!(!is_actor_context_subject(
+            &owner_from(ValueSourceKind::RequestQuery),
+            &unit
+        ));
+        assert!(!is_actor_context_subject(
+            &owner_from(ValueSourceKind::RequestBody),
+            &unit
+        ));
+        // A local copied from a request chain.
+        unit.var_alias_chain
+            .insert("ownerId".to_string(), "req.query.ownerId".to_string());
+        assert!(!is_actor_context_subject(&plain("ownerId"), &unit));
+        // A route handler's own `owner_id` parameter.
+        let mut route = empty_unit();
+        route.kind = AnalysisUnitKind::RouteHandler;
+        route.params.push("owner_id".to_string());
+        assert!(!is_actor_context_subject(&plain("owner_id"), &route));
+        // A local `ownerId` that came from nowhere visible keeps its meaning.
+        assert!(is_actor_context_subject(&plain("ownerId"), &empty_unit()));
+        assert!(is_actor_context_subject(
+            &member("doc", "createdBy"),
+            &empty_unit()
+        ));
+    }
+
+    #[test]
+    fn framework_injected_params_are_not_request_supplied() {
+        let mut route = empty_unit();
+        route.kind = AnalysisUnitKind::RouteHandler;
+        route.params.push("currentUserId".to_string());
+        // A bare handler parameter is request-supplied ..
+        assert!(!is_actor_context_subject(&plain("currentUserId"), &route));
+        // .. unless the framework injects it.
+        route.injected_params.insert("currentUserId".to_string());
+        assert!(is_actor_context_subject(&plain("currentUserId"), &route));
+    }
+
+    #[test]
+    fn whole_actor_object_pins_lookups_only() {
+        use super::{is_lookup_callee, is_whole_actor_object};
+        let unit = empty_unit();
+        let subject = plain("request.user");
+        assert!(is_whole_actor_object(&subject));
+        assert!(is_actor_context_subject(&subject, &unit));
+        assert!(is_lookup_callee("Document.objects.filter"));
+        assert!(is_lookup_callee("Doc.findOne"));
+        assert!(is_lookup_callee("Doc.updateOne"));
+        assert!(!is_lookup_callee("Task.objects.create"));
+        assert!(!is_lookup_callee("Task.objects.get_or_create"));
+        assert!(!is_lookup_callee("Comment.create"));
+    }
+
+    #[test]
+    fn pk_is_an_id_inside_route_handlers_only() {
+        let helper = empty_unit();
+        assert!(!is_relevant_target_subject(&plain("pk"), &helper));
+        let mut route = empty_unit();
+        route.kind = AnalysisUnitKind::RouteHandler;
+        assert!(is_relevant_target_subject(&plain("pk"), &route));
+    }
+
+    #[test]
+    fn authorization_query_callees() {
+        use super::is_authorization_query_callee as q;
+        for c in [
+            "privileges.topics.get",
+            "privileges.categories.get",
+            "user.permissions.all",
+            "has_access_to_file",
+            "hasPermission",
+            "can_view_chat",
+            "canRead",
+            "permitted_document_ids",
+            "isUserInRoom",
+            "self.check_object_permissions",
+        ] {
+            assert!(q(c), "{c}");
+        }
+        for c in [
+            "prisma.note.findUnique",
+            "Note.findById",
+            "canonicalize",
+            "Cipher.find_by_uuid",
+            "session.get",
+            "candidates.get",
+        ] {
+            assert!(!q(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn scope_qualified_lookups() {
+        use super::is_scope_qualified_lookup as q;
+        for c in [
+            "Cipher::find_by_uuid_and_user",
+            "Membership.find_by_uuid_and_org",
+            "Chats.get_chat_by_id_and_user_id",
+            "repo.findOneForUser",
+            "getByIdAndOrganizationId",
+            "Folder.find_by_uuid_and_owner",
+        ] {
+            assert!(q(c), "{c}");
+        }
+        for c in [
+            "Cipher::find_by_uuid",
+            "User.find_by_uuid",
+            "Note.findOneAndUpdate",
+            "Note.findById",
+            // A write that names a scope is not a lookup.
+            "Membership.create_for_user",
+            "users.forUser",
+        ] {
+            assert!(!q(c), "{c}");
+        }
     }
 }

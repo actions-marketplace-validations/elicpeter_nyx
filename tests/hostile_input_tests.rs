@@ -14,7 +14,7 @@
 //! so they are safe for the default test job.  Keep file sizes modest so
 //! CI runners with limited RAM/disk are not penalised.
 
-use nyx_scanner::ast::run_rules_on_bytes;
+use nyx_scanner::ast::{extract_summaries_from_bytes, run_rules_on_bytes};
 use nyx_scanner::utils::config::{AnalysisMode, Config};
 use std::path::Path;
 use std::thread;
@@ -319,6 +319,79 @@ fn deeply_nested_parens_do_not_stack_overflow() {
     });
 }
 
+/// A chain of PHP error-suppression operators (`@@@..$x`) nests one
+/// `error_suppression_expression` per `@`.  The call-node search once
+/// visited each level along two paths, so the work doubled about every
+/// 1.4 levels and 100 operators never finished (found by the
+/// `cross_file_taint` fuzz target).
+#[test]
+fn nested_php_error_suppression_is_linear() {
+    run_on_prod_stack(|| {
+        let mut s = String::from("<?php\n$");
+        s.push_str(&"@".repeat(100));
+        s.push_str("data = $_POST['data'];\necho $obj;\n");
+
+        let path = Path::new("nested_suppress.php");
+        let cfg = hostile_cfg();
+        let _ = with_time_budget(Duration::from_secs(10), "nested @ parse", || {
+            run_rules_on_bytes(s.as_bytes(), path, &cfg, None, None)
+                .expect("nested error suppression should parse")
+        });
+    });
+}
+
+/// PHP unary operators, parentheses and `@` wrap a call without hiding it,
+/// so the CFG builder searches through them for the call.  A chain of them
+/// used to be searched once as a child and again as a grandchild at every
+/// level, which doubles the work per pair of levels: the fuzzer found a
+/// 430-byte `~~~...~j` input that ran for minutes.  The search must stay
+/// linear in the nesting depth.
+#[test]
+fn deeply_nested_php_unary_wrappers_stay_linear() {
+    run_on_prod_stack(|| {
+        const DEPTH: usize = 200;
+        let cfg = hostile_cfg();
+        for (label, open, close) in [("tilde", "~", ""), ("parens", "(", ")"), ("at", "@", "")] {
+            let mut s = String::from("<?php\n$data = ");
+            for _ in 0..DEPTH {
+                s.push_str(open);
+            }
+            s.push_str("$j");
+            for _ in 0..DEPTH {
+                s.push_str(close);
+            }
+            s.push_str(";\n");
+
+            let path = Path::new("deep_unary.php");
+            let _ = with_time_budget(Duration::from_secs(10), label, || {
+                run_rules_on_bytes(s.as_bytes(), path, &cfg, None, None)
+                    .expect("deeply nested PHP wrappers should parse")
+            });
+        }
+
+        // Inputs the fuzzers timed out on (PHP selector byte stripped), each
+        // run through both pass-1 summary extraction (`extract_summaries`
+        // target) and the full per-file pass (`scan_bytes` target).
+        let fuzz_inputs: [(&str, &[u8]); 2] = [
+            (
+                "scan_bytes input",
+                include_bytes!("fixtures/hostile/php_unary_chain_timeout.php"),
+            ),
+            (
+                "extract_summaries input",
+                include_bytes!("fixtures/hostile/php_unary_chain_timeout_summaries.php"),
+            ),
+        ];
+        let path = Path::new("fuzz_input.php");
+        for (label, bytes) in fuzz_inputs {
+            let _ = with_time_budget(Duration::from_secs(10), label, || {
+                let _ = extract_summaries_from_bytes(bytes, path, &cfg);
+                run_rules_on_bytes(bytes, path, &cfg, None, None)
+            });
+        }
+    });
+}
+
 /// Deeply-nested `if` statements are the classical stress case for the CFG
 /// builder.  Each `if` frame in `build_sub` is ~10 KiB on debug builds, so
 /// 100 levels fits comfortably inside the production 8 MiB stack with room
@@ -372,6 +445,35 @@ fn many_small_functions_do_not_explode() {
     let _ = with_time_budget(Duration::from_secs(30), "many-funcs scan", || {
         run_rules_on_bytes(s.as_bytes(), path, &cfg, None, None)
             .expect("many-functions file should scan")
+    });
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Bundled JS (webpack/UMD runtimes) wraps every module function in one
+/// IIFE, so the wrapper call carries every identifier and field read of the
+/// nested code as uses, over an entry block with as many phantom params.
+/// Field-aware sink suppression on that call used to rescan all uses and the
+/// entry block once per tainted result entry, which grew about cubically
+/// with the bundle and kept a 1.6 MB CKEditor build from finishing.
+#[test]
+fn bundled_iife_field_reads_scan_in_bounded_time() {
+    run_on_prod_stack(|| {
+        let mut s = String::from("function W(e, n) {\n  (function () {\n    eval(n);\n");
+        for i in 0..400 {
+            s.push_str(&format!("    function f{i}(t) {{ return [t"));
+            for j in 0..10 {
+                s.push_str(&format!(", e.p{i}_{j}, n"));
+            }
+            s.push_str("]; }\n");
+        }
+        s.push_str("  })();\n}\n");
+
+        let path = Path::new("bundle_iife.js");
+        let cfg = hostile_cfg();
+        let _ = with_time_budget(Duration::from_secs(60), "bundled IIFE scan", || {
+            run_rules_on_bytes(s.as_bytes(), path, &cfg, None, None)
+                .expect("bundled IIFE file should scan")
+        });
     });
 }
 
@@ -537,5 +639,92 @@ fn mutual_symlink_loop_does_not_hang() {
 
     let _diags = with_time_budget(Duration::from_secs(10), "mutual symlink loop", || {
         scan_no_index(root, &cfg).expect("scan must terminate on mutual symlink cycle")
+    });
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// `ClassLoader` locals assigned from themselves or from each other (a
+/// save/restore of the context loader) once sent the Java reflection
+/// pattern layer's ambient-loader check into unbounded recursion, which
+/// aborted the whole scan.  The scan must finish and, since such a loader
+/// is not proven ambient, keep the `method_invoke` alert.
+#[test]
+fn java_cyclic_class_loader_locals_do_not_stack_overflow() {
+    const CASES: &[(&str, &str)] = &[
+        (
+            "PluginInit.java",
+            r#"import java.lang.reflect.Method;
+
+public class PluginInit {
+    public void init() throws Exception {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        if (cl == null) {
+            cl = getClass().getClassLoader();
+        }
+        cl = cl;
+        Class<?> k = Class.forName("com.example.Plugin", true, cl);
+        Method m = k.getMethod("start");
+        m.invoke(this);
+    }
+}
+"#,
+        ),
+        (
+            "ContextSwap.java",
+            r#"import java.lang.reflect.Method;
+
+public class ContextSwap {
+    public void run() throws Exception {
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        ClassLoader current = previous;
+        try {
+            Class<?> k = Class.forName("com.example.Hook", true, current);
+            k.getMethod("fire").invoke(this);
+        } finally {
+            previous = current;
+            current = previous;
+        }
+    }
+}
+"#,
+        ),
+        (
+            "Loader.java",
+            r#"import java.lang.reflect.Method;
+
+public class Loader {
+    public Object load(ClassLoader override) throws Exception {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        ClassLoader saved = cl;
+        try {
+            if (override != null) {
+                cl = getClass().getClassLoader();
+            }
+            Class<?> k = cl.loadClass("com.example.Init");
+            Method m = k.getMethod("setup");
+            return m.invoke(this);
+        } finally {
+            cl = saved;
+        }
+    }
+}
+"#,
+        ),
+    ];
+    run_on_prod_stack(|| {
+        let cfg = hostile_cfg();
+        for (name, src) in CASES {
+            let diags = with_time_budget(Duration::from_secs(10), name, || {
+                run_rules_on_bytes(src.as_bytes(), Path::new(name), &cfg, None, None)
+                    .expect("cyclic loader locals should scan")
+            });
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.id == "java.reflection.method_invoke"),
+                "{name}: method_invoke alert missing: {:?}",
+                diags.iter().map(|d| &d.id).collect::<Vec<_>>()
+            );
+        }
     });
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 fn state_fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("state")
@@ -179,6 +179,209 @@ fn c_struct_field_nonescaping_local_leaks_but_escaping_stays_suppressed() {
             "escaping container `{esc}` must stay suppressed.\n  Got: {leak_msgs:?}"
         );
     }
+}
+
+#[test]
+fn c_pointer_bump_keeps_resource_open() {
+    // `cursor += 1` reads and writes `cursor`.  The read must not count as
+    // handing the allocation to another owner, or the leak disappears.
+    let leak_msgs: Vec<String> = state_diags_for("c_pointer_bump_leak.c")
+        .into_iter()
+        .filter(|d| d.id == "state-resource-leak")
+        .map(|d| d.message.clone().unwrap_or_default())
+        .collect();
+    assert!(
+        leak_msgs.iter().any(|m| m.contains("cursor")),
+        "bumped pointer `cursor` is never freed and must still leak.\n  Got: {leak_msgs:?}"
+    );
+}
+
+#[test]
+fn c_list_walk_cursor_does_not_leak() {
+    // `cur = cur->next` is a plain reassignment of the walker; the list
+    // itself is returned, so no leak is reported.
+    assert_no_state_findings("c_list_walk_no_leak.c");
+}
+
+// ── release in an if condition, alias shapes, stores through a call ─────────
+
+fn diags_with_prefix(filename: &str, prefix: &str) -> Vec<&'static Diag> {
+    scan_all_fixtures()
+        .iter()
+        .filter(|d| d.path.contains(filename) && d.id.starts_with(prefix))
+        .collect()
+}
+
+#[test]
+fn c_release_in_if_condition_is_a_release() {
+    // `if (fclose(f))` runs before either branch, so the handle is released
+    // whichever way the branch goes, and the cleanup label that closes it
+    // again only runs after `f = NULL`.
+    let file = "c_release_in_condition_clean.c";
+    assert_no_state_findings(file);
+    assert!(diags_with_prefix(file, "cfg-resource-leak").is_empty());
+}
+
+#[test]
+fn c_release_behind_short_circuit_still_leaks() {
+    let file = "c_release_in_condition_leak.c";
+    let lines: Vec<usize> = state_diags_for(file).iter().map(|d| d.line).collect();
+    assert!(
+        lines.contains(&6),
+        "`ok && fclose(f)` does not always release; got lines {lines:?}"
+    );
+    assert!(
+        lines.contains(&14),
+        "a handle never closed still leaks; got lines {lines:?}"
+    );
+}
+
+#[test]
+fn c_predicate_named_like_a_release_is_not_a_close() {
+    let file = "c_predicate_in_condition.c";
+    let lines: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![39],
+        "only the fclose after a real fclose condition is a double close"
+    );
+}
+
+#[test]
+fn c_handle_stored_in_an_aggregate_initializer_is_owned_by_it() {
+    let file = "c_aggregate_owns_handle.c";
+    let lines: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![22], "only the plain leak is reported");
+}
+
+#[test]
+fn js_foreach_callback_discards_the_handle_it_opens() {
+    let file = "js_foreach_discarded_handle.js";
+    let lines: Vec<usize> = diags_with_prefix(file, "cfg-resource-leak")
+        .iter()
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.contains(&4),
+        "forEach drops the descriptor; got {lines:?}"
+    );
+    assert!(
+        !lines.contains(&8),
+        "returned thunk hands it over; got {lines:?}"
+    );
+}
+
+#[test]
+fn c_subobject_aggregate_and_conditional_reads_do_not_move_the_handle() {
+    let file = "c_alias_subobject_clean.c";
+    assert_no_state_findings(file);
+}
+
+#[test]
+fn c_offset_and_subobject_aliases_stand_for_the_handle() {
+    // Returning, releasing or storing `s = sh + n` / `b = &it->base` hands
+    // the handle on; a chained field store and a same-file free wrapper do too.
+    assert_no_state_findings("c_alias_returned_clean.c");
+    assert_has("c_alias_offset_leak.c", "state-resource-leak");
+}
+
+#[test]
+fn c_alias_leak_is_reported_at_the_allocation() {
+    // `q = p` really moves the handle; the leak belongs on the malloc line,
+    // not on the function exit.
+    let lines: Vec<usize> = state_diags_for("c_alias_leak_location.c")
+        .iter()
+        .filter(|d| d.id == "state-resource-leak")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![4], "leak must be anchored at the malloc");
+}
+
+#[test]
+fn c_store_through_call_result_hands_the_handle_off() {
+    let file = "c_store_through_call_clean.c";
+    assert_no_state_findings(file);
+    assert_has("c_store_through_call_leak.c", "state-resource-leak");
+}
+
+#[test]
+fn js_stream_handoffs_are_not_leaks() {
+    // pipeline() takes its stream arguments, a store on a
+    // parameter object belongs to the caller, an expression-bodied arrow
+    // returns its stream, and a stream inside an object handed to a call is
+    // owned by that call.
+    let file = "js_stream_handoff_clean.js";
+    assert_no_state_findings(file);
+    assert!(
+        diags_with_prefix(file, "cfg-resource-leak").is_empty(),
+        "cfg twin must agree"
+    );
+}
+
+#[test]
+fn js_stream_leaks_without_handoff_still_fire() {
+    let file = "js_stream_handoff_leak.js";
+    assert_message_contains(file, "state-resource-leak", "`out`");
+    assert_message_contains(file, "state-resource-leak", "`this.fd`");
+}
+
+// ── return inside try, release in finally / ensure ─────────────────────────
+//
+// `return` ends a path in the CFG, so a finally clause used to be skipped on
+// the return path: a resource closed there read as never closed, and a clause
+// every path returned through was unreachable.  The clause now runs on the
+// return path.
+
+#[test]
+fn return_in_try_with_close_in_finally_is_not_a_leak() {
+    for file in [
+        "java_return_in_try_finally_close.java",
+        "python_return_in_try_finally_close.py",
+        "js_return_in_try_finally_close.js",
+        "ruby_return_in_ensure_close.rb",
+        "php_return_in_try_finally_close.php",
+    ] {
+        assert_no_state_findings(file);
+    }
+}
+
+#[test]
+fn return_in_try_without_close_in_finally_still_leaks() {
+    for file in [
+        "java_return_in_try_finally_no_close.java",
+        "python_return_in_try_finally_no_close.py",
+        "js_return_in_try_finally_no_close.js",
+        "ruby_return_in_ensure_no_close.rb",
+    ] {
+        assert!(
+            has_rule_prefix(file, "state-resource-leak"),
+            "{file}: the finally clause does not close the resource, so the leak must remain.\n  Got: {:?}",
+            state_ids_for(file)
+        );
+    }
+}
+
+#[test]
+fn return_in_try_with_conditional_close_in_finally_may_leak() {
+    assert_has(
+        "java_return_in_try_finally_conditional_close.java",
+        "state-resource-leak-possible",
+    );
+}
+
+#[test]
+fn returned_resource_through_finally_keeps_ownership_transfer() {
+    // The synthetic tail of the finally copy carries the returned names, so
+    // the factory pattern still reads as ownership handed to the caller.
+    assert_no_state_findings("java_return_resource_through_finally.java");
 }
 
 #[test]
@@ -630,6 +833,21 @@ fn auth_negated_condition_does_not_elevate() {
     // if (!is_authenticated) { exec(...) }, negated condition.
     // True branch is the unauthenticated path; auth must NOT be elevated.
     assert_has("auth_negated_condition.js", "state-unauthed-access");
+}
+
+#[test]
+fn auth_passport_is_authenticated_guard_elevates() {
+    // Passport's `req.isAuthenticated()` in a negated early-return condition.
+    assert_absent("auth_passport_isauthenticated.js", "state-unauthed-access");
+}
+
+#[test]
+fn auth_passport_redirect_without_return_still_fires() {
+    // The rejecting branch falls through to the sink, so auth stays low.
+    assert_has(
+        "auth_passport_redirect_falls_through.js",
+        "state-unauthed-access",
+    );
 }
 
 #[test]
@@ -1313,4 +1531,1018 @@ fn auth_decorator_cpp_authenticated() {
         "auth_decorator_cpp_authenticated.cpp",
         "state-unauthed-access",
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Null / failure guards and returned handles
+// ═══════════════════════════════════════════════════════════════════════
+
+/// Every leak finding (state or structural cfg twin) for a fixture.
+fn leak_ids_for(filename: &str) -> Vec<String> {
+    scan_all_fixtures()
+        .iter()
+        .filter(|d| d.path.contains(filename) && d.id.contains("resource-leak"))
+        .map(|d| format!("{}:{}", d.id, d.line))
+        .collect()
+}
+
+fn assert_no_leaks(filename: &str) {
+    let found = leak_ids_for(filename);
+    assert!(
+        found.is_empty(),
+        "Expected no resource-leak findings (state or cfg) in {filename}.\n  Got: {found:?}"
+    );
+}
+
+#[test]
+fn null_guard_early_return_clean() {
+    assert_no_leaks("null_guard_early_return_clean.c");
+}
+
+#[test]
+fn null_guard_fd_sentinel_clean() {
+    assert_no_leaks("null_guard_fd_sentinel_clean.c");
+}
+
+#[test]
+fn null_guard_factory_clean() {
+    assert_no_leaks("null_guard_factory_clean.c");
+}
+
+#[test]
+fn null_guard_later_return_still_leaks() {
+    assert_has(
+        "null_guard_later_return_leaks.c",
+        "state-resource-leak-possible",
+    );
+}
+
+#[test]
+fn cpp_nullptr_guard_clean() {
+    assert_no_leaks("cpp_nullptr_guard_clean.cpp");
+}
+
+#[test]
+fn python_none_guard_clean() {
+    assert_no_leaks("python_none_guard_clean.py");
+}
+
+#[test]
+fn php_fopen_false_guard_clean() {
+    assert_no_leaks("php_fopen_false_guard_clean.php");
+}
+
+#[test]
+fn js_fd_null_guard_clean() {
+    assert_no_leaks("js_fd_null_guard_clean.js");
+}
+
+#[test]
+fn java_finally_null_guard_clean() {
+    assert_no_leaks("java_finally_null_guard_clean.java");
+}
+
+#[test]
+fn go_err_guard_clean() {
+    assert_no_leaks("go_err_guard_clean.go");
+}
+
+#[test]
+fn go_err_reassigned_still_leaks() {
+    // Recall guard: only the acquire's own error proves the handle absent.
+    assert_has("go_err_reassigned_leak.go", "state-resource-leak-possible");
+}
+
+#[test]
+fn return_of_read_result_leaks_handle() {
+    let leaks: Vec<_> = state_diags_for("return_read_leak.py")
+        .into_iter()
+        .filter(|d| d.id == "state-resource-leak")
+        .collect();
+    assert_eq!(
+        leaks.len(),
+        2,
+        "both `return f.read()` and `return len(f.readlines())` leak f.\n  Got: {:?}",
+        leak_ids_for("return_read_leak.py")
+    );
+}
+
+#[test]
+fn go_return_readall_leaks_handle() {
+    assert_has("go_return_readall_leak.go", "state-resource-leak");
+}
+
+#[test]
+fn factory_returns_handle_clean() {
+    assert_no_leaks("factory_returns_handle_clean.py");
+}
+
+#[test]
+fn java_factory_returns_handle_clean() {
+    assert_no_leaks("java_factory_returns_handle_clean.java");
+}
+
+#[test]
+fn ruby_implicit_return_clean() {
+    assert_no_leaks("ruby_implicit_return_clean.rb");
+}
+
+#[test]
+fn ruby_tail_read_still_leaks() {
+    assert_has("ruby_tail_read_leak.rb", "state-resource-leak");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Acquire matching at identifier boundaries
+// ═══════════════════════════════════════════════════════════════════════
+
+fn leak_lines(filename: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = state_diags_for(filename)
+        .into_iter()
+        .filter(|d| d.id == "state-resource-leak")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn python_suffix_callees_are_not_acquires() {
+    // pipe_leak (os.popen) and real_leak (open) only.
+    assert_eq!(
+        leak_lines("python_non_acquire_suffix_callees.py"),
+        vec![41, 46],
+        "Got: {:?}",
+        leak_ids_for("python_non_acquire_suffix_callees.py")
+    );
+}
+
+#[test]
+fn ruby_suffix_callees_are_not_acquires() {
+    assert_eq!(
+        leak_lines("ruby_non_acquire_suffix_callees.rb"),
+        vec![15],
+        "Got: {:?}",
+        leak_ids_for("ruby_non_acquire_suffix_callees.rb")
+    );
+}
+
+#[test]
+fn java_suffix_callees_are_not_acquires() {
+    assert_eq!(
+        leak_lines("java_non_acquire_suffix_callees.java"),
+        vec![13],
+        "Got: {:?}",
+        leak_ids_for("java_non_acquire_suffix_callees.java")
+    );
+}
+
+#[test]
+fn c_prefixed_allocators_still_acquire() {
+    assert_eq!(
+        leak_lines("c_wrapper_allocator_leak.c"),
+        vec![9, 14],
+        "Got: {:?}",
+        leak_ids_for("c_wrapper_allocator_leak.c")
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Handles stored outside the body
+// ═══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn c_outparam_store_clean() {
+    assert_no_leaks("c_outparam_store_clean.c");
+}
+
+#[test]
+fn c_global_store_clean() {
+    assert_no_leaks("c_global_store_clean.c");
+}
+
+#[test]
+fn c_late_init_local_still_leaks() {
+    // Recall guard for the local-declaration scan: `FILE *f; f = fopen(..)`.
+    assert_has("c_late_init_local_leak.c", "state-resource-leak");
+}
+
+#[test]
+fn go_package_var_init_clean() {
+    assert_no_leaks("go_package_var_init_clean.go");
+}
+
+#[test]
+fn java_field_store_clean() {
+    assert_no_leaks("java_field_store_clean.java");
+}
+
+#[test]
+fn java_local_declared_late_still_leaks() {
+    assert_has("java_local_declared_late_leak.java", "state-resource-leak");
+}
+
+#[test]
+fn cpp_member_store_clean() {
+    assert_no_leaks("cpp_member_store_clean.cpp");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Ownership handed to wrappers, smart pointers and containers
+// ═══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn java_wrapper_stream_closed() {
+    assert_no_leaks("java_wrapper_stream_closed.java");
+}
+
+#[test]
+fn java_wrapper_stream_leak_still_fires() {
+    assert_has_prefix("java_wrapper_stream_leak.java", "state-resource-leak");
+}
+
+#[test]
+fn java_noncloseable_ctor_keeps_inner_stream() {
+    // `new InputSource(in)` does not own `in`; closing `in` is the release.
+    assert_no_leaks("java_noncloseable_ctor_inner_closed.java");
+}
+
+#[test]
+fn cpp_smart_ptr_adopts_raw() {
+    assert_no_leaks("cpp_smart_ptr_adopts_raw.cpp");
+}
+
+#[test]
+fn java_container_add_escape() {
+    assert_no_leaks("java_container_add_escape.java");
+}
+
+#[test]
+fn cpp_vector_push_back_escape() {
+    assert_no_leaks("cpp_vector_push_back_escape.cpp");
+}
+
+#[test]
+fn python_container_store_escape() {
+    assert_no_leaks("python_container_store_escape.py");
+}
+
+#[test]
+fn js_container_store_escape() {
+    assert_no_leaks("js_container_store_escape.js");
+}
+
+#[test]
+fn go_container_store_escape() {
+    assert_no_leaks("go_container_store_escape.go");
+}
+
+#[test]
+fn php_container_store_escape() {
+    assert_no_leaks("php_container_store_escape.php");
+}
+
+#[test]
+fn java_wrapper_over_managed_stream_clean() {
+    // try-with-resources already closes `out`; `sink` must not inherit it.
+    assert_no_leaks("java_wrapper_over_managed_stream.java");
+}
+
+#[test]
+fn python_attribute_read_does_not_alias_handle() {
+    let file = "python_attribute_read_keeps_handle.py";
+    assert_message_contains(file, "state-resource-leak", "`cursor`");
+    let on_desc = state_diags_for(file)
+        .iter()
+        .any(|d| d.message.as_deref().unwrap_or("").contains("`desc`"));
+    assert!(
+        !on_desc,
+        "`desc = cursor.description` is a read, not an alias: {:?}",
+        leak_ids_for(file)
+    );
+}
+
+#[test]
+fn go_lock_method_result_is_not_a_held_lock() {
+    assert_no_leaks("go_lock_method_returns_value.go");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Handles kept on the receiver object
+// ═══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn python_receiver_field_closed_by_sibling() {
+    assert_no_leaks("python_receiver_field_closed_clean.py");
+}
+
+#[test]
+fn python_receiver_field_never_closed_still_leaks() {
+    assert_has(
+        "python_receiver_field_never_closed.py",
+        "state-resource-leak",
+    );
+}
+
+#[test]
+fn php_receiver_field_closed_by_sibling() {
+    // `$this->conn = new mysqli(..)` used to define the bare `this`;
+    // close() releases the field.
+    assert_no_leaks("php_receiver_field_closed_clean.php");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Python DB-API cursors derived from a local connection
+// ═══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn python_cursor_from_local_connection_clean() {
+    assert_no_leaks("python_cursor_from_local_connection.py");
+}
+
+#[test]
+fn python_cursor_connection_leak_reports_connection() {
+    let file = "python_cursor_connection_leak.py";
+    assert_message_contains(file, "state-resource-leak", "`conn`");
+    let on_cursor = state_diags_for(file)
+        .iter()
+        .any(|d| d.message.as_deref().unwrap_or("").contains("`cur`"));
+    assert!(
+        !on_cursor,
+        "the connection leak is the root, not the cursor: {:?}",
+        leak_ids_for(file)
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Handle variables reset after release
+// ═══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn fd_reset_after_close_is_not_double_close() {
+    assert_no_state_findings("fd_reset_after_close_clean.c");
+}
+
+#[test]
+fn double_close_without_reset_still_fires() {
+    assert_has("double_close_without_reset.c", "state-double-close");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Use after close: only the handle itself counts as a use
+// ═══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn closed_handle_name_in_args_is_not_a_use() {
+    for file in [
+        "uac_handle_name_args.py",
+        "uac_handle_name_args.go",
+        "uac_handle_name_args.rb",
+        "uac_handle_name_args.java",
+        "uac_handle_name_args.js",
+    ] {
+        assert_absent(file, "state-use-after-close");
+    }
+}
+
+#[test]
+fn closed_handle_read_by_nested_call_fires() {
+    assert_has("uac_nested_use_arg.py", "state-use-after-close");
+}
+
+#[test]
+fn closed_handle_passed_whole_fires() {
+    assert_has("uac_whole_handle_arg.go", "state-use-after-close");
+}
+
+#[test]
+fn freed_pointer_field_read_fires() {
+    assert_has("uac_freed_field_read.c", "state-use-after-close");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Resource-method proxies: only methods that open / close their receiver
+// ═══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn local_handle_function_is_not_a_receiver_proxy() {
+    for file in [
+        "proxy_local_handle_same_name.go",
+        "proxy_sibling_buffer_write.go",
+        "proxy_static_local_stream.java",
+    ] {
+        assert_absent(file, "state-use-after-close");
+        assert_absent(file, "state-double-close");
+    }
+}
+
+#[test]
+fn receiver_field_proxy_leak_still_fires() {
+    assert_message_contains("proxy_receiver_field_leak.py", "state-resource-leak", "`s`");
+    assert_message_contains(
+        "proxy_receiver_field_leak.java",
+        "state-resource-leak",
+        "`h`",
+    );
+}
+
+#[test]
+fn receiver_field_proxy_released_by_sibling_method() {
+    assert_no_leaks("proxy_receiver_field_balanced.py");
+}
+
+#[test]
+fn c_release_wrapper_only_releases_an_exact_argument() {
+    // `fd = settle(fd, ..)` rebinds the variable, `free(*out)` frees what the
+    // parameter points at, a pointer cast keeps the argument whole, and a
+    // cast alias is released through either name.
+    assert_no_state_findings("c_wrapper_release_exact_arg_clean.c");
+    assert_has("c_wrapper_release_cast_double_free.c", "state-double-close");
+}
+
+#[test]
+fn c_preproc_group_contents_raise_no_reliability_findings() {
+    // The group's arms are lowered for taint; which one is compiled is
+    // unknown, so resource and structural rules stay silent inside it.
+    let hits: Vec<&str> = scan_all_fixtures()
+        .iter()
+        .filter(|d| d.path.contains("c_preproc_group_silences_reliability.c"))
+        .filter(|d| {
+            d.id.starts_with("state-resource")
+                || d.id.starts_with("cfg-resource")
+                || d.id.starts_with("cfg-unreachable")
+                || d.id == "cfg-error-fallthrough"
+        })
+        .map(|d| d.id.as_str())
+        .collect();
+    assert!(hits.is_empty(), "unexpected findings: {hits:?}");
+}
+
+#[test]
+fn c_preproc_group_wrapping_a_whole_function_keeps_double_close() {
+    // `#ifdef`, `#if defined() && ..`, `#else` and nested guards around a
+    // whole function leave its paths intact.
+    let mut lines: Vec<usize> = state_diags_for("c_preproc_wrapped_double_free.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![11, 22, 33, 43], "double-close lines");
+    assert_has(
+        "c_preproc_wrapped_use_after_close.c",
+        "state-use-after-close",
+    );
+}
+
+#[test]
+fn c_preproc_constant_group_silences_only_the_arm_never_compiled() {
+    // `#if 0` and the alternatives of `#if 1` are dead code; the `#else` of
+    // `#if 0` and the arm of `#if 1` are compiled in every build.
+    let mut lines: Vec<usize> = state_diags_for("c_preproc_constant_group.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![17, 26], "double-close lines");
+}
+
+#[test]
+fn c_out_param_rebind_and_sizeof_are_no_use_of_freed_memory() {
+    // `asprintf(&msg, ..)` stores a new value into `msg`, and `sizeof(*p)`
+    // reads nothing; `memcpy(dst, p, sizeof(*p))` reads the freed block.
+    assert_absent("c_out_param_rebind_clean.c", "state-use-after-close");
+    assert_absent("c_out_param_rebind_clean.c", "state-double-close");
+    let lines: Vec<usize> = state_diags_for("c_read_freed_beside_sizeof.c")
+        .iter()
+        .filter(|d| d.id == "state-use-after-close")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![15], "use-after-close lines");
+}
+
+#[test]
+fn c_use_after_free_counts_reads_hand_offs_and_returns() {
+    // A read or write through a freed pointer (`*n`, `v[2]`, `it->id`,
+    // `buf[i] = ..`, also in a short-circuit operand or a switch case), the
+    // pointer handed to a call whole or as an element address, and its
+    // return all use freed memory, in C and C++ and inside a function a
+    // feature guard wraps.  A read after a hand-off is not reported again,
+    // but a hand-off repeated by a loop still is.  A hand-off to a function
+    // this file defines counts when some definition of it reads the
+    // parameter, in any build.
+    for (file, want) in [
+        ("c_use_after_free_read.c", vec![20, 29, 39]),
+        ("c_use_after_free_escape.c", vec![21, 30, 40]),
+        ("cpp_use_after_delete.cpp", vec![16, 23, 31]),
+        ("c_use_after_free_store.c", vec![21, 31, 42, 54, 66]),
+        ("c_use_after_free_local_helper.c", vec![46, 55, 64, 73]),
+    ] {
+        let mut lines: Vec<usize> = state_diags_for(file)
+            .iter()
+            .filter(|d| d.id == "state-use-after-close")
+            .map(|d| d.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, want, "use-after-close lines in {file}");
+    }
+}
+
+#[test]
+fn c_freed_pointer_rebound_nulled_or_unread_is_no_use_after_free() {
+    // A new value from a call or another pointer (also on a loop's back
+    // edge or on the only path that reads it), `NULL`, a store through `&p`
+    // or a by-reference lambda capture, a free-and-null macro, a release on
+    // another branch or inside a callee that frees on some paths only, a
+    // shadowing local, operands of `sizeof` / `alignof` / `offsetof` and
+    // `&p->f`, and a hand-off to a function this file defines that never
+    // evaluates the parameter or only tests it leave no read of freed memory.
+    for file in [
+        "c_use_after_free_rebound_clean.c",
+        "c_use_after_free_scoped_clean.c",
+        "cpp_use_after_delete_clean.cpp",
+        "cpp_use_after_delete_captured_clean.cpp",
+        "c_use_after_free_local_helper_clean.c",
+    ] {
+        assert_absent(file, "state-use-after-close");
+        assert_absent(file, "state-double-close");
+    }
+}
+
+#[test]
+fn c_preproc_group_inside_a_body_or_alternative_definition_stays_silent() {
+    // A group inside the body chooses between closes, and alternative
+    // definitions of one function share a name.
+    assert_absent("c_preproc_body_group_clean.c", "state-double-close");
+    assert_absent("c_preproc_body_group_clean.c", "state-use-after-close");
+}
+
+#[test]
+fn c_member_free_then_owner_free_is_one_release_each() {
+    // `free(c->hash); free(c);` and two different members are not a second
+    // release of `c`; the same member freed twice is.
+    assert_absent(
+        "c_preproc_wrapped_member_free_clean.c",
+        "state-double-close",
+    );
+    assert_absent(
+        "c_preproc_wrapped_member_free_clean.c",
+        "state-use-after-close",
+    );
+    let lines: Vec<usize> = state_diags_for("c_preproc_wrapped_member_double_free.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![14], "double-close lines");
+}
+
+#[cfg(not(feature = "dynamic"))]
+// ── Cursor aliases, realloc hand-off, non-owning lock objects ──────────────
+#[test]
+fn c_cursor_alias_is_released_through_the_original_name() {
+    // `pos = out` walks the buffer; `free(out)` / `return out` still release
+    // or hand off the one block.  A realloc takes the old block on success
+    // and the failure branch frees it; jemalloc `sdallocx` is a free.
+    assert_no_leaks("c_alias_cursor_release_clean.c");
+    assert_no_state_findings("c_alias_cursor_release_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_cursor_alias_and_failed_realloc_still_leak() {
+    let lines: Vec<usize> = state_diags_for("c_alias_cursor_leak.c")
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.contains(&5),
+        "a cursor over a never-freed buffer leaks; got lines {lines:?}"
+    );
+    assert!(
+        lines.contains(&18),
+        "a failed realloc leaves the old block unfreed; got lines {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ruby_block_form_open_inside_an_argument_is_closed_by_the_block() {
+    assert!(leak_ids_for("rb_block_open_in_argument_clean.rb").is_empty());
+    let lines: Vec<usize> = diags_with_prefix("rb_open_in_argument_leak.rb", "cfg-resource-leak")
+        .iter()
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.contains(&3) && lines.contains(&7),
+        "an open without a block inside an argument still leaks; got {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn python_lock_object_is_not_a_held_resource() {
+    assert_no_state_findings("py_lock_object_clean.py");
+    assert!(
+        !diags_with_prefix("py_lock_held_leak.py", "cfg-lock-not-released").is_empty(),
+        "an acquired lock that is never released is still reported"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_alias_root_rebound_to_a_new_resource_still_leaks() {
+    // `in = fp; ... in = fopen(..)`: `fclose(fp)` releases the first stream,
+    // not the one `in` holds now.  The same for buffers and descriptors.
+    let lines: Vec<usize> = state_diags_for("c_alias_root_rebound_leak.c")
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .map(|d| d.line)
+        .collect();
+    // `load_config` closes `in` (the first stream, through `fp`) on its
+    // error return, so the report there is the path-sensitive one, anchored
+    // at the first acquisition after the join.
+    assert!(
+        lines.contains(&12) || lines.contains(&21),
+        "the override stream is never closed; got lines {lines:?}"
+    );
+    for want in [44, 70, 89, 107] {
+        assert!(
+            lines.contains(&want),
+            "the resource bound at line {want} is never released; got lines {lines:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_alias_root_rebound_with_both_released_is_clean() {
+    assert_no_leaks("c_alias_root_rebound_clean.c");
+    assert_no_state_findings("c_alias_root_rebound_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_freed_name_rebound_from_itself_is_still_reported() {
+    // `free(p); p = f(p); free(p);` reads the freed block at the rebinding
+    // call; the name keeps its released state.
+    let lines: Vec<usize> = state_diags_for("c_free_then_rebind_self.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close" || d.id == "state-use-after-close")
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.iter().any(|l| (12..=14).contains(l)),
+        "free(p); p = normalize(p); free(p) is reported; got lines {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| (24..=27).contains(l)),
+        "free(name); name = strdup(name) is reported; got lines {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_freed_name_rebound_from_another_value_is_clean() {
+    assert_no_state_findings("c_free_then_rebind_other_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_realloc_wrapper_to_zero_is_not_a_release() {
+    // Only the C library `realloc` frees on size 0; a project wrapper may
+    // return a fresh block.
+    assert!(
+        !leak_ids_for("c_realloc_zero_wrapper_leak.c").is_empty(),
+        "p = xrealloc(p, 0) still leaks"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_realloc_to_zero_result_is_still_an_acquire() {
+    // `realloc(p, 0)` frees `p` but may return a fresh minimum-size block
+    // (jemalloc's default, macOS, the BSDs).  A dropped or unreleased result
+    // leaks; `p = realloc(p, 0); free(p);` stays clean (see
+    // c_free_then_rebind_other_clean.c).
+    let lines: Vec<usize> = scan_all_fixtures()
+        .iter()
+        .filter(|d| {
+            d.path.contains("c_realloc_zero_result_leak.c") && d.id.contains("resource-leak")
+        })
+        .map(|d| d.line)
+        .collect();
+    for (what, range) in [
+        ("realloc(p, 0) with the result dropped", 12..=14),
+        ("r = realloc(buf, 0) never freed", 21..=24),
+        ("ptr = realloc(ptr, 0) never freed", 32..=33),
+    ] {
+        assert!(
+            lines.iter().any(|l| range.contains(l)),
+            "{what} leaks; got lines {lines:?}"
+        );
+    }
+    // `shrink_in_place` rebinds `ptr`, so its state leak may name the first
+    // acquire line; the two other functions keep distinct names.
+    assert!(
+        !lines.iter().any(|l| [8, 18].contains(l)),
+        "the block realloc(p, 0) frees is released; got lines {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ruby_blockless_open_beside_a_block_open_still_leaks() {
+    let lines: Vec<usize> =
+        diags_with_prefix("rb_open_two_args_one_block_leak.rb", "cfg-resource-leak")
+            .iter()
+            .map(|d| d.line)
+            .collect();
+    assert!(
+        lines.contains(&3),
+        "File.open(dst, 'w') has no block and leaks; got {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_store_through_alias_root_keeps_the_handle() {
+    assert_no_state_findings("c_alias_root_store_through_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_offset_alias_root_rebound_adds_no_double_close() {
+    let ids = state_ids_for("c_alias_offset_root_rebound_clean.c");
+    assert!(
+        !ids.iter().any(|i| i == "state-double-close"),
+        "freeing a member and then the node is one release each; got {ids:?}"
+    );
+}
+
+// ── Aliases across joins, unproven realloc success, walkers ────────────────
+
+#[cfg(not(feature = "dynamic"))]
+fn state_leak_lines(filename: &str) -> Vec<usize> {
+    state_diags_for(filename)
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .map(|d| d.line)
+        .collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_branch_allocation_joined_with_a_copy_still_leaks() {
+    // `data = raw` on one path and `data = malloc(n)` on the other: after the
+    // join `free(raw)` releases the raw buffer, not the copy.
+    let lines = state_leak_lines("c_alias_join_branch_alloc_leak.c");
+    for (name, from, to) in [
+        ("store_lower", 12, 34),
+        ("store_converted", 37, 58),
+        ("normalize", 62, 81),
+        ("run_config", 85, 103),
+    ] {
+        assert!(
+            lines.iter().any(|l| (from..=to).contains(l)),
+            "{name}: the branch-local resource is never released; got lines {lines:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_branch_allocation_released_when_not_the_original_is_clean() {
+    // `if (data != raw) free(data); free(raw);` releases both handles: on the
+    // edge where the names are equal they are one handle.
+    assert_no_leaks("c_alias_join_branch_alloc_clean.c");
+    assert_no_state_findings("c_alias_join_branch_alloc_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_realloc_failure_test_the_pass_cannot_read_adds_no_double_close() {
+    // The null test goes through a branch-hint macro or a flag; until the
+    // result is proven non-null, freeing the old block is not a second
+    // release.
+    let ids = state_ids_for("c_realloc_success_unproven_no_double_close.c");
+    assert!(
+        !ids.iter()
+            .any(|i| i == "state-double-close" || i == "state-use-after-close"),
+        "freeing the old block on the realloc failure path is its one release; got {ids:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_old_block_freed_after_a_proven_realloc_is_a_double_close() {
+    let lines: Vec<usize> = state_diags_for("c_realloc_old_block_freed_after_success.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.contains(&19),
+        "free(buf) after a non-null realloc result frees the block twice; got {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_list_walker_moving_on_adds_no_finding_and_keeps_the_leak() {
+    // `cur = head; ... cur = cur->next;` walks to other nodes: the copy entry
+    // ends there, `free(head)` is one release, and an array nobody frees is
+    // still reported.
+    assert_no_leaks("c_alias_list_walk_clean.c");
+    assert_no_state_findings("c_alias_list_walk_clean.c");
+    assert!(
+        !leak_ids_for("c_alias_list_walk_leak.c").is_empty(),
+        "the array is never freed"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ruby_block_open_beside_another_acquire_still_leaks() {
+    let lines: Vec<usize> = diags_with_prefix(
+        "rb_block_open_beside_other_acquire_leak.rb",
+        "cfg-resource-leak",
+    )
+    .iter()
+    .map(|d| d.line)
+    .collect();
+    for want in [4, 8, 12] {
+        assert!(
+            lines.contains(&want),
+            "the handle without a block at line {want} is never closed; got {lines:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn java_calls_before_protecting_try_leak_on_exception() {
+    let findings = state_diags_for("java_calls_before_protecting_try.java");
+    let leaks: Vec<_> = findings
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .collect();
+    for var in ["exposed", "nestedExposed"] {
+        assert!(
+            leaks.iter().any(|d| d.id == "state-resource-leak-possible"
+                && d.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(&format!("`{var}`")))),
+            "{var}: {leaks:?}"
+        );
+    }
+    assert_eq!(leaks.len(), 2, "{leaks:?}");
+}
+
+fn state_lines(file: &str, rule: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| d.id == rule)
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn c_callee_lifetime_summary_releases_and_reads_the_argument() {
+    // A callee that frees its parameter on every path, on some paths, through
+    // the address it is handed, further down a call chain or through
+    // recursion frees the caller's already freed pointer again; one that
+    // reads through the address reads freed memory.
+    let file = "c_lifetime_callee_release.c";
+    assert_eq!(
+        state_lines(file, "state-double-close"),
+        vec![46, 53, 60, 74, 81],
+        "double-close lines in {file}"
+    );
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        vec![67],
+        "use-after-close lines in {file}"
+    );
+    let may: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| {
+            d.id == "state-double-close"
+                && d.message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("may be closed twice")
+        })
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        may,
+        vec![53, 81],
+        "a release on some paths is a possible one"
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_clears_callees_that_never_touch_the_argument() {
+    // A callee that never evaluates the pointer, directly or through the
+    // address or a chain, a single release in a callee, and a callee that
+    // frees its own new value of the parameter.
+    assert_no_state_findings("c_lifetime_callee_release_clean.c");
+}
+
+#[test]
+fn c_callee_lifetime_summary_follows_arrays_and_structs() {
+    // `a[2] = p; f(a)` and `s.first = p; f(s)` after `free(p)` reach the
+    // freed pointer when `f` loads and frees that element.
+    let file = "c_lifetime_aggregate_release.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![30, 39]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_crosses_files() {
+    let file = "c_lifetime_cross_file_caller.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![11]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn c_call_through_a_proven_function_pointer_takes_the_callee_lifetime() {
+    // `drop(p)` with `drop` holding one known function behaves like the
+    // direct call: a release after `free(p)` is a double close, a function
+    // that ignores `p` neither reads nor releases it, and a release of the
+    // only allocation is no state leak.
+    let file = "c_lifetime_pointer_callee.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![21]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+    assert_eq!(state_ids_for(file), vec!["state-double-close".to_string()]);
+}
+
+#[test]
+fn cpp_callee_lifetime_summary_covers_namespaces_and_delete() {
+    let file = "cpp_lifetime_namespace_delete.cpp";
+    assert_eq!(state_lines(file, "state-double-close"), vec![18]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_requires_reaching_slots_and_definite_aliases() {
+    for file in [
+        "stored_too_late.c",
+        "sibling_field.c",
+        "conditional_owner.c",
+        "read_before_helper.c",
+        "replaced_field.c",
+        "conditional_field.c",
+        "sibling_index.c",
+        "replaced_index.c",
+    ] {
+        assert_absent(file, "state-double-close");
+        assert_absent(file, "state-use-after-close");
+    }
+    for file in [
+        "stored_before_call.c",
+        "selected_field.c",
+        "selected_index.c",
+    ] {
+        assert_has(file, "state-double-close");
+    }
+    assert_message_contains(
+        "possibly_freed_owner.c",
+        "state-double-close",
+        "may be closed twice",
+    );
+    for file in ["read_after_helper.c", "read_by_next_helper.c"] {
+        assert_has(file, "state-use-after-close");
+    }
+}
+
+#[test]
+fn cpp_callee_lifetime_summary_distinguishes_values_from_references() {
+    assert_has("value_read_after.cpp", "state-use-after-close");
+    assert_has("different_reset_target.cpp", "state-double-close");
+    for file in [
+        "reference_reset.cpp",
+        "same_reset_target.cpp",
+        "value_read_before.cpp",
+    ] {
+        assert_absent(file, "state-double-close");
+        assert_absent(file, "state-use-after-close");
+    }
 }

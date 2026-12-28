@@ -84,7 +84,7 @@ pub fn extract_findings(
     closure_released_var_names: Option<&std::collections::HashSet<String>>,
 ) -> Vec<StateFinding> {
     let mut findings = Vec::new();
-
+    #[cfg(feature = "dynamic")]
     // ── 1. Use-after-close from transfer events ──────────────────────────
     for event in &result.events {
         let info = &cfg[event.node];
@@ -113,6 +113,77 @@ pub fn extract_findings(
                     from_state: "closed",
                     to_state: "closed",
                 });
+            }
+            TransferEventKind::MayDoubleClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-double-close".into(),
+                    severity: Severity::Medium,
+                    span: info.ast.span,
+                    message: format!(
+                        "variable `{var_name}` may be closed twice: the callee releases it on some paths"
+                    ),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "possibly_closed",
+                    to_state: "closed",
+                });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let mut overwritten: Vec<((usize, usize), String)> = Vec::new();
+
+    #[cfg(not(feature = "dynamic"))]
+    // ── 1. Use-after-close from transfer events ──────────────────────────
+    for event in &result.events {
+        let info = &cfg[event.node];
+        let var_name = interner.resolve(event.var);
+        match event.kind {
+            TransferEventKind::UseAfterClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-use-after-close".into(),
+                    severity: Severity::High,
+                    span: info.ast.span,
+                    message: format!("variable `{var_name}` used after close"),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "closed",
+                    to_state: "used",
+                });
+            }
+            TransferEventKind::DoubleClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-double-close".into(),
+                    severity: Severity::Medium,
+                    span: info.ast.span,
+                    message: format!("variable `{var_name}` closed twice"),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "closed",
+                    to_state: "closed",
+                });
+            }
+            TransferEventKind::MayDoubleClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-double-close".into(),
+                    severity: Severity::Medium,
+                    span: info.ast.span,
+                    message: format!(
+                        "variable `{var_name}` may be closed twice: the callee releases it on some paths"
+                    ),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "possibly_closed",
+                    to_state: "closed",
+                });
+            }
+            TransferEventKind::OverwrittenOpen { acquired_at } => {
+                // Placed after the exit-time scan, which may already report
+                // this handle.
+                if !overwritten.iter().any(|(s, _)| *s == acquired_at) {
+                    overwritten.push((acquired_at, var_name.to_string()));
+                }
             }
         }
     }
@@ -225,7 +296,16 @@ pub fn extract_findings(
             } else {
                 None
             };
-            let acquire_node = find_acquire_node(cfg, sym, interner, scope);
+            // The node that acquired the handle, as recorded when it went
+            // OPEN; a name search is the fallback for states without one.
+            let recorded_span = state.acquire_spans.get(&sym).copied();
+            let acquire_node = recorded_span
+                .and_then(|sp| {
+                    cfg.node_references()
+                        .find(|(_, n)| n.kind == StmtKind::Call && n.ast.span == sp)
+                        .map(|(i, _)| i)
+                })
+                .or_else(|| find_acquire_node(cfg, sym, interner, scope));
 
             // At the file-level Exit, skip variables whose acquire site is
             // inside a function, those are already handled by the per-
@@ -295,12 +375,14 @@ pub fn extract_findings(
             // confirmed to be a locally-acquired `Connection` via its own
             // acquire node.  A statement on a long-lived / field / parameter
             // connection this body does not track is KEPT (it genuinely
-            // accumulates).  Java-only; twin of the suppression in
+            // accumulates).  Twin of the suppression in
             // `cfg_analysis::resources`.  Interior-node sibling of the
-            // `ResultSet` leaf suppression above.
-            if lang == Lang::Java
-                && let Some(acq) = acquire_node
-                && let Some(owner) = crate::cfg_analysis::rules::jdbc_statement_owning_connection(
+            // `ResultSet` leaf suppression above.  The same holds for a
+            // Python DB-API cursor opened on a connection this body acquired
+            // (`with sqlite3.connect(p) as conn: cur = conn.cursor()`).
+            if let Some(acq) = acquire_node
+                && let Some(owner) = crate::cfg_analysis::rules::derived_resource_owner(
+                    lang,
                     cfg[acq].call.callee.as_deref(),
                 )
             {
@@ -308,7 +390,8 @@ pub fn extract_findings(
                 if let Some(owner_sym) = interner.get_scoped(owner_scope, owner)
                     && let Some(owner_acq) =
                         find_acquire_node(cfg, owner_sym, interner, owner_scope)
-                    && crate::cfg_analysis::rules::is_jdbc_connection_acquire(
+                    && crate::cfg_analysis::rules::is_owning_connection_acquire(
+                        lang,
                         cfg[owner_acq].call.callee.as_deref(),
                     )
                 {
@@ -375,15 +458,33 @@ pub fn extract_findings(
                     if !pred_has_open {
                         continue;
                     }
+                    #[cfg(feature = "dynamic")]
                     // Only Return nodes can transfer resource ownership to the
                     // caller.  Non-Return predecessors (exception edges, implicit
                     // fallthrough) with OPEN resources represent genuine leaks.
-                    let returns_var = cfg[pred].kind == StmtKind::Return
-                        && cfg[pred]
-                            .taint
-                            .uses
-                            .iter()
-                            .any(|u| interner.get_scoped(scope, u) == Some(sym));
+                    // The handle must be in an escape position of the returned
+                    // expression (`return f`, `return f, nil`,
+                    // `return &W{f: f}`); `return f.read()` merely mentions it.
+                    // C / C++ keep the mention rule, see `return_hands_off`.
+                    let returns_var = super::transfer::return_hands_off(lang, &cfg[pred], |u| {
+                        let id = interner.get_scoped(scope, u);
+                        id == Some(sym) || id.and_then(|i| ps.sub_aliases.get(&i)) == Some(&sym)
+                    });
+
+                    #[cfg(not(feature = "dynamic"))]
+                    // Only Return nodes can transfer resource ownership to the
+                    // caller.  Non-Return predecessors (exception edges, implicit
+                    // fallthrough) with OPEN resources represent genuine leaks.
+                    // The handle must be in an escape position of the returned
+                    // expression (`return f`, `return f, nil`,
+                    // `return &W{f: f}`); `return f.read()` merely mentions it.
+                    // C / C++ keep the mention rule, see `return_hands_off`.
+                    let returns_var = super::transfer::return_hands_off(lang, &cfg[pred], |u| {
+                        let id = interner.get_scoped(scope, u);
+                        id == Some(sym)
+                            || id.and_then(|i| ps.sub_aliases.get(&i)).map(|a| a.root) == Some(sym)
+                    });
+
                     if returns_var {
                         returned_open += 1;
                     } else {
@@ -567,6 +668,35 @@ pub fn extract_findings(
         }
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    // ── Handles dropped by rebinding their variable while open ──────────
+    for (acquired_at, var_name) in overwritten {
+        let already_reported = findings.iter().any(|f| {
+            f.span == acquired_at
+                && matches!(
+                    f.rule_id.as_str(),
+                    "state-resource-leak" | "state-resource-leak-possible"
+                )
+        });
+        let owned_elsewhere = cfg
+            .node_references()
+            .find(|(_, n)| n.kind == StmtKind::Call && n.ast.span == acquired_at)
+            .is_some_and(|(acq, _)| rebound_handle_is_owned_elsewhere(cfg, acq, lang, interner));
+        if already_reported || owned_elsewhere {
+            continue;
+        }
+        findings.push(StateFinding {
+            rule_id: "state-resource-leak-possible".into(),
+            severity: Severity::Low,
+            span: acquired_at,
+            message: format!("resource `{var_name}` may not be closed on all paths"),
+            machine: "resource",
+            subject: Some(var_name),
+            from_state: "open",
+            to_state: "possibly_leaked",
+        });
+    }
+
     // Dedup
     findings.sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.rule_id.cmp(&b.rule_id)));
     findings.dedup_by(|a, b| a.span == b.span && a.rule_id == b.rule_id);
@@ -599,6 +729,45 @@ fn is_jdbc_resultset_acquire(callee: Option<&str>) -> bool {
         || callee.ends_with(".executequery")
         || callee == "getresultset"
         || callee.ends_with(".getresultset")
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the handle acquired at `acq` is released by something other than
+/// its own variable, so dropping that variable's reference does not leak
+/// it: a managed scope, a JDBC `ResultSet` (its statement owns it, and
+/// re-executing the statement closes it), a borrowed connection, an
+/// accessor result (`util.getConnection()`, which may hand out a handle
+/// its owner keeps), or a statement of a connection this body acquired.  The same acquire-site
+/// rules the exit-time leak scan applies.
+fn rebound_handle_is_owned_elsewhere(
+    cfg: &Cfg,
+    acq: petgraph::graph::NodeIndex,
+    lang: Lang,
+    interner: &SymbolInterner,
+) -> bool {
+    let info = &cfg[acq];
+    if info.managed_resource
+        || info.borrowed_resource
+        || is_jdbc_resultset_acquire(info.call.callee.as_deref())
+        || crate::cfg_analysis::rules::is_accessor_acquire(info.call.callee.as_deref())
+    {
+        return true;
+    }
+    let Some(owner) =
+        crate::cfg_analysis::rules::derived_resource_owner(lang, info.call.callee.as_deref())
+    else {
+        return false;
+    };
+    let scope = info.ast.enclosing_func.as_deref();
+    interner
+        .get_scoped(scope, owner)
+        .and_then(|owner_sym| find_acquire_node(cfg, owner_sym, interner, scope))
+        .is_some_and(|owner_acq| {
+            crate::cfg_analysis::rules::is_owning_connection_acquire(
+                lang,
+                cfg[owner_acq].call.callee.as_deref(),
+            )
+        })
 }
 
 fn find_acquire_node(
@@ -772,6 +941,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -834,6 +1005,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -950,6 +1123,8 @@ mod tests {
                 uses: vec!["f".into()],
                 ..Default::default()
             },
+            // `return f;`: the handle itself is the returned value.
+            returned_idents: vec!["f".into()],
             ast: AstMeta {
                 enclosing_func: Some(func.into()),
                 ..Default::default()
@@ -962,33 +1137,112 @@ mod tests {
         cfg.add_edge(open_node, ret, EdgeKind::Seq);
         cfg.add_edge(ret, exit, EdgeKind::Seq);
 
-        let interner = SymbolInterner::from_cfg_scoped(&cfg);
-        let transfer = DefaultTransfer {
-            lang: Lang::C,
-            resource_pairs: rules::resource_pairs(Lang::C),
-            interner: &interner,
-            resource_method_summaries: &[],
-            ptr_proxy_hints: None,
-            nonescaping_field_containers: None,
-        };
-
-        let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
-        let findings = extract_findings(
-            &result,
-            &cfg,
-            &interner,
-            Lang::C,
-            &HashMap::new(),
-            false,
-            &std::collections::HashSet::new(),
-            None,
-        );
-
+        let findings = run_factory_cfg(&cfg, entry);
         assert!(
             findings.is_empty(),
             "Resource returned from factory must not produce leak finding.\n  Got: {:?}",
             findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
         );
+    }
+
+    fn run_factory_cfg(cfg: &Cfg, entry: petgraph::graph::NodeIndex) -> Vec<StateFinding> {
+        run_factory_cfg_in(Lang::C, cfg, entry)
+    }
+
+    fn run_factory_cfg_in(
+        lang: Lang,
+        cfg: &Cfg,
+        entry: petgraph::graph::NodeIndex,
+    ) -> Vec<StateFinding> {
+        let interner = SymbolInterner::from_cfg_scoped(cfg);
+        let transfer = DefaultTransfer {
+            lang,
+            resource_pairs: rules::resource_pairs(lang),
+            interner: &interner,
+            resource_method_summaries: &[],
+            ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
+        };
+        let result = engine::run_forward(cfg, entry, &transfer, ProductState::initial());
+        extract_findings(
+            &result,
+            cfg,
+            &interner,
+            lang,
+            &HashMap::new(),
+            false,
+            &std::collections::HashSet::new(),
+            None,
+        )
+    }
+
+    /// `<handle> = <acquire>(..); return <reader>(<handle>);` in `lang`.
+    fn return_mentions_handle_cfg(
+        acquire: &str,
+        reader: &str,
+    ) -> (Cfg, petgraph::graph::NodeIndex) {
+        let func = "reader";
+        let mut cfg: Cfg = Graph::new();
+        let entry = cfg.add_node(make_func_node(StmtKind::Entry, func));
+        let open_node = cfg.add_node(NodeInfo {
+            kind: StmtKind::Call,
+            ast: AstMeta {
+                span: (10, 20),
+                enclosing_func: Some(func.into()),
+            },
+            taint: TaintMeta {
+                defines: Some("f".into()),
+                ..Default::default()
+            },
+            call: CallMeta {
+                callee: Some(acquire.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let ret = cfg.add_node(NodeInfo {
+            kind: StmtKind::Return,
+            taint: TaintMeta {
+                uses: vec![reader.into(), "f".into()],
+                ..Default::default()
+            },
+            returned_call_callees: vec![reader.into()],
+            ast: AstMeta {
+                enclosing_func: Some(func.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let exit = cfg.add_node(make_func_node(StmtKind::Exit, func));
+        cfg.add_edge(entry, open_node, EdgeKind::Seq);
+        cfg.add_edge(open_node, ret, EdgeKind::Seq);
+        cfg.add_edge(ret, exit, EdgeKind::Seq);
+        (cfg, entry)
+    }
+
+    #[test]
+    fn per_body_return_mentioning_handle_without_escape_leaks() {
+        // Python `f = open(p); return json.load(f)`: the caller gets the
+        // parsed value, not the file.
+        let (cfg, entry) = return_mentions_handle_cfg("open", "json.load");
+        let findings = run_factory_cfg_in(Lang::Python, &cfg, entry);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| f.rule_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["state-resource-leak"],
+        );
+    }
+
+    #[test]
+    fn per_body_c_return_mentioning_pointer_hands_it_off() {
+        // C `b = malloc(n); return insert(t, b);`: ownership commonly moves
+        // into the callee, and there is no model of what it keeps.
+        let (cfg, entry) = return_mentions_handle_cfg("malloc", "insert");
+        assert!(run_factory_cfg_in(Lang::C, &cfg, entry).is_empty());
     }
 
     #[test]
@@ -1037,6 +1291,8 @@ mod tests {
             resource_method_summaries: &[],
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
+            closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -1079,6 +1335,8 @@ mod tests {
                 sanitizer_caps: Cap::empty(),
                 sink_caps: Cap::empty(),
                 param_count: params.len(),
+                #[cfg(not(feature = "dynamic"))]
+                python_predicate_signature: None,
                 param_names: params.iter().map(|p| p.to_string()).collect(),
                 propagating_params: Vec::new(),
                 tainted_sink_params: Vec::new(),

@@ -20,6 +20,7 @@
 //! | `cfg-error-fallthrough` | High/Medium | Error path does not terminate before a dangerous call |
 //! | `cfg-resource-leak` | Medium | Resource acquired but not released on all exit paths |
 //! | `cfg-lock-not-released` | Medium | Lock acquired but not released on all exit paths |
+//! | `cfg-buffer-overflow` | High | C/C++ copy or counted loop writes more than the proven capacity of its destination |
 //!
 //! # Recognised guards
 //!
@@ -40,6 +41,7 @@
 //! # Submodules
 //!
 //! - [`auth`]: auth-gap detection, handler classification
+//! - [`buffers`]: bounded writes past a proven buffer capacity (C, C++)
 //! - [`dominators`]: dominator tree computation over CFG nodes
 //! - [`error_handling`]: error-fallthrough detection
 //! - [`guards`]: guard recognition and dominator queries
@@ -47,9 +49,29 @@
 //! - [`rules`]: finding construction and rule ID assignment
 
 pub mod auth;
+pub mod buffers;
 pub mod dominators;
 pub mod error_handling;
+pub(crate) mod go_spawn;
+pub(crate) mod go_values;
 pub mod guards;
+pub(crate) mod java_sql;
+#[cfg(not(feature = "dynamic"))]
+mod param_basis;
+pub(crate) mod rust_values;
+
+#[cfg(not(feature = "dynamic"))]
+pub use param_basis::FileFacts;
+
+#[cfg(not(feature = "dynamic"))]
+#[cfg(test)]
+pub(crate) use param_basis::input_call_leaves;
+
+#[cfg(not(feature = "dynamic"))]
+pub(crate) use param_basis::{
+    annotate_summaries, callee_leaf, enclosing_names, input_reachable_bodies,
+};
+
 pub mod resources;
 pub mod rules;
 pub mod scoring;
@@ -137,6 +159,7 @@ pub enum Confidence {
     High,
 }
 
+#[cfg(feature = "dynamic")]
 #[derive(Debug, Clone)]
 pub struct CfgFinding {
     pub rule_id: String,
@@ -147,7 +170,23 @@ pub struct CfgFinding {
     pub evidence: Vec<NodeIndex>,
     pub score: Option<f64>,
 }
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug, Clone)]
+pub struct CfgFinding {
+    pub rule_id: String,
+    pub severity: Severity,
+    pub confidence: Confidence,
+    pub span: (usize, usize),
+    pub message: String,
+    pub evidence: Vec<NodeIndex>,
+    pub score: Option<f64>,
+    /// Report under the Quality category instead of the rule's own.  Set by
+    /// `cfg-unguarded-sink` when the finding rests only on parameters in
+    /// scope (see `param_basis`).
+    pub quality: bool,
+}
 
+#[cfg(feature = "dynamic")]
 pub struct AnalysisContext<'a> {
     pub cfg: &'a crate::cfg::Cfg,
     pub entry: NodeIndex,
@@ -208,6 +247,216 @@ pub struct AnalysisContext<'a> {
     /// `cfg-unguarded-sink` all-args-constant check.  `None` outside Java
     /// and on call sites that have not threaded the map through.
     pub class_constant_scalars: Option<&'a std::collections::HashMap<String, String>>,
+    /// Parameters declared by the body under analysis.
+    pub body_params: &'a [String],
+    /// Parameters of the enclosing function bodies (never the top level)
+    /// that a closure, block or nested function can read.  Empty for
+    /// top-level functions and methods.
+    pub captured_params: &'a [String],
+    /// File-scope names bound once to a literal (see
+    /// [`module_constant_names`]).  A use of one of these names in a body
+    /// that neither assigns it nor takes it as a parameter is a constant.
+    /// `None` on call sites that have not threaded the set through.
+    pub module_constants: Option<&'a HashSet<String>>,
+    /// File-scope names bound once to a literal collection of scalars and
+    /// read only as the iterable of a loop (see
+    /// [`module_constant_collection_names`]).  The binder of such a loop is a
+    /// constant.  `None` on call sites that have not threaded the set through.
+    pub module_constant_collections: Option<&'a HashSet<String>>,
+    /// Free functions of this file that never return to their caller (see
+    /// [`error_handling::noreturn_function_names`]).  `None` on call sites
+    /// that have not threaded the facts through.
+    pub noreturn_functions: Option<&'a error_handling::LocalFunctionFacts>,
+    /// Syntax tree of the file.  Lets structural passes read the shape of a
+    /// statement.  `None` when the caller has no tree.
+    pub tree: Option<&'a tree_sitter::Tree>,
+}
+#[cfg(not(feature = "dynamic"))]
+pub struct AnalysisContext<'a> {
+    pub cfg: &'a crate::cfg::Cfg,
+    pub entry: NodeIndex,
+    pub lang: Lang,
+    pub source_bytes: &'a [u8],
+    pub func_summaries: &'a FuncSummaries,
+    pub global_summaries: Option<&'a GlobalSummaries>,
+    /// Per-file SSA summaries map produced by
+    /// `lower_all_functions_from_bodies` (after both the augment pass
+    /// and the rerun-with-augmented-summaries pass).  Carries the
+    /// final validated_params_to_return / param_to_sink merges that
+    /// the snapshot in `global_summaries` may not yet reflect on
+    /// single-file scans.  Used by the unguarded-sink analysis to
+    /// suppress structural findings whose taint flow has been proven
+    /// validated through helper summaries (CVE-2026-25544 patched
+    /// counterpart).
+    pub ssa_summaries: Option<
+        &'a std::collections::HashMap<
+            crate::symbol::FuncKey,
+            crate::summary::ssa_summary::SsaFuncSummary,
+        >,
+    >,
+    pub taint_findings: &'a [taint::Finding],
+    pub analysis_rules: Option<&'a LangAnalysisRules>,
+    /// Whether full taint analysis was active for this file (global summaries
+    /// existed and taint engine ran).  When false, structural findings without
+    /// taint confirmation should be treated with lower confidence.
+    pub taint_active: bool,
+    /// Optional per-body SSA + constant-propagation facts.  When present,
+    /// structural analyses can use SSA const-prop to prove that all argument
+    /// flows into a sink resolve to literal constants, suppressing false
+    /// positives that the one-hop CFG trace alone cannot.
+    pub body_const_facts: Option<&'a BodyConstFacts>,
+    /// Optional per-body type-fact result produced by `optimize_ssa`.
+    /// Structural analyses use it to suppress findings when a sink's argument
+    /// SSA values are proven to carry non-injectable types (e.g. integers
+    /// parsed from a raw source can't form SHELL/SQL/path payloads).  Sourced
+    /// from `body_const_facts` when present, keep both pointers coherent.
+    pub type_facts: Option<&'a TypeFactResult>,
+    /// Decorators / annotations / attributes attached to the body's
+    /// declaration (e.g. Python `@login_required`, Java `@PreAuthorize`,
+    /// Symfony `#[IsGranted(...)]`).  Consumed by the AuthGap analysis to
+    /// suppress `cfg-auth-gap` when the framework already enforces auth at
+    /// the function-declaration level, the gap only matters when the
+    /// auth call has to live inside the body.
+    pub auth_decorators: &'a [String],
+    /// Names of variables whose `.close()` / release calls live in a
+    /// nested closure body somewhere else in the file (e.g.
+    /// `socket.on("close", () => ws.close())`).  ResourceMisuse uses this
+    /// to suppress `cfg-resource-leak` for handles whose cleanup happens
+    /// in a callback the per-body CFG can't observe.  When `None`, no
+    /// closure-based suppression is applied.
+    pub closure_released_var_names: Option<&'a std::collections::HashSet<String>>,
+    /// Class-level constant scalars discovered for this file, keyed by
+    /// the unqualified field name (Java `static final TYPE NAME = LIT;`).
+    /// Used by `cfg_analysis::guards` to treat identifiers referencing
+    /// these fields as compile-time constants for the
+    /// `cfg-unguarded-sink` all-args-constant check.  `None` outside Java
+    /// and on call sites that have not threaded the map through.
+    pub class_constant_scalars: Option<&'a std::collections::HashMap<String, String>>,
+    /// Parameters declared by the body under analysis.
+    pub body_params: &'a [String],
+    /// Parameters of the enclosing function bodies (never the top level)
+    /// that a closure, block or nested function can read.  Empty for
+    /// top-level functions and methods.
+    pub captured_params: &'a [String],
+    /// File-scope names bound once to a literal (see
+    /// [`module_constant_names`]).  A use of one of these names in a body
+    /// that neither assigns it nor takes it as a parameter is a constant.
+    /// `None` on call sites that have not threaded the set through.
+    pub module_constants: Option<&'a HashSet<String>>,
+    /// File-scope names bound once to a literal collection of scalars and
+    /// read only as the iterable of a loop (see
+    /// [`module_constant_collection_names`]).  The binder of such a loop is a
+    /// constant.  `None` on call sites that have not threaded the set through.
+    pub module_constant_collections: Option<&'a HashSet<String>>,
+    /// Free functions of this file that never return to their caller, and
+    /// the names of its functions that do (see
+    /// [`error_handling::noreturn_function_names`]).  `None` on call sites
+    /// that have not threaded the facts through.
+    pub noreturn_functions: Option<&'a error_handling::LocalFunctionFacts>,
+    /// Syntax tree of the file.  Lets structural passes read the shape of a
+    /// sink's arguments.  `None` when the caller has no tree.
+    pub tree: Option<&'a tree_sitter::Tree>,
+    /// The body receives attacker input: it reads a Source, is a recognised
+    /// request handler, or is called from such a body of the same file (see
+    /// `input_reachable_bodies`).  `false` when the caller did not compute
+    /// it.
+    pub body_takes_input: bool,
+    /// Last name segments of the body's function and of the functions it is
+    /// nested in (closures carry their enclosing function's name).  Matched
+    /// against [`GlobalSummaries::has_input_caller`] to find callers in other
+    /// files that pass attacker input.  Empty when the caller did not compute
+    /// it.
+    pub enclosing_names: &'a [String],
+    /// Per-file lookups shared by the findings of every body of the file
+    /// (see `param_basis::FileFacts`).  `None` when the caller did not
+    /// provide them; the reclassification then keeps every finding in the
+    /// security category.
+    pub param_facts: Option<&'a FileFacts>,
+}
+
+/// Names bound once, at file scope, to a literal: `const FIND_USER = 'SELECT
+/// ..'` in JS, `QUERY = """.."""` in Python, a Go package `const`.  The
+/// per-body analyses cannot see these bindings.  A name assigned anywhere
+/// else in the file (a second top-level assignment, or any function body)
+/// is left out, so a value that changes at run time never counts.
+pub fn module_constant_names(bodies: &[crate::cfg::BodyCfg]) -> HashSet<String> {
+    let Some(top) = bodies
+        .iter()
+        .find(|b| b.meta.kind == crate::cfg::BodyKind::TopLevel)
+    else {
+        return HashSet::new();
+    };
+    let mut def_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for body in bodies {
+        for info in body.graph.node_weights() {
+            for d in info.taint.defines.iter().chain(&info.taint.extra_defines) {
+                *def_counts.entry(d.as_str()).or_default() += 1;
+            }
+        }
+    }
+    top.graph
+        .node_weights()
+        .filter_map(|info| {
+            let d = info.taint.defines.as_deref()?;
+            let literal = info.taint.const_text.is_some()
+                && info.taint.uses.is_empty()
+                && info.taint.labels.is_empty();
+            (literal && def_counts.get(d) == Some(&1)).then(|| d.to_string())
+        })
+        .collect()
+}
+
+/// Names bound once, at file scope, to a literal collection of scalars
+/// (`const NAMES = ["a", "b"]`) that nothing else in the file touches.  The CFG
+/// builder clears `const_collection` unless every mention of the name is its
+/// declaration or a loop iterable, so the collection cannot be mutated, aliased
+/// or passed on and a loop variable over it only takes the literal elements.
+pub fn module_constant_collection_names(bodies: &[crate::cfg::BodyCfg]) -> HashSet<String> {
+    let Some(top) = bodies
+        .iter()
+        .find(|b| b.meta.kind == crate::cfg::BodyKind::TopLevel)
+    else {
+        return HashSet::new();
+    };
+    let mut candidates: HashSet<&str> = top
+        .graph
+        .node_weights()
+        .filter(|i| i.taint.const_collection)
+        .filter_map(|i| i.taint.defines.as_deref())
+        .collect();
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    let mut def_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for body in bodies {
+        for info in body.graph.node_weights() {
+            for d in info.taint.defines.iter().chain(&info.taint.extra_defines) {
+                *def_counts.entry(d.as_str()).or_default() += 1;
+            }
+        }
+    }
+    candidates.retain(|c| def_counts.get(c) == Some(&1));
+    candidates.into_iter().map(str::to_string).collect()
+}
+
+impl<'a> AnalysisContext<'a> {
+    /// Parameter names in scope for the body under analysis: its own, then
+    /// the ones it captures from enclosing functions.
+    ///
+    /// `func_summaries` cannot answer this: it covers the whole file, and a
+    /// summary's `entry` indexes its own body's graph, not `self.cfg`.
+    ///
+    /// A Go blank formal (`_ string`, or an unnamed one, which formal
+    /// extraction names `_`) keeps its call position but binds nothing the
+    /// body can read, so no caller data enters through it and it is left out.
+    pub fn scope_param_names(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let (own, captured) = (self.body_params, self.captured_params);
+        let blank_binds_nothing = self.lang == Lang::Go;
+        own.iter()
+            .chain(captured)
+            .map(String::as_str)
+            .filter(move |name| !(blank_binds_nothing && *name == "_"))
+    }
 }
 
 pub trait CfgAnalysis {
@@ -236,10 +485,7 @@ pub fn run_all(ctx: &AnalysisContext) -> Vec<CfgFinding> {
     findings.retain(|f| {
         // If both taint and cfg-unguarded-sink fire on the same span,
         // suppress the structural CFG finding (taint is the primary signal).
-        if f.rule_id == "cfg-unguarded-sink" && taint_spans.contains(&f.span) {
-            return false;
-        }
-        true
+        !(f.rule_id == "cfg-unguarded-sink" && taint_spans.contains(&f.span))
     });
 
     // ── Dedup: suppress cfg-unguarded-sink when cfg-unreachable-sink covers the span ──
@@ -249,12 +495,21 @@ pub fn run_all(ctx: &AnalysisContext) -> Vec<CfgFinding> {
         .map(|f| f.span)
         .collect();
 
-    findings.retain(|f| {
-        if f.rule_id == "cfg-unguarded-sink" && unreachable_spans.contains(&f.span) {
-            return false;
-        }
-        true
-    });
+    findings
+        .retain(|f| !(f.rule_id == "cfg-unguarded-sink" && unreachable_spans.contains(&f.span)));
+
+    // A sink the builder synthesized (no written call) is not reported as
+    // unreachable, so drop an unguarded-sink finding on one in dead code too.
+    let synthetic_sink = |f: &CfgFinding| {
+        f.rule_id == "cfg-unguarded-sink"
+            && f.evidence
+                .first()
+                .is_some_and(|&n| ctx.cfg[n].synthetic_sink)
+    };
+    if findings.iter().any(synthetic_sink) {
+        let reachable = dominators::reachable_set(ctx.cfg, ctx.entry);
+        findings.retain(|f| !(synthetic_sink(f) && !reachable.contains(&f.evidence[0])));
+    }
 
     scoring::score_findings(&mut findings, ctx);
     findings.sort_by(|a, b| {

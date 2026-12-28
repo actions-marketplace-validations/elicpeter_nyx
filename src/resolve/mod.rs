@@ -53,6 +53,8 @@ pub struct PackageEntry {
     pub manifest_main: Option<String>,
     #[serde(default)]
     pub exports: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) nest_express_dependency: bool,
 }
 
 /// One match key from a `tsconfig.json` `paths` mapping.
@@ -71,6 +73,74 @@ pub struct GlobPattern {
 pub struct TsConfigPaths {
     pub base_url: PathBuf,
     pub paths: Vec<(GlobPattern, Vec<PathBuf>)>,
+    #[serde(default)]
+    emits_decorator_metadata: bool,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(default)]
+    referenced_metadata_project: Option<MetadataProject>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetadataProject {
+    settings: Box<TsConfigPaths>,
+    directory: PathBuf,
+    files: Vec<String>,
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl MetadataProject {
+    fn includes(&self, file: &Path) -> bool {
+        let Ok(relative) = file.strip_prefix(&self.directory) else {
+            return false;
+        };
+        if self.files.iter().any(|name| Path::new(name) == relative) {
+            return true;
+        }
+        let matches = |pattern: &String| {
+            let pattern = pattern.trim_start_matches("./");
+            relative.starts_with(pattern)
+                || glob::Pattern::new(pattern).is_ok_and(|glob| {
+                    glob.matches_path_with(
+                        relative,
+                        glob::MatchOptions {
+                            case_sensitive: true,
+                            require_literal_separator: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+        };
+        self.include.iter().any(matches) && !self.exclude.iter().any(matches)
+    }
+}
+
+impl TsConfigPaths {
+    fn resolve_alias(&self, spec: &str) -> Option<PathBuf> {
+        for (pat, targets) in &self.paths {
+            let suffix = match (pat.has_wildcard, spec.strip_prefix(&pat.prefix)) {
+                (true, Some(rest)) => Some(rest),
+                (false, _) if spec == pat.prefix => Some(""),
+                _ => None,
+            };
+            let Some(suffix) = suffix else { continue };
+            for target in targets {
+                let candidate_str = if pat.has_wildcard {
+                    target.to_string_lossy().replace('*', suffix)
+                } else {
+                    target.to_string_lossy().into_owned()
+                };
+                let mut candidate = self.base_url.clone();
+                candidate.push(candidate_str);
+                if let Some(file) = resolve_file_or_index(&candidate) {
+                    return Some(file);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// One per-file resolved import binding.
@@ -172,9 +242,53 @@ const RESOLVE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "m
 #[derive(Debug, Default)]
 pub struct ModuleGraph {
     packages: Vec<PackageEntry>,
+    /// Package root to its index in `packages`.  A root seen twice (from
+    /// overlapping scan roots) maps to its last entry.
+    package_roots: rustc_hash::FxHashMap<PathBuf, usize>,
     tsconfigs: Vec<(PathBuf, TsConfigPaths)>,
+    pub(crate) source_paths_fingerprint: Option<u64>,
     builtins: HashSet<String>,
     imports: std::sync::RwLock<ImportTable>,
+    canon: CanonCache,
+}
+
+/// Number of independent lock shards in [`CanonCache`].
+const CANON_SHARDS: usize = 16;
+
+/// Memo of successful `Path::canonicalize` results, keyed by the path as
+/// passed in.  Every resolver query canonicalises its input (a `realpath`
+/// syscall per file per query), and a scan asks about the same files from
+/// many rayon workers, so the table is sharded to keep read locks off one
+/// shared cache line.  Failed canonicalisations are not recorded: a path
+/// that does not exist yet must be retried, not frozen.
+#[derive(Debug, Default)]
+struct CanonCache {
+    shards: [std::sync::RwLock<HashMap<PathBuf, PathBuf>>; CANON_SHARDS],
+}
+
+impl CanonCache {
+    fn shard(&self, p: &Path) -> &std::sync::RwLock<HashMap<PathBuf, PathBuf>> {
+        use std::hash::BuildHasher;
+        &self.shards[(rustc_hash::FxBuildHasher.hash_one(p) as usize) % CANON_SHARDS]
+    }
+
+    fn canonical(&self, p: &Path) -> PathBuf {
+        let shard = self.shard(p);
+        if let Ok(g) = shard.read()
+            && let Some(hit) = g.get(p)
+        {
+            return hit.clone();
+        }
+        match p.canonicalize() {
+            Ok(c) => {
+                if let Ok(mut g) = shard.write() {
+                    g.insert(p.to_path_buf(), c.clone());
+                }
+                c
+            }
+            Err(_) => p.to_path_buf(),
+        }
+    }
 }
 
 impl ModuleGraph {
@@ -183,9 +297,12 @@ impl ModuleGraph {
         let builtins = NODE_BUILTINS.iter().map(|s| (*s).to_string()).collect();
         Self {
             packages: Vec::new(),
+            package_roots: rustc_hash::FxHashMap::default(),
             tsconfigs: Vec::new(),
+            source_paths_fingerprint: None,
             builtins,
             imports: std::sync::RwLock::new(ImportTable::default()),
+            canon: CanonCache::default(),
         }
     }
 
@@ -197,6 +314,41 @@ impl ModuleGraph {
     /// All discovered tsconfig `paths` mappings.
     pub fn tsconfigs(&self) -> &[(PathBuf, TsConfigPaths)] {
         &self.tsconfigs
+    }
+
+    /// Check the nearest TypeScript configuration for explicit legacy
+    /// decorator metadata emission, which Nest needs to resolve DTO classes.
+    pub(crate) fn emits_decorator_metadata(&self, importer: &Path) -> bool {
+        self.nearest_tsconfig(&self.canon.canonical(importer))
+            .is_some_and(|config| config.emits_decorator_metadata)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn emits_provider_metadata(&self, importer: &Path) -> bool {
+        let importer = self.canon.canonical(importer);
+        self.nearest_tsconfig(&importer).is_some_and(|config| {
+            config.emits_decorator_metadata
+                || config
+                    .referenced_metadata_project
+                    .as_ref()
+                    .is_some_and(|p| p.settings.emits_decorator_metadata && p.includes(&importer))
+        })
+    }
+
+    fn nearest_tsconfig(&self, importer: &Path) -> Option<&TsConfigPaths> {
+        self.tsconfigs
+            .iter()
+            .filter(|(path, _)| {
+                path.file_name().is_some_and(|name| name == "tsconfig.json")
+                    && path.parent().is_some_and(|dir| importer.starts_with(dir))
+            })
+            .max_by_key(|(path, _)| path.components().count())
+            .map(|(_, config)| config)
+    }
+
+    /// Package metadata and aliases affect persisted imports and namespaces.
+    pub(crate) fn cache_fingerprint(&self) -> u64 {
+        crate::summary::deps::fp_value(&(self.packages(), self.tsconfigs()))
     }
 
     /// `true` when `spec` is a known node builtin (`node:fs`, `fs`,
@@ -212,11 +364,11 @@ impl ModuleGraph {
     /// `file`. Returns `None` for paths outside every package root (e.g.
     /// scratch files in a parent directory of the scan root).
     pub fn package_for(&self, file: &Path) -> Option<&PackageEntry> {
-        let canonical = canonicalize_or_owned(file);
-        self.packages
-            .iter()
-            .filter(|p| canonical.starts_with(&p.root))
-            .max_by_key(|p| p.root.as_os_str().len())
+        let canonical = self.canon.canonical(file);
+        canonical
+            .ancestors()
+            .find_map(|dir| self.package_roots.get(dir))
+            .map(|&i| &self.packages[i])
     }
 
     /// Project-relative or package-qualified namespace string for `file`.
@@ -226,8 +378,8 @@ impl ModuleGraph {
     /// path) otherwise. Phase 10 will route [`crate::symbol::FuncKey`]
     /// construction through this helper, phase 04 only exposes it.
     pub fn project_namespace_for(&self, file: &Path, scan_root: &Path) -> String {
-        let canonical_file = canonicalize_or_owned(file);
-        let canonical_root = canonicalize_or_owned(scan_root);
+        let canonical_file = self.canon.canonical(file);
+        let canonical_root = self.canon.canonical(scan_root);
         let rel = canonical_file
             .strip_prefix(&canonical_root)
             .unwrap_or(&canonical_file)
@@ -331,7 +483,7 @@ impl ModuleGraph {
     }
 
     fn resolve_tsconfig_alias(&self, importer: &Path, spec: &str) -> Option<PathBuf> {
-        let canonical_importer = canonicalize_or_owned(importer);
+        let canonical_importer = self.canon.canonical(importer);
         // Prefer the deepest tsconfig that's an ancestor of the importer;
         // fall back to any tsconfig if none matches (covers test fixtures
         // where the tsconfig sits at the scan root and `importer` is a
@@ -351,25 +503,16 @@ impl ModuleGraph {
         candidates.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
 
         for (_, ts) in candidates {
-            for (pat, targets) in &ts.paths {
-                let suffix = match (pat.has_wildcard, spec.strip_prefix(&pat.prefix)) {
-                    (true, Some(rest)) => Some(rest),
-                    (false, _) if spec == pat.prefix => Some(""),
-                    _ => None,
-                };
-                let Some(suffix) = suffix else { continue };
-                for target in targets {
-                    let candidate_str = if pat.has_wildcard {
-                        target.to_string_lossy().replace('*', suffix)
-                    } else {
-                        target.to_string_lossy().into_owned()
-                    };
-                    let mut candidate = ts.base_url.clone();
-                    candidate.push(candidate_str);
-                    if let Some(file) = resolve_file_or_index(&candidate) {
-                        return Some(file);
-                    }
-                }
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(project) = ts.referenced_metadata_project.as_ref()
+                && !project.settings.paths.is_empty()
+                && project.includes(&canonical_importer)
+                && let Some(file) = project.settings.resolve_alias(spec)
+            {
+                return Some(file);
+            }
+            if let Some(file) = ts.resolve_alias(spec) {
+                return Some(file);
             }
         }
         None
@@ -458,12 +601,23 @@ pub struct RawJsImport {
 /// [`ModuleGraph`], so it can run at CFG-build time before the resolver
 /// has populated its tables.
 pub fn walk_js_top_level_imports(tree: &tree_sitter::Tree, code: &[u8]) -> Vec<RawJsImport> {
+    walk_js_root_imports(tree.root_node(), code)
+}
+
+pub(crate) fn walk_js_root_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<RawJsImport> {
+    js_root_imports(root, code, true)
+}
+
+pub(crate) fn walk_js_runtime_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<RawJsImport> {
+    js_root_imports(root, code, false)
+}
+
+fn js_root_imports(root: tree_sitter::Node, code: &[u8], include_types: bool) -> Vec<RawJsImport> {
     let mut out = Vec::new();
-    let root = tree.root_node();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
-            "import_statement" => walk_import_statement(child, code, &mut out),
+            "import_statement" => walk_import_statement(child, code, include_types, &mut out),
             "lexical_declaration" | "variable_declaration" => {
                 walk_require_decl(child, code, &mut out)
             }
@@ -473,7 +627,15 @@ pub fn walk_js_top_level_imports(tree: &tree_sitter::Tree, code: &[u8]) -> Vec<R
     out
 }
 
-fn walk_import_statement(node: tree_sitter::Node, code: &[u8], out: &mut Vec<RawJsImport>) {
+fn walk_import_statement(
+    node: tree_sitter::Node,
+    code: &[u8],
+    include_types: bool,
+    out: &mut Vec<RawJsImport>,
+) {
+    if !include_types && node.children(&mut node.walk()).any(|n| n.kind() == "type") {
+        return;
+    }
     let Some(source) = node.child_by_field_name("source") else {
         return;
     };
@@ -523,6 +685,13 @@ fn walk_import_statement(node: tree_sitter::Node, code: &[u8], out: &mut Vec<Raw
                     let mut c3 = part.walk();
                     for spec_node in part.children(&mut c3) {
                         if spec_node.kind() != "import_specifier" {
+                            continue;
+                        }
+                        if !include_types
+                            && spec_node
+                                .children(&mut spec_node.walk())
+                                .any(|n| n.kind() == "type")
+                        {
                             continue;
                         }
                         let original = spec_node
@@ -576,6 +745,26 @@ fn walk_require_decl(node: tree_sitter::Node, code: &[u8], out: &mut Vec<RawJsIm
             continue;
         };
         let Some(spec) = require_spec_from_value(value, code) else {
+            #[cfg(not(feature = "dynamic"))]
+            // `const execSync = require('child_process').execSync` binds one
+            // named export, like `const { execSync } = require(..)`.
+            if pattern.kind() == "identifier"
+                && value.kind() == "member_expression"
+                && let Some(spec) = value
+                    .child_by_field_name("object")
+                    .and_then(|o| require_spec_from_value(o, code))
+                && let Some(exported) = value
+                    .child_by_field_name("property")
+                    .and_then(|p| crate::cfg::node_str(p, code))
+                && let Some(name) = crate::cfg::node_str(pattern, code)
+            {
+                out.push(RawJsImport {
+                    local: name.to_string(),
+                    exported: exported.to_string(),
+                    source_spec: spec,
+                });
+            }
+
             continue;
         };
         match pattern.kind() {
@@ -684,6 +873,15 @@ pub fn build_module_graph(roots: &[PathBuf]) -> ModuleGraph {
     graph
 }
 
+/// UI scans also track filenames that can change an unchanged import's resolution.
+#[cfg(feature = "serve")]
+pub(crate) fn build_ui_module_graph(root: &Path) -> ModuleGraph {
+    let mut graph = ModuleGraph::empty();
+    graph.source_paths_fingerprint = Some(0);
+    walk_manifests(&canonicalize_or_owned(root), &mut graph);
+    graph
+}
+
 fn walk_manifests(root: &Path, graph: &mut ModuleGraph) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -709,9 +907,25 @@ fn walk_manifests(root: &Path, graph: &mut ModuleGraph) {
             if !file_type.is_file() {
                 continue;
             }
+            // An unchanged extensionless import may resolve differently after
+            // adding/removing a JS or TS file. Fold names independently of
+            // filesystem enumeration order, without touching file contents.
+            if let Some(fingerprint) = &mut graph.source_paths_fingerprint
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| RESOLVE_EXTENSIONS.contains(&ext))
+            {
+                let digest = blake3::hash(path.as_os_str().as_encoded_bytes());
+                let prefix = digest.as_bytes().first_chunk::<8>().unwrap();
+                *fingerprint = fingerprint.wrapping_add(u64::from_le_bytes(*prefix));
+            }
             match name_lossy.as_ref() {
                 "package.json" => {
                     if let Some(pkg) = parse_package_json(&path) {
+                        graph
+                            .package_roots
+                            .insert(pkg.root.clone(), graph.packages.len());
                         graph.packages.push(pkg);
                     }
                 }
@@ -743,6 +957,9 @@ fn parse_package_json(path: &Path) -> Option<PackageEntry> {
         root,
         manifest_main,
         exports,
+        nest_express_dependency: json["dependencies"]["@nestjs/platform-express"]
+            .as_str()
+            .is_some_and(|version| !version.is_empty() && !version.contains([':', '/'])),
     })
 }
 
@@ -857,11 +1074,95 @@ fn exports_pattern_match(pat: &str, key: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
+fn metadata_enabled(options: &serde_json::Value) -> bool {
+    ["experimentalDecorators", "emitDecoratorMetadata"]
+        .into_iter()
+        .all(|key| options.get(key).and_then(|value| value.as_bool()) == Some(true))
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn referenced_metadata_project(path: &Path, config: &serde_json::Value) -> Option<MetadataProject> {
+    // A solution with no files delegates these inputs to its referenced project.
+    if !config.get("files")?.as_array()?.is_empty()
+        || config
+            .get("include")
+            .is_some_and(|v| v.as_array().is_none_or(|items| !items.is_empty()))
+    {
+        return None;
+    }
+    let [reference] = config.get("references")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let directory = path.parent()?.canonicalize().ok()?;
+    let mut project = directory.join(reference.get("path")?.as_str()?);
+    if project.is_dir() {
+        project.push("tsconfig.json");
+    }
+    let project = project.canonicalize().ok()?;
+    if !project.starts_with(&directory)
+        || project == path
+        || !project.is_file()
+        || project.extension().is_none_or(|ext| ext != "json")
+    {
+        return None;
+    }
+    let config: serde_json::Value = parse_json_lenient(&std::fs::read(&project).ok()?).ok()?;
+    let opts = config.get("compilerOptions")?;
+    let strings = |key| -> Option<Vec<String>> {
+        let Some(value) = config.get(key) else {
+            return Some(Vec::new());
+        };
+        value
+            .as_array()?
+            .iter()
+            .map(|s| s.as_str().map(str::to_owned))
+            .collect()
+    };
+    let files = strings("files")?;
+    let include = strings("include")?;
+    let exclude = strings("exclude")?;
+    if !include.is_empty() && config.get("extends").is_some() && config.get("exclude").is_none() {
+        return None;
+    }
+    if include
+        .iter()
+        .chain(&exclude)
+        .any(|s| glob::Pattern::new(s).is_err())
+    {
+        return None;
+    }
+    Some(MetadataProject {
+        settings: Box::new(tsconfig_options(project.parent()?, opts)),
+        directory: project.parent()?.to_owned(),
+        files,
+        include,
+        exclude,
+    })
+}
+
 fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
     let bytes = std::fs::read(path).ok()?;
     let json: serde_json::Value = parse_json_lenient(&bytes).ok()?;
+    #[cfg(not(feature = "dynamic"))]
+    let referenced_metadata_project = referenced_metadata_project(path, &json);
+    #[cfg(not(feature = "dynamic"))]
+    let opts = json
+        .get("compilerOptions")
+        .unwrap_or(&serde_json::Value::Null);
+    #[cfg(feature = "dynamic")]
     let opts = json.get("compilerOptions")?;
-    let dir = path.parent()?.to_path_buf();
+    let mut settings = tsconfig_options(path.parent()?, opts);
+    settings.emits_decorator_metadata &=
+        path.file_name().is_some_and(|name| name == "tsconfig.json");
+    #[cfg(not(feature = "dynamic"))]
+    {
+        settings.referenced_metadata_project = referenced_metadata_project;
+    }
+    Some(settings)
+}
+
+fn tsconfig_options(directory: &Path, opts: &serde_json::Value) -> TsConfigPaths {
+    let dir = directory.to_path_buf();
     let base_url = match opts.get("baseUrl").and_then(|v| v.as_str()) {
         Some(rel) => dir.join(rel),
         None => dir,
@@ -895,10 +1196,13 @@ fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
             ));
         }
     }
-    Some(TsConfigPaths {
+    TsConfigPaths {
         base_url,
         paths: paths_out,
-    })
+        emits_decorator_metadata: metadata_enabled(opts),
+        #[cfg(not(feature = "dynamic"))]
+        referenced_metadata_project: None,
+    }
 }
 
 fn parse_json_lenient(bytes: &[u8]) -> Result<serde_json::Value, serde_json::Error> {

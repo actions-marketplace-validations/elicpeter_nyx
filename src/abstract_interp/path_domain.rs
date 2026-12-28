@@ -27,6 +27,7 @@
 //! Per-language extension slots live alongside those transfer rules; this
 //! file defines only the lattice and its laws.
 
+use super::sentinel::{SentinelPolarity, sentinel_comparison_polarity, split_single_comparison};
 use crate::state::lattice::{AbstractDomain, Lattice};
 use serde::{Deserialize, Serialize};
 
@@ -403,6 +404,11 @@ pub enum PathRejection {
     /// `x.is_absolute()` / `Path::new(x).is_absolute()`, false branch proves
     /// `absolute = No` on the argument/receiver.
     IsAbsolute,
+    /// `x.starts_with("..")`, false branch proves a normalized path has no
+    /// leading `..` component.  Lexical normalisation leaves `..` only at the
+    /// start of a relative path, so this clears `dotdot` for a `normalized`
+    /// value and says nothing about any other.
+    LeadingDotDot,
     /// Not a path-rejection idiom.
     None,
 }
@@ -415,6 +421,9 @@ pub enum PathAssertion {
     /// `x.starts_with("<literal_root>")`, true branch attaches
     /// `prefix_lock = Some("<literal_root>")` to the receiver.
     PrefixLock(String),
+    /// The same lock, holding on the *false* branch: `strpos($p, $root) !== 0`
+    /// rejects on true, so the surviving branch is rooted under `root`.
+    PrefixLockUnless(String),
     /// Not a path-assertion idiom.
     None,
 }
@@ -458,10 +467,34 @@ pub fn classify_path_rejection(text: &str) -> PathRejection {
 ///
 /// The false branch of the whole condition implies all clauses are false,
 /// so every recognised axis narrows on the false branch.
+///
+/// Clauses that do not prove their atom false on the FALSE branch are
+/// skipped:
+///
+/// * a clause with a top-level `&&` / `and` (`".." in p and strict` is
+///   false whenever `strict` is false, so `p` may still contain `..`);
+/// * a locally negated clause inside a multi-clause disjunction
+///   (`!p.includes("..") || p.startsWith("/")`), whose FALSE branch
+///   proves the opposite of the atom.  A single negated clause is fine:
+///   its negation is the whole condition's AST-level negation, which the
+///   caller folds into the safe-arm choice.
+///
+/// Redundant wrapping parens (JS/Java/C condition text keeps the `if`
+/// parens) and a whole-condition `!( ... )` are peeled first so the
+/// disjunction inside is still split.
 pub fn classify_path_rejection_axes(text: &str) -> smallvec::SmallVec<[PathRejection; 3]> {
     let mut out: smallvec::SmallVec<[PathRejection; 3]> = smallvec::SmallVec::new();
-    for clause in split_top_level_or(text) {
-        let clause = clause.trim();
+    let clauses = split_top_level_or(peel_condition_wrappers(text));
+    let multi_clause = clauses.len() > 1;
+    for clause in clauses {
+        let clause = strip_outer_parens(clause.trim());
+        // The axes below hold on the false edge of the bare atom.  A
+        // conjunction, a comparison against a sentinel
+        // (`x.includes("..") === false`) or a doubled `!` moves or blurs that
+        // edge, so such a clause proves nothing rather than risk the wrong one.
+        if !atom_holds_false_on_false_edge(clause) {
+            continue;
+        }
         // Multi-axis special case: `!filepath.IsLocal(p)` (Go).
         // `filepath.IsLocal` returns true iff the path stays within the
         // current directory, no leading `/`, no `..` segments, no Windows
@@ -479,11 +512,322 @@ pub fn classify_path_rejection_axes(text: &str) -> smallvec::SmallVec<[PathRejec
             }
             continue;
         }
+        if multi_clause && strip_leading_not(clause).is_some() {
+            continue;
+        }
         let cls = classify_path_rejection_atom(clause);
         if !matches!(cls, PathRejection::None) && !out.contains(&cls) {
             out.push(cls);
         }
     }
+    out
+}
+
+/// Path separators a Rust branch condition proves absent from its receiver
+/// on the FALSE edge: `name.contains('/')`, `name.contains("\\")` or
+/// `name.contains(['/', '\\'])`, alone or as clauses of a disjunction.
+///
+/// Kept apart from [`classify_path_rejection_axes`] because one separator
+/// says nothing about the absolute axis: `\etc` is rooted on Windows and
+/// `/etc` everywhere.  The caller records each rejected separator on the
+/// value and clears `absolute` only once both are absent.  The receiver must
+/// be a bare name (optionally `.as_str()` / `.as_ref()`), since the narrowed
+/// value is the name the condition reads, not the result of some call on it.
+pub fn classify_separator_rejection(text: &str) -> super::string_domain::AsciiSet {
+    use super::string_domain::AsciiSet;
+    let mut out = AsciiSet::EMPTY;
+    let clauses = split_top_level_or(peel_condition_wrappers(text));
+    let multi_clause = clauses.len() > 1;
+    for clause in clauses {
+        let clause = strip_outer_parens(clause.trim());
+        if !atom_holds_false_on_false_edge(clause) {
+            continue;
+        }
+        let atom = match strip_leading_not(clause) {
+            Some(_) if multi_clause => continue,
+            Some(rest) => rest.trim(),
+            None => clause,
+        };
+        out = out.union(separator_contains_atom(atom));
+    }
+    out
+}
+
+/// The separators `recv.contains(<pattern>)` tests for, when `atom` is
+/// exactly that call on a bare receiver.  The pattern is a single `/` or `\`
+/// literal or an array of char literals (`['/', '\\']`).
+fn separator_contains_atom(atom: &str) -> super::string_domain::AsciiSet {
+    use super::string_domain::AsciiSet;
+    const METHOD: &str = ".contains(";
+    let Some(at) = atom.find(METHOD) else {
+        return AsciiSet::EMPTY;
+    };
+    let receiver = atom[..at].trim();
+    let receiver = receiver
+        .strip_suffix(".as_str()")
+        .or_else(|| receiver.strip_suffix(".as_ref()"))
+        .unwrap_or(receiver);
+    let is_name = !receiver.is_empty()
+        && !receiver.starts_with(|c: char| c.is_ascii_digit())
+        && receiver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !is_name {
+        return AsciiSet::EMPTY;
+    }
+    let after = &atom[at + METHOD.len()..];
+    let Some(close) = closing_paren_of_open_call(after) else {
+        return AsciiSet::EMPTY;
+    };
+    if !after[close + 1..].trim().is_empty() {
+        return AsciiSet::EMPTY;
+    }
+    let arg = after[..close].trim();
+    let is_separator = |lit: &str| lit == "/" || lit == "\\";
+    // `&['/', '\\'][..]` slices the array; the members are the same.
+    let unsliced = arg.strip_suffix("[..]").unwrap_or(arg);
+    let list = unsliced
+        .strip_prefix("&[")
+        .or_else(|| unsliced.strip_prefix('['))
+        .and_then(|rest| rest.strip_suffix(']'));
+    match list {
+        Some(items) => {
+            let mut out = AsciiSet::EMPTY;
+            let mut rest = items;
+            while !rest.trim().is_empty() {
+                let (item, tail) = match top_level_comma(rest) {
+                    Some(i) => (&rest[..i], &rest[i + 1..]),
+                    None => (rest, ""),
+                };
+                if let Some(lit) = whole_literal(item)
+                    && is_separator(&lit)
+                {
+                    out = out.union(AsciiSet::of_str(&lit));
+                }
+                rest = tail;
+            }
+            out
+        }
+        None => match whole_literal(arg) {
+            Some(lit) if is_separator(&lit) => AsciiSet::of_str(&lit),
+            _ => AsciiSet::EMPTY,
+        },
+    }
+}
+
+/// The value of a string or char literal that makes up all of `text`.
+fn whole_literal(text: &str) -> Option<String> {
+    let t = text.trim();
+    let lit = extract_first_string_literal(t)?;
+    let quote = t.as_bytes()[0];
+    let bytes = t.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            break;
+        }
+        i += 1;
+    }
+    (i + 1 == t.len()).then_some(lit)
+}
+
+/// The atom of a disjunction clause is false whenever the clause is: no
+/// top-level conjunction, no sentinel comparison that moves the edge, no
+/// doubled negation.
+fn atom_holds_false_on_false_edge(clause: &str) -> bool {
+    if has_top_level_and(clause) {
+        return false;
+    }
+    match sentinel_comparison_polarity(clause) {
+        SentinelPolarity::NoComparison | SentinelPolarity::Same => {}
+        SentinelPolarity::Flip | SentinelPolarity::Opaque => return false,
+    }
+    !strip_leading_not(clause).is_some_and(|r| strip_leading_not(r).is_some())
+}
+
+/// Peel redundant outer parens and a whole-condition `!( ... )` /
+/// `not ( ... )` so the disjunction inside can be split into clauses.
+/// The peeled negation is the one AST-level `condition_negated` already
+/// reports, so dropping it here does not change polarity for callers.
+fn peel_condition_wrappers(text: &str) -> &str {
+    let mut cur = strip_outer_parens(text.trim());
+    if let Some(rest) = strip_leading_not(cur) {
+        let rest = rest.trim_start();
+        if rest.starts_with('(') {
+            let inner = strip_outer_parens(rest);
+            if inner.len() < rest.len() {
+                cur = inner;
+            }
+        }
+    }
+    cur
+}
+
+/// Strip a leading boolean negation (`!x`, `not x`), returning the rest.
+/// `!=` is a comparison, not a negation, and is left alone.
+pub(crate) fn strip_leading_not(text: &str) -> Option<&str> {
+    let t = text.trim_start();
+    if let Some(rest) = t.strip_prefix('!') {
+        if rest.starts_with('=') {
+            return None;
+        }
+        return Some(rest);
+    }
+    let lower_prefix = t.get(..4).map(|p| p.to_ascii_lowercase());
+    if lower_prefix.as_deref() == Some("not ") {
+        return Some(&t[4..]);
+    }
+    None
+}
+
+/// Repeatedly strip one pair of parens that wraps the whole text.  A
+/// leading `(` whose matching `)` closes before the end (`(a) || (b)`)
+/// is not a wrapper and stops the strip.
+pub(crate) fn strip_outer_parens(text: &str) -> &str {
+    let mut cur = text.trim();
+    while cur.starts_with('(') && cur.ends_with(')') {
+        match matching_close_paren(cur) {
+            Some(close) if close == cur.len() - 1 => cur = cur[1..close].trim(),
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Byte index of the `)` matching the `(` at index 0, skipping string
+/// literals.
+fn matching_close_paren(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when `text` has a conjunction (`&&`, or the Python / Ruby / PHP
+/// keyword `and`) outside parens and string literals.
+pub(crate) fn has_top_level_and(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'&' if depth == 0 && bytes.get(i + 1) == Some(&b'&') => return true,
+            b'a' | b'A'
+                if depth == 0
+                    && i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && bytes
+                        .get(i..i + 3)
+                        .is_some_and(|w| w.eq_ignore_ascii_case(b"and"))
+                    && bytes.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Split `text` on top-level conjunctions (`&&`, or the keyword `and`),
+/// the same operators [`has_top_level_and`] detects.
+pub(crate) fn split_top_level_and(text: &str) -> smallvec::SmallVec<[&str; 4]> {
+    let mut out: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
+    let bytes = text.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'&' if depth == 0 && bytes.get(i + 1) == Some(&b'&') => {
+                out.push(&text[last..i]);
+                last = i + 2;
+                i += 2;
+                continue;
+            }
+            b'a' | b'A'
+                if depth == 0
+                    && i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && bytes
+                        .get(i..i + 3)
+                        .is_some_and(|w| w.eq_ignore_ascii_case(b"and"))
+                    && bytes.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()) =>
+            {
+                out.push(&text[last..i]);
+                last = i + 3;
+                i += 3;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&text[last..]);
     out
 }
 
@@ -495,7 +839,7 @@ pub fn classify_path_rejection_axes(text: &str) -> smallvec::SmallVec<[PathRejec
 /// (returns `true`) or still needs to flip the safe-arm polarity for
 /// polarity-blind atoms like `!path.contains("..")` (returns `false`).
 pub(crate) fn cond_has_pre_negated_islocal_clause(text: &str) -> bool {
-    for clause in split_top_level_or(text) {
+    for clause in split_top_level_or(peel_condition_wrappers(text)) {
         if has_negated_filepath_is_local(clause.trim()) {
             return true;
         }
@@ -546,16 +890,24 @@ fn classify_path_rejection_atom(clause: &str) -> PathRejection {
     // `.starts_with('/')` (Rust) / `.startsWith("/")` (JS/TS/Java) /
     // `.startswith("/")` (Python) / `.start_with?("/")` (Ruby) /
     // `strings.HasPrefix(s, "/")` (Go).
-    if let Some(needle) = extract_starts_with_arg(clause)
-        && (needle == "/" || needle == "\\")
-    {
-        return PathRejection::AbsoluteSlash;
+    if let Some(needle) = extract_starts_with_arg(clause) {
+        if needle == "/" || needle == "\\" {
+            return PathRejection::AbsoluteSlash;
+        }
+        // Only the bare `..` prefix test rejects every leading-dotdot
+        // form: a normalised path can be exactly `..`, or use `\` as the
+        // separator, and neither starts with `../`.
+        if needle == ".." {
+            return PathRejection::LeadingDotDot;
+        }
     }
     // `.is_absolute()` (Rust) / `.isAbsolute()` (Java
-    // `Paths.get(s).isAbsolute()`) / `os.path.isabs(s)` (Python) /
+    // `Paths.get(s).isAbsolute()`) / `path.isAbsolute(s)` (Node) /
+    // `Pathname#absolute?` (Ruby) / `os.path.isabs(s)` (Python) /
     // `filepath.IsAbs(s)` (Go).
     if clause.contains(".is_absolute()")
-        || clause.contains(".isAbsolute()")
+        || clause.contains(".isAbsolute(")
+        || clause.contains(".absolute?")
         || clause.contains("os.path.isabs(")
         || clause.contains("filepath.IsAbs(")
     {
@@ -635,7 +987,7 @@ fn has_python_dotdot_in(clause: &str) -> bool {
 /// inside string literals or nested parentheses.  Also recognises Python's
 /// keyword form ` or ` (whitespace-bounded) at top level so OR-chain
 /// rejection idioms are decomposed identically across languages.
-fn split_top_level_or(text: &str) -> smallvec::SmallVec<[&str; 4]> {
+pub(crate) fn split_top_level_or(text: &str) -> smallvec::SmallVec<[&str; 4]> {
     let mut out: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
     let bytes = text.as_bytes();
     let mut depth: i32 = 0;
@@ -722,7 +1074,197 @@ fn split_top_level_or(text: &str) -> smallvec::SmallVec<[&str; 4]> {
 ///   motivating example.
 /// * `None` otherwise.
 pub fn classify_path_assertion(text: &str) -> PathAssertion {
-    let trimmed = text.trim();
+    let trimmed = strip_outer_parens(text.trim());
+    // A whole-condition `!( ... )` is the AST-level negation the caller
+    // already folds into the edge choice, so the text inside decides.
+    if let Some(rest) = strip_leading_not(trimmed) {
+        let rest = rest.trim_start();
+        let inner = strip_outer_parens(rest);
+        if rest.starts_with('(') && inner.len() < rest.len() {
+            return classify_path_assertion(inner);
+        }
+    }
+    // `||` binds looser than `&&`, so it is split first: in `A && B || C` the
+    // true edge is also reached when `C` alone holds and no clause of `A && B`
+    // may lock it.  A disjunction (`p === false || !str_starts_with(p, root)`) is false only
+    // when every clause is false, so a clause that tests the root *negatively*
+    // locks the false edge.  A positive root test inside a disjunction says
+    // nothing about either edge.
+    let clauses = split_top_level_or(trimmed);
+    if clauses.len() > 1 {
+        for clause in clauses {
+            let clause = strip_outer_parens(clause);
+            // `!a && b` is false when `b` is false, so a conjunction clause
+            // says nothing about the false edge.
+            if has_top_level_and(clause) {
+                continue;
+            }
+            let locked_when_false = match strip_leading_not(clause) {
+                Some(rest) => match classify_path_assertion(rest) {
+                    PathAssertion::PrefixLock(root) => Some(root),
+                    _ => None,
+                },
+                None => match classify_path_assertion(clause) {
+                    PathAssertion::PrefixLockUnless(root) => Some(root),
+                    _ => None,
+                },
+            };
+            if let Some(root) = locked_when_false {
+                return PathAssertion::PrefixLockUnless(root);
+            }
+        }
+        return PathAssertion::None;
+    }
+    // A conjunction is true only when every clause is true, so a clause that
+    // tests the root positively locks the true edge.  Its false edge says
+    // nothing, so a negated root test or a `PrefixLockUnless` clause inside
+    // it proves nothing either.
+    let conjuncts = split_top_level_and(trimmed);
+    if conjuncts.len() > 1 {
+        for clause in conjuncts {
+            let clause = strip_outer_parens(clause);
+            if strip_leading_not(clause).is_some() {
+                continue;
+            }
+            if let PathAssertion::PrefixLock(root) = classify_path_assertion(clause) {
+                return PathAssertion::PrefixLock(root);
+            }
+        }
+        return PathAssertion::None;
+    }
+    if let Some(a) = classify_strpos_prefix_check(trimmed) {
+        return a;
+    }
+    // A comparison against a sentinel decides which edge the test holds on:
+    // `p.startsWith(ROOT) === false` is true when `p` is outside the root.
+    // Any `!` bound to the atom is counted by the sentinel classifier; the
+    // single `!` the CFG reports as `condition_negated` is the caller's.
+    let (polarity, extra_not) = match sentinel_comparison_polarity(trimmed) {
+        SentinelPolarity::NoComparison => {
+            // `!!p.startsWith(R)`: the caller folds one `!`, the rest are ours.
+            let mut nots = 0usize;
+            let mut rest = trimmed;
+            while let Some(r) = strip_leading_not(rest) {
+                nots += 1;
+                rest = r;
+            }
+            // A comparison the sentinel table does not know (`=== 0`,
+            // `== other`) proves nothing about the root test.
+            if split_single_comparison(rest).is_some() {
+                return PathAssertion::None;
+            }
+            (SentinelPolarity::Same, nots >= 2 && nots.is_multiple_of(2))
+        }
+        other => (other, false),
+    };
+    let assertion =
+        classify_strip_prefix_atom(trimmed).unwrap_or_else(|| classify_starts_with_atom(trimmed));
+    match (polarity, extra_not) {
+        (SentinelPolarity::Opaque, _) => PathAssertion::None,
+        (SentinelPolarity::Flip, _) | (_, true) => flip_assertion(assertion),
+        _ => assertion,
+    }
+}
+
+/// Rust `p.strip_prefix(root).is_ok()` / `.is_err()` on a bare name `p`.
+/// `Path::strip_prefix` fails exactly when `root` is not a component-wise
+/// prefix of `p`, so `is_ok` locks the true edge and `is_err` the false one.
+/// The lock alone proves nothing about `..`; the sink still needs a
+/// `dotdot = No` proof such as `canonicalize`.  `str::strip_prefix` returns
+/// an `Option` (`is_some` / `is_none`) and is a byte-wise test, so it is not
+/// read here.
+fn classify_strip_prefix_atom(text: &str) -> Option<PathAssertion> {
+    const METHOD: &str = ".strip_prefix(";
+    let mut atom = text.trim();
+    // `if let Ok(rel) = p.strip_prefix(root)`: the pattern decides the edge.
+    let mut let_binding = None;
+    if let Some(rest) = atom.strip_prefix("let ") {
+        let (pattern, value) = rest.split_once('=')?;
+        let pattern = pattern.trim();
+        let inner = |variant: &str| {
+            let body = pattern.strip_prefix(variant)?.strip_prefix('(')?;
+            let body = body.strip_suffix(')')?.trim();
+            (body == "_" || is_plain_ident(body)).then_some(())
+        };
+        let_binding = if inner("Ok").is_some() {
+            Some(true)
+        } else if inner("Err").is_some() {
+            Some(false)
+        } else {
+            return None;
+        };
+        atom = value.trim();
+    } else {
+        while let Some(rest) = strip_leading_not(atom) {
+            atom = rest.trim_start();
+        }
+    }
+    let at = atom.find(METHOD)?;
+    let receiver = atom[..at].trim();
+    let receiver = receiver.strip_suffix(".as_path()").unwrap_or(receiver);
+    if !is_plain_ident(receiver) {
+        return None;
+    }
+    let after = &atom[at + METHOD.len()..];
+    let close = closing_paren_of_open_call(after)?;
+    let root_arg = after[..close].trim();
+    if root_arg.is_empty() {
+        return None;
+    }
+    let locked_when_true = match (let_binding, after[close + 1..].trim()) {
+        (Some(ok), "") => ok,
+        (None, ".is_ok()") => true,
+        (None, ".is_err()") => false,
+        _ => return None,
+    };
+    let root = whole_literal(root_arg)
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| OPAQUE_PREFIX_LOCK.to_string());
+    Some(if locked_when_true {
+        PathAssertion::PrefixLock(root)
+    } else {
+        PathAssertion::PrefixLockUnless(root)
+    })
+}
+
+/// A Rust or C-family identifier: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_plain_ident(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// True when the condition tests a Rust `Path::strip_prefix` result, the
+/// component-wise prefix test read by [`classify_path_assertion`], and no
+/// `starts_with`, whose lock on a `str` receiver is byte-wise.
+pub fn is_strip_prefix_test(text: &str) -> bool {
+    text.contains(".strip_prefix(") && !text.contains(".starts_with(")
+}
+
+/// The bare name `p` that `p.strip_prefix(..)` (or `p.as_path().strip_prefix`)
+/// is called on, the first time the condition makes such a call.
+pub fn strip_prefix_receiver(text: &str) -> Option<&str> {
+    let at = text.find(".strip_prefix(")?;
+    let before = text[..at].trim_end();
+    let before = before.strip_suffix(".as_path()").unwrap_or(before);
+    let start = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |i| i + 1);
+    let name = &before[start..];
+    is_plain_ident(name).then_some(name)
+}
+
+/// Swap the edge a root lock holds on.
+fn flip_assertion(a: PathAssertion) -> PathAssertion {
+    match a {
+        PathAssertion::PrefixLock(root) => PathAssertion::PrefixLockUnless(root),
+        PathAssertion::PrefixLockUnless(root) => PathAssertion::PrefixLock(root),
+        PathAssertion::None => PathAssertion::None,
+    }
+}
+
+/// Lock for a single `starts_with`-style call, ignoring any wrapper around it.
+fn classify_starts_with_atom(trimmed: &str) -> PathAssertion {
     match extract_starts_with_arg(trimmed) {
         Some(needle) if needle.len() >= 2 => PathAssertion::PrefixLock(needle),
         // Single-char literal (`"/"`, `"\\"`) is an absolute-axis
@@ -738,6 +1280,82 @@ pub fn classify_path_assertion(text: &str) -> PathAssertion {
         }
         None => PathAssertion::None,
     }
+}
+
+/// Byte index of the `)` that closes a call whose `(` precedes `text`,
+/// skipping nested parens and string literals.
+fn closing_paren_of_open_call(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth: i32 = 1;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// PHP prefix test spelled with `strpos`: `strpos($p, $root) === 0` holds
+/// when `$p` starts with `$root`, `strpos($p, $root) !== 0` when it does not.
+/// The loose `==` / `!=` forms are not prefix tests (see below).
+/// Returns the lock for the branch the comparison selects, or `None` when the
+/// text is not that shape or the needle is empty or a single character (a
+/// lone `/` is an absolute-path test, not a root).
+fn classify_strpos_prefix_check(text: &str) -> Option<PathAssertion> {
+    let idx = text.find("strpos(")?;
+    let inner = &text[idx + "strpos(".len()..];
+    let comma = top_level_comma(inner)?;
+    let after_comma = &inner[comma + 1..];
+    let close = closing_paren_of_open_call(after_comma)?;
+    let needle_expr = after_comma[..close].trim();
+    let rest = after_comma[close + 1..].trim_start();
+    // Only the strict comparisons: `strpos` returns `false` when the needle
+    // is absent, and `false == 0` holds in PHP, so a loose `== 0` is also
+    // true for a path outside the root.
+    let (is_equal, rest) = if let Some(r) = rest.strip_prefix("===") {
+        (true, r)
+    } else {
+        (false, rest.strip_prefix("!==")?)
+    };
+    let rest = rest.trim_start();
+    if !rest.starts_with('0')
+        || rest[1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.')
+    {
+        return None;
+    }
+    let root = match extract_first_string_literal(needle_expr) {
+        Some(lit) if lit.len() >= 2 => lit,
+        Some(_) => return None,
+        None if !needle_expr.is_empty() => OPAQUE_PREFIX_LOCK.to_string(),
+        None => return None,
+    };
+    Some(if is_equal {
+        PathAssertion::PrefixLock(root)
+    } else {
+        PathAssertion::PrefixLockUnless(root)
+    })
 }
 
 /// Recognise a *structural* one-argument enum-variant constructor.
@@ -877,33 +1495,213 @@ pub fn is_zero_arg_allocator_for_lang(lang: crate::symbol::Lang, _callee: &str) 
     false
 }
 
+/// PathFact after a *lexical* normalisation (`normpath`, `normalize`,
+/// `filepath.Clean`, `cleanpath`).  Lexical cleaning folds `a/../b` and drops
+/// `.` segments, but a `..` with no parent to cancel survives at the start of
+/// a relative path (`normpath("../../etc")` is `../../etc`).  Only a rooted
+/// input loses every `..`, since `/..` is `/`.
+fn lexically_normalized(input: &PathFact) -> PathFact {
+    let mut f = input.clone();
+    f.normalized = Tri::Yes;
+    if input.absolute == Tri::Yes {
+        f.dotdot = Tri::No;
+    }
+    f
+}
+
+/// PathFact after resolving to an absolute path with `..` folded
+/// (`realpath`, `abspath`, `expand_path`, `Abs`).
+fn resolved_absolute(input: &PathFact) -> PathFact {
+    let mut f = input.clone();
+    f.normalized = Tri::Yes;
+    f.dotdot = Tri::No;
+    f.absolute = Tri::Yes;
+    f
+}
+
+/// PathFact of a path-join result (`path.join`, `filepath.Join`).  The join
+/// cleans what it builds, but says nothing about where the first segment
+/// points, so only the `normalized` axis is known.
+fn joined_normalized() -> PathFact {
+    let mut f = PathFact::top();
+    f.normalized = Tri::Yes;
+    f
+}
+
+/// PathFact after taking the final path component (`basename`, `filepath.Base`):
+/// no directory part survives, so the result is relative and carries no
+/// root.  The leaf can still be `..` itself (`basename("a/..")`), and a later
+/// segment joined after it climbs out (`join(root, "..", "x")`), so the `..`
+/// axis is only as known as the input's.  The `basename` label rules clear
+/// the FILE_IO taint for the single-leaf use; this fact does not claim more.
+fn leaf_component(input: &PathFact) -> PathFact {
+    let mut f = input.clone();
+    f.absolute = Tri::No;
+    f.prefix_lock = None;
+    f
+}
+
+/// Rust: true when every call named in `callee` (the chain, its arguments and
+/// closures) hands on the text of its input unchanged or places it whole in a
+/// path: string and path conversions, the `Option` / `Result` unwraps, the
+/// std path and string constructors, `join`, `format!` and `canonicalize`.
+/// Any other call (`urlencoding::decode`, `replace`, `trim`, a helper of the
+/// program) may turn text that passed a path check into `..` or a root.
+pub fn rust_call_keeps_path_text(callee: &str) -> bool {
+    let bytes = callee.as_bytes();
+    let mut names: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+            b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+            }
+            b'(' => names.push(rust_call_name_before(&callee[..i])),
+            _ => {}
+        }
+        i += 1;
+    }
+    names.push(rust_call_name_before(callee));
+    names
+        .iter()
+        .all(|name| name.is_empty() || rust_call_keeps_text(name))
+}
+
+/// The path of the function or method whose argument list opens right after
+/// `text`: `a.b::<T>` gives `b`, `Path::new` gives `Path::new`, `format!`
+/// gives `format`.  Empty for a grouping or tuple parenthesis.
+fn rust_call_name_before(text: &str) -> &str {
+    let mut end = text.trim_end();
+    end = end.strip_suffix('!').unwrap_or(end);
+    if end.ends_with('>') {
+        let mut depth = 0usize;
+        for (at, c) in end.char_indices().rev() {
+            match c {
+                '>' => depth += 1,
+                '<' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = &end[..at];
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        end = end.strip_suffix("::").unwrap_or(end);
+    }
+    let start = end
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    end[start..].trim_start_matches(':')
+}
+
+fn rust_call_keeps_text(name: &str) -> bool {
+    let mut parts = name.rsplit("::");
+    let method = parts.next().unwrap_or(name);
+    let owner = parts.next();
+    match owner {
+        None => matches!(
+            method,
+            "to_string"
+                | "to_owned"
+                | "clone"
+                | "cloned"
+                | "as_str"
+                | "as_ref"
+                | "as_path"
+                | "as_os_str"
+                | "as_bytes"
+                | "as_deref"
+                | "to_path_buf"
+                | "to_str"
+                | "to_string_lossy"
+                | "to_os_string"
+                | "to_vec"
+                | "into"
+                | "into_owned"
+                | "into_string"
+                | "into_os_string"
+                | "into_path_buf"
+                | "borrow"
+                | "deref"
+                | "display"
+                | "unwrap"
+                | "expect"
+                | "unwrap_or"
+                | "unwrap_or_default"
+                | "ok"
+                | "ok_or"
+                | "map_err"
+                | "join"
+                | "canonicalize"
+                | "to_lowercase"
+                | "to_uppercase"
+                | "to_ascii_lowercase"
+                | "to_ascii_uppercase"
+                | "format"
+                | "Some"
+                | "Ok"
+        ),
+        Some(owner) => matches!(
+            (owner, method),
+            (
+                "Path" | "PathBuf" | "OsStr" | "OsString" | "String" | "Box" | "Rc" | "Arc" | "Cow",
+                "new" | "from"
+            ) | ("String", "from_utf8" | "from_utf8_lossy")
+                | ("str", "from_utf8")
+                | ("fs", "canonicalize")
+                | ("std" | "alloc", "format")
+        ),
+    }
+}
+
 /// Rust path-primitive classifier, `fs::canonicalize`, `Path::new`,
 /// `PathBuf::from`, identity-string conversions.
 pub fn classify_path_primitive_rust(callee: &str, input_fact: &PathFact) -> Option<PathFact> {
     // Accept both path-qualified (`std::fs::canonicalize`, `fs::canonicalize`)
     // and bare-leaf (`canonicalize`, produced from `p.canonicalize()` method
-    // calls after normalisation) forms.
-    let leaf = rightmost_segment(callee);
+    // calls after normalisation) forms.  A chained call keeps the whole chain
+    // as its callee text (`base.join(f).canonicalize().unwrap()`), so the
+    // adapters that hand back the `Ok` value unchanged are peeled first.
+    let peeled = crate::ssa::type_facts::peel_suffix_with(callee, is_ok_value_adapter);
+    let leaf = rightmost_segment(&peeled);
+    // The input is the chain's first operand.  A call in the chain that can
+    // rewrite text (`decode(&p).decode_utf8_lossy().to_string()`) leaves its
+    // axes behind: the result is a path of unknown shape.
+    let unknown = PathFact::top();
+    let input_fact = if rust_call_keeps_path_text(callee) {
+        input_fact
+    } else {
+        &unknown
+    };
     match leaf {
         // `fs::canonicalize(p)` / `p.canonicalize()`:
         //   normalized = Yes, dotdot = No, absolute = Yes.  The result is
         //   an absolute, fully-resolved path; combined with a prefix-lock
         //   via `.starts_with(root)`, this is the standard Rust
         //   path-containment idiom.
-        "canonicalize" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
+        "canonicalize" => Some(resolved_absolute(input_fact)),
         // `Path::new(s)` / `PathBuf::from(s)`:
         //   pass-through of the input's PathFact so downstream `starts_with`
         //   checks against a Path/PathBuf value still see the underlying
         //   string's narrowed axes.  No axis is forced, wrapping does not
         //   sanitize on its own.
         "new" | "from" => {
-            if callee_contains_segment(callee, "Path") || callee_contains_segment(callee, "PathBuf")
+            if callee_contains_segment(&peeled, "Path")
+                || callee_contains_segment(&peeled, "PathBuf")
             {
                 Some(input_fact.clone())
             } else {
@@ -934,32 +1732,19 @@ pub fn classify_path_primitive_python(callee: &str, input_fact: &PathFact) -> Op
     let leaf = rightmost_segment(callee);
     match leaf {
         // `os.path.normpath(s)` / `posixpath.normpath(s)` / `ntpath.normpath`:
-        //   Resolves `..` segments syntactically.  dotdot = No.
-        //   Does not make absolute.
-        "normpath" => {
-            let mut f = input_fact.clone();
-            f.dotdot = Tri::No;
-            f.normalized = Tri::Yes;
-            Some(f)
-        }
+        //   Resolves `..` segments syntactically, but a leading `..` of a
+        //   relative path survives (see `lexically_normalized`).  Does not
+        //   make the path absolute.
+        "normpath" => Some(lexically_normalized(input_fact)),
         // `os.path.realpath(s)` / `pathlib.Path.resolve()`:
         //   Resolves symlinks AND `..` AND yields an absolute path.
         //   normalized = Yes, dotdot = No, absolute = Yes.
-        "realpath" | "resolve" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
+        "realpath" | "resolve" => Some(resolved_absolute(input_fact)),
         // `os.path.abspath(s)`:
-        //   Returns an absolute version of the input.  absolute = Yes.
-        //   Does NOT clear `..` (abspath joins with cwd; trailing `..` survives).
-        "abspath" => {
-            let mut f = input_fact.clone();
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
+        //   `normpath(join(getcwd(), s))`: absolute, with `..` folded.
+        "abspath" => Some(resolved_absolute(input_fact)),
+        // `os.path.basename(s)`: the final component only.
+        "basename" => Some(leaf_component(input_fact)),
         // Identity conversions: `str(p)` / `Path(s)` / `os.fspath(s)` re-bind
         // the same logical path.
         "fspath" | "PurePath" | "PurePosixPath" | "PureWindowsPath" => Some(input_fact.clone()),
@@ -973,22 +1758,21 @@ pub fn classify_path_primitive_js(callee: &str, input_fact: &PathFact) -> Option
     let leaf = rightmost_segment(callee);
     match leaf {
         // `path.normalize(p)`:
-        //   Resolves `..` syntactically.  dotdot = No.
-        "normalize" => {
-            let mut f = input_fact.clone();
-            f.dotdot = Tri::No;
-            f.normalized = Tri::Yes;
-            Some(f)
-        }
+        //   Resolves `..` syntactically; a leading `..` of a relative path
+        //   survives (see `lexically_normalized`).
+        "normalize" => Some(lexically_normalized(input_fact)),
         // `path.resolve(p)`:
         //   Resolves to an absolute path, collapsing `..`.
         //   normalized = Yes, dotdot = No, absolute = Yes.
-        "resolve" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
+        "resolve" => Some(resolved_absolute(input_fact)),
+        // `path.basename(p)`: the final component only.
+        "basename" => Some(leaf_component(input_fact)),
+        // `path.join(a, b)` normalizes its result (`..` folded, `.` dropped),
+        // so a prefix check on the joined value rules out a leading `..`.
+        // Matched on the qualified name: `[].join` / `Array.prototype.join`
+        // build strings, not paths.
+        "join" if matches!(callee, "path.join" | "path.posix.join" | "path.win32.join") => {
+            Some(joined_normalized())
         }
         _ => None,
     }
@@ -1000,23 +1784,18 @@ pub fn classify_path_primitive_go(callee: &str, input_fact: &PathFact) -> Option
     let leaf = rightmost_segment(callee);
     match leaf {
         // `filepath.Clean(p)`:
-        //   Lexical normalisation that resolves `..`.  dotdot = No.
-        "Clean" => {
-            let mut f = input_fact.clone();
-            f.dotdot = Tri::No;
-            f.normalized = Tri::Yes;
-            Some(f)
-        }
+        //   Lexical normalisation: a leading `..` of a relative path
+        //   survives (see `lexically_normalized`).
+        "Clean" => Some(lexically_normalized(input_fact)),
         // `filepath.Abs(p)`:
         //   Returns an absolute path (also calls Clean).
         //   normalized = Yes, dotdot = No, absolute = Yes.
-        "Abs" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
+        "Abs" => Some(resolved_absolute(input_fact)),
+        // `filepath.Base(p)`: the final element only.
+        "Base" => Some(leaf_component(input_fact)),
+        // `filepath.Join(a, b, ...)` cleans its result.  Matched on the
+        // qualified name: `strings.Join` builds strings, not paths.
+        "Join" if matches!(callee, "filepath.Join" | "path.Join") => Some(joined_normalized()),
         _ => None,
     }
 }
@@ -1027,13 +1806,9 @@ pub fn classify_path_primitive_java(callee: &str, input_fact: &PathFact) -> Opti
     let leaf = rightmost_segment(callee);
     match leaf {
         // `Path.normalize()`:
-        //   Lexical normalisation that resolves `..`.
-        "normalize" => {
-            let mut f = input_fact.clone();
-            f.dotdot = Tri::No;
-            f.normalized = Tri::Yes;
-            Some(f)
-        }
+        //   Lexical normalisation: a leading `..` of a relative path
+        //   survives (see `lexically_normalized`).
+        "normalize" => Some(lexically_normalized(input_fact)),
         // `Path.toAbsolutePath()`:
         //   Returns an absolute path.
         "toAbsolutePath" => {
@@ -1043,13 +1818,11 @@ pub fn classify_path_primitive_java(callee: &str, input_fact: &PathFact) -> Opti
         }
         // `Path.toRealPath()`:
         //   Resolves symlinks and `..`, returns absolute path.
-        "toRealPath" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
+        "toRealPath" => Some(resolved_absolute(input_fact)),
+        // `Path.toFile()` / `File.toPath()` / `Path.toString()` /
+        // `File.getPath()` re-wrap the same path, so a containment check on
+        // the `Path` still holds for the `File` handed to the sink.
+        "toFile" | "toPath" | "toString" | "getPath" => Some(input_fact.clone()),
         _ => None,
     }
 }
@@ -1060,21 +1833,13 @@ pub fn classify_path_primitive_ruby(callee: &str, input_fact: &PathFact) -> Opti
     match leaf {
         // `File.expand_path(s)`:
         //   Returns an absolute path with `..` collapsed.
-        "expand_path" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
+        "expand_path" => Some(resolved_absolute(input_fact)),
         // `Pathname#cleanpath`:
-        //   Lexical normalisation that resolves `..`.
-        "cleanpath" => {
-            let mut f = input_fact.clone();
-            f.dotdot = Tri::No;
-            f.normalized = Tri::Yes;
-            Some(f)
-        }
+        //   Lexical normalisation: a leading `..` of a relative path
+        //   survives (see `lexically_normalized`).
+        "cleanpath" => Some(lexically_normalized(input_fact)),
+        // `File.basename(s)`: the final component only.
+        "basename" => Some(leaf_component(input_fact)),
         _ => None,
     }
 }
@@ -1087,23 +1852,9 @@ pub fn classify_path_primitive_php(callee: &str, input_fact: &PathFact) -> Optio
         //   Resolves symlinks and `..`, returns absolute path.  Returns
         //   `false` if the file doesn't exist, but on the success path
         //   (which is what reaches a sink), it produces a clean absolute path.
-        "realpath" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
-        // `basename($s)`:
-        //   Strips directory components, guaranteed to contain no `..`
-        //   (basename of `..` is `..`, but basename of any traversal-
-        //   prefixed path is just the leaf).  Conservative: clear dotdot.
-        "basename" => {
-            let mut f = input_fact.clone();
-            f.dotdot = Tri::No;
-            f.absolute = Tri::No;
-            Some(f)
-        }
+        "realpath" => Some(resolved_absolute(input_fact)),
+        // `basename($s)`: the final component only.
+        "basename" => Some(leaf_component(input_fact)),
         _ => None,
     }
 }
@@ -1115,18 +1866,21 @@ pub fn classify_path_primitive_c_cpp(callee: &str, input_fact: &PathFact) -> Opt
     match leaf {
         // POSIX `realpath(in, out)` / C++ `std::filesystem::canonical(p)`:
         //   Resolves to absolute canonical path.
-        "realpath" | "canonical" => {
-            let mut f = input_fact.clone();
-            f.normalized = Tri::Yes;
-            f.dotdot = Tri::No;
-            f.absolute = Tri::Yes;
-            Some(f)
-        }
+        "realpath" | "canonical" => Some(resolved_absolute(input_fact)),
         _ => None,
     }
 }
 
 // ── Text helpers (kept in sync with path_state.rs's parsing style) ─────
+
+/// Rust adapters that pass the `Ok` / `Some` value through unchanged:
+/// the identity conversions plus the error-side adapters `map_err`,
+/// `context` and `with_context`.  `unwrap_or(x)` and `unwrap_or_else(f)` are
+/// not here: their fallback value is another path.
+fn is_ok_value_adapter(segment: &str) -> bool {
+    crate::ssa::type_facts::is_identity_method(segment)
+        || matches!(segment, "map_err" | "context" | "with_context")
+}
 
 fn rightmost_segment(s: &str) -> &str {
     let after_colons = s.rsplit("::").next().unwrap_or(s);
@@ -1156,12 +1910,7 @@ fn extract_contains_arg(text: &str) -> Option<String> {
     // Tier 2: free-function form with the receiver as first arg.  We can't
     // recover the receiver from the text (the lowering already records it
     // in `condition_vars`); we just need the literal needle to classify.
-    for prefix in [
-        "strings.Contains(",
-        "strings.HasPrefix(",
-        "strings.Index(",
-        "strstr(",
-    ] {
+    for prefix in ["strings.Contains(", "strings.Index(", "strstr("] {
         if let Some(idx) = text.find(prefix) {
             // Skip past the first argument (receiver), the literal needle
             // is the second arg, separated by a comma.  Find the comma at
@@ -1185,30 +1934,269 @@ fn extract_contains_arg(text: &str) -> Option<String> {
 ///   * Python: `r.startswith("/")`
 ///   * Go: `strings.HasPrefix(r, "/")`
 fn extract_starts_with_arg(text: &str) -> Option<String> {
-    for method in [
-        ".starts_with(",
-        ".start_with?(",
-        ".startsWith(",
-        ".startswith(",
-    ] {
+    for method in STARTS_WITH_METHODS {
         if let Some(idx) = text.find(method)
-            && let Some(s) = extract_first_string_literal(&text[idx + method.len()..])
+            && let Some(s) = extract_sole_string_literal(&text[idx + method.len()..])
         {
             return Some(s);
         }
     }
-    // Go free-function form `strings.HasPrefix(r, "/")`, second arg.
-    if let Some(idx) = text.find("strings.HasPrefix(") {
-        let inner = &text[idx + "strings.HasPrefix(".len()..];
-        if let Some(comma_idx) = top_level_comma(inner) {
-            let after_comma = &inner[comma_idx + 1..];
-            if let Some(s) = extract_first_string_literal(after_comma) {
-                return Some(s);
+    // Free-function forms with the receiver first and the prefix second:
+    // Go `strings.HasPrefix(r, "/")`, PHP `str_starts_with($r, "/")`.
+    for func in STARTS_WITH_FUNCTIONS {
+        if let Some(idx) = text.find(func) {
+            let inner = &text[idx + func.len()..];
+            if let Some(comma_idx) = top_level_comma(inner) {
+                let after_comma = &inner[comma_idx + 1..];
+                if let Some(s) = extract_sole_string_literal(after_comma) {
+                    return Some(s);
+                }
             }
         }
     }
     None
 }
+
+/// The raw text of the root argument of the first `starts_with`-style call in
+/// `text` (`ROOT` in `p.startsWith(ROOT)` and `strings.HasPrefix(p, ROOT)`).
+pub fn starts_with_root_arg(text: &str) -> Option<&str> {
+    for method in STARTS_WITH_METHODS {
+        if let Some(idx) = text.find(method) {
+            let after = &text[idx + method.len()..];
+            let close = closing_paren_of_open_call(after)?;
+            let inner = &after[..close];
+            let end = top_level_comma(inner).unwrap_or(inner.len());
+            return Some(inner[..end].trim());
+        }
+    }
+    for func in STARTS_WITH_FUNCTIONS {
+        if let Some(idx) = text.find(func) {
+            let after = &text[idx + func.len()..];
+            let close = closing_paren_of_open_call(after)?;
+            let inner = &after[..close];
+            let comma = top_level_comma(inner)?;
+            let rest = &inner[comma + 1..];
+            let end = top_level_comma(rest).unwrap_or(rest.len());
+            return Some(rest[..end].trim());
+        }
+    }
+    None
+}
+
+/// True when `root` ends with a path separator, so that a path starting with
+/// it is inside the root directory rather than a sibling sharing the prefix
+/// (`/srv/data-x` starts with `/srv/data` but not with `/srv/data/`).
+pub fn root_ends_with_separator(root: &str) -> bool {
+    root.ends_with('/') || root.ends_with('\\')
+}
+
+/// True when a Rust format string builds a path in which every placeholder
+/// fills whole components under a rooted literal directory:
+/// `"/srv/files/{}"`, `"/srv/{}/{name}.json"`.
+///
+/// Each placeholder must follow a `/`, carry no format spec (a fill such as
+/// `{:.>2}` writes dots of its own) and be followed by the end, a `/`, or a
+/// literal run up to the next `/` that holds no other placeholder and is not
+/// `.`.  The literal text holds no `..`.  Under those rules a component of
+/// the result is either literal, or one argument's component, or one
+/// argument's last component joined to a literal run, so it is `..` only
+/// when an argument itself has a `..` component (`"{}{}"` with `.` and `.`
+/// does).  Escaped braces are not read.  The directory before the first
+/// placeholder must name at least one component: under `"/{}"` the argument
+/// picks any absolute path.
+pub fn rust_format_fills_components(template: &str) -> bool {
+    if !template.starts_with('/') || template.contains("{{") || template.contains("}}") {
+        return false;
+    }
+    let head = &template[..template.find('{').unwrap_or(template.len())];
+    if !head
+        .split(['/', '\\'])
+        .any(|component| !component.is_empty() && component != ".")
+    {
+        return false;
+    }
+    let mut literal = String::new();
+    let mut placeholders = 0usize;
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        literal.push_str(&rest[..open]);
+        if !literal.ends_with('/') {
+            return false;
+        }
+        let Some(close) = rest[open..].find('}') else {
+            return false;
+        };
+        let name = &rest[open + 1..open + close];
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        rest = &rest[open + close + 1..];
+        // The run after the placeholder, up to the next separator.
+        let run_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+        let run = &rest[..run_end];
+        if run.contains('{') || run == "." {
+            return false;
+        }
+        // Stands for the argument in the literal text, so that a `.` on each
+        // side of it does not read as `..`.
+        literal.push('\0');
+        placeholders += 1;
+    }
+    literal.push_str(rest);
+    placeholders > 0 && !literal.contains("..") && !literal.contains('}')
+}
+
+/// The path value a `startsWith` guard actually tests, when its receiver is
+/// a chain of path-view methods over a plain variable
+/// (`f.toPath().normalize().toAbsolutePath().startsWith(root)`).
+///
+/// The guard confines the *view*, and every view method returns the same
+/// location as `root`'s variable, so the confinement binds to that
+/// variable.  `resolve`, `getParent` and similar are not views (they build a
+/// different path from new data) and make the receiver unrecognised.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartsWithView {
+    /// The variable at the root of the view chain.
+    pub root: String,
+    /// The chain lexically normalizes or canonicalizes the path, so a passing
+    /// test proves the location has no `..` escaping the locked root.
+    pub normalizes: bool,
+    /// The tested value is a `java.nio.file.Path`, whose `startsWith` compares
+    /// whole name elements.  A `String` view (`getCanonicalPath()`) compares
+    /// characters, so `/base-evil` passes `startsWith("/base")` and the
+    /// guard must not be read as clearing `..`.
+    pub path_valued: bool,
+    /// Callee texts of every call in the argument the receiver is compared
+    /// against (`req.getParameter` in `startsWith(req.getParameter("r"))`).
+    /// The caller checks them for sources: a root the request supplies
+    /// confines nothing.
+    pub root_arg_callees: Vec<String>,
+}
+
+/// Recognise a [`StartsWithView`] in a single (non-compound) guard condition.
+/// Returns `None` for a receiver that is already a bare identifier (the
+/// plain-variable form needs no peeling), for compound conditions, and for
+/// any chain containing a method that is not a view.
+pub fn classify_starts_with_receiver_view(text: &str) -> Option<StartsWithView> {
+    let mut t = strip_outer_parens(text.trim());
+    if let Some(rest) = strip_leading_not(t) {
+        t = strip_outer_parens(rest.trim_start());
+    }
+    if split_top_level_or(t).len() > 1 || split_top_level_and(t).len() > 1 {
+        return None;
+    }
+    let idx = [".startsWith(", ".starts_with("]
+        .iter()
+        .filter_map(|m| t.find(m))
+        .min()?;
+    // Walk back over the receiver expression: identifier chars, dots and
+    // balanced (empty) call parentheses.
+    let bytes = t.as_bytes();
+    let mut start = idx;
+    let mut depth = 0i32;
+    while start > 0 {
+        let b = bytes[start - 1];
+        match b {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ if depth > 0 => {}
+            // A fluent chain may be wrapped across lines.
+            _ if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b.is_ascii_whitespace() => {
+            }
+            _ => break,
+        }
+        start -= 1;
+    }
+    let compact: String = t[start..idx]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let mut expr = compact.as_str();
+    let mut normalizes = false;
+    let mut outermost: Option<&str> = None;
+    let mut peeled = false;
+    while let Some(head) = expr.strip_suffix("()") {
+        let dot = head.rfind('.')?;
+        let name = &head[dot + 1..];
+        match name {
+            "toPath" | "toAbsolutePath" | "toFile" | "getAbsoluteFile" | "getAbsolutePath" => {}
+            "normalize" | "toRealPath" | "getCanonicalFile" | "getCanonicalPath" => {
+                normalizes = true;
+            }
+            _ => return None,
+        }
+        if !peeled {
+            outermost = Some(name);
+            peeled = true;
+        }
+        expr = &head[..dot];
+    }
+    if !peeled || expr.is_empty() {
+        return None;
+    }
+    let ident = expr.strip_prefix("this.").unwrap_or(expr);
+    if !ident
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || ident.as_bytes()[0].is_ascii_digit()
+    {
+        return None;
+    }
+    let path_valued = matches!(
+        outermost,
+        Some("toPath" | "normalize" | "toAbsolutePath" | "toRealPath")
+    );
+    let args = &t[idx..];
+    let args = &args[args.find('(')? + 1..];
+    let arg_text = &args[..closing_paren_of_open_call(args)?];
+    Some(StartsWithView {
+        root: ident.to_string(),
+        normalizes,
+        path_valued,
+        root_arg_callees: call_callee_texts(arg_text),
+    })
+}
+
+/// Callee text (dotted name) of every call in `text`.
+fn call_callee_texts(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'(' {
+            continue;
+        }
+        let mut start = i;
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'.')
+        {
+            start -= 1;
+        }
+        if start < i {
+            out.push(text[start..i].to_string());
+        }
+    }
+    out
+}
+
+/// Method spellings of "this path starts with that root".
+/// `is_relative_to` is Python's `pathlib` containment test.
+const STARTS_WITH_METHODS: [&str; 5] = [
+    ".starts_with(",
+    ".start_with?(",
+    ".startsWith(",
+    ".startswith(",
+    ".is_relative_to(",
+];
+
+/// Free-function spellings, receiver first and prefix second.
+const STARTS_WITH_FUNCTIONS: [&str; 2] = ["strings.HasPrefix(", "str_starts_with("];
 
 /// Detect a `starts_with`-style call with a non-empty argument, where the
 /// argument is *not* recovered as a string literal by
@@ -1223,12 +2211,7 @@ fn has_starts_with_call_with_nonempty_arg(text: &str) -> bool {
     // Method-call forms with parens.  The argument-presence check is
     // simple: after the opening `(`, the first non-whitespace byte must
     // not be `)` (empty arg list).
-    for method in [
-        ".starts_with(",
-        ".start_with?(",
-        ".startsWith(",
-        ".startswith(",
-    ] {
+    for method in STARTS_WITH_METHODS {
         if let Some(idx) = text.find(method) {
             let after = &text[idx + method.len()..];
             if first_non_ws_byte(after).is_some_and(|b| b != b')') {
@@ -1253,14 +2236,17 @@ fn has_starts_with_call_with_nonempty_arg(text: &str) -> bool {
             }
         }
     }
-    // Go free-function form `strings.HasPrefix(<recv>, <prefix>)`.  The
-    // second argument must exist and be non-empty.
-    if let Some(idx) = text.find("strings.HasPrefix(") {
-        let inner = &text[idx + "strings.HasPrefix(".len()..];
-        if let Some(comma_idx) = top_level_comma(inner) {
-            let after_comma = inner[comma_idx + 1..].trim_start();
-            if !after_comma.is_empty() && !after_comma.starts_with(')') {
-                return true;
+    // Free-function forms `strings.HasPrefix(<recv>, <prefix>)` (Go) and
+    // `str_starts_with(<recv>, <prefix>)` (PHP).  The second argument must
+    // exist and be non-empty.
+    for func in STARTS_WITH_FUNCTIONS {
+        if let Some(idx) = text.find(func) {
+            let inner = &text[idx + func.len()..];
+            if let Some(comma_idx) = top_level_comma(inner) {
+                let after_comma = inner[comma_idx + 1..].trim_start();
+                if !after_comma.is_empty() && !after_comma.starts_with(')') {
+                    return true;
+                }
             }
         }
     }
@@ -1312,6 +2298,29 @@ fn top_level_comma(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Like [`extract_first_string_literal`], but only when the literal is the
+/// whole argument (followed by `)` or `,`).  A literal joined to more text
+/// (`"/srv/data" + os.sep`) is not the root's full value.
+fn extract_sole_string_literal(after_open: &str) -> Option<String> {
+    let lit = extract_first_string_literal(after_open)?;
+    let t = after_open.trim_start();
+    let quote = t.as_bytes()[0];
+    let bytes = t.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            break;
+        }
+        i += 1;
+    }
+    let rest = t.get(i + 1..)?.trim_start();
+    matches!(rest.as_bytes().first(), Some(b')' | b',')).then_some(lit)
 }
 
 /// Parse a `"..."` / `'...'` literal at the start of a slice (after an
@@ -1382,6 +2391,15 @@ fn longest_common_prefix(a: &str, b: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rust_call_name_before_skips_a_multibyte_char() {
+        assert_eq!(
+            rust_call_name_before("\u{280}std::fs::read"),
+            "std::fs::read"
+        );
+        assert_eq!(rust_call_name_before("\u{280}"), "");
+    }
+
     use super::*;
 
     // ── LCP helper ──────────────────────────────────────────────────────
@@ -2169,5 +3187,700 @@ mod tests {
         // b ⊑ a because b is strictly more informative.
         assert!(b.leq(&a));
         assert_eq!(b.join(&a), a);
+    }
+
+    #[test]
+    fn rejection_axes_peel_wrapping_parens_and_whole_negation() {
+        let both = [PathRejection::DotDot, PathRejection::AbsoluteSlash];
+        for text in [
+            "(p.includes(\"..\") || p.startsWith(\"/\"))",
+            "!(p.includes(\"..\") || p.startsWith(\"/\"))",
+            "not (\"..\" in p or p.startswith(\"/\"))",
+        ] {
+            let axes = classify_path_rejection_axes(text);
+            assert_eq!(axes.as_slice(), both.as_slice(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejection_axes_skip_conjunction_clauses() {
+        // FALSE of `A and B` says nothing about A.
+        assert!(classify_path_rejection_axes("\"..\" in name and strict").is_empty());
+        assert!(classify_path_rejection_axes("(p.includes(\"..\") && strict)").is_empty());
+        assert_eq!(
+            classify_path_rejection_axes("p.startsWith(\"/\") || (p.includes(\"..\") && strict)")
+                .as_slice(),
+            [PathRejection::AbsoluteSlash].as_slice()
+        );
+    }
+
+    #[test]
+    fn rejection_axes_skip_locally_negated_clause_in_disjunction() {
+        // The FALSE branch of `!a || b` proves `a`, the opposite of the
+        // rejection atom.  A lone negated clause is the whole condition's
+        // negation, which the caller folds in.
+        assert_eq!(
+            classify_path_rejection_axes("!p.includes(\"..\") || p.startsWith(\"/\")").as_slice(),
+            [PathRejection::AbsoluteSlash].as_slice()
+        );
+        assert_eq!(
+            classify_path_rejection_axes("!path.contains(\"..\")").as_slice(),
+            [PathRejection::DotDot].as_slice()
+        );
+        // The pre-negated Go idiom keeps its axes inside a disjunction.
+        let axes =
+            classify_path_rejection_axes("!filepath.IsLocal(p) || strings.HasPrefix(p, \"/\")");
+        assert!(axes.contains(&PathRejection::DotDot));
+        assert!(axes.contains(&PathRejection::IsAbsolute));
+    }
+
+    // ── Lexical normalisers keep a leading `..` ──────────────────────────
+
+    fn unknown() -> PathFact {
+        PathFact::top()
+    }
+
+    fn rooted() -> PathFact {
+        let mut f = PathFact::top();
+        f.absolute = Tri::Yes;
+        f
+    }
+
+    type PrimitiveClassifier = fn(&str, &PathFact) -> Option<PathFact>;
+
+    #[test]
+    fn lexical_normalisers_keep_dotdot_on_relative_input() {
+        let cases: [(&str, PrimitiveClassifier, &str); 5] = [
+            (
+                "python",
+                |c, f| classify_path_primitive_python(c, f),
+                "os.path.normpath",
+            ),
+            (
+                "js",
+                |c, f| classify_path_primitive_js(c, f),
+                "path.normalize",
+            ),
+            (
+                "go",
+                |c, f| classify_path_primitive_go(c, f),
+                "filepath.Clean",
+            ),
+            (
+                "java",
+                |c, f| classify_path_primitive_java(c, f),
+                "p.resolve.normalize",
+            ),
+            (
+                "ruby",
+                |c, f| classify_path_primitive_ruby(c, f),
+                "Pathname.cleanpath",
+            ),
+        ];
+        for (lang, classify, callee) in cases {
+            let out = classify(callee, &unknown()).expect(lang);
+            assert_eq!(out.normalized, Tri::Yes, "{lang}: normalized");
+            assert_eq!(out.dotdot, Tri::Maybe, "{lang}: a leading .. survives");
+            assert!(!out.is_path_traversal_safe(), "{lang}: relative input");
+            // A rooted input loses every `..`.
+            let out = classify(callee, &rooted()).expect(lang);
+            assert_eq!(out.dotdot, Tri::No, "{lang}: rooted input");
+            // An input already proven free of `..` stays so.
+            let clean = PathFact::top().with_dotdot_cleared();
+            assert_eq!(
+                classify(callee, &clean).expect(lang).dotdot,
+                Tri::No,
+                "{lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolving_primitives_clear_dotdot_and_root_the_path() {
+        for (callee, out) in [
+            (
+                "os.path.realpath",
+                classify_path_primitive_python("os.path.realpath", &unknown()),
+            ),
+            (
+                "os.path.abspath",
+                classify_path_primitive_python("os.path.abspath", &unknown()),
+            ),
+            (
+                "Path.resolve",
+                classify_path_primitive_python("Path.resolve", &unknown()),
+            ),
+            (
+                "path.resolve",
+                classify_path_primitive_js("path.resolve", &unknown()),
+            ),
+            (
+                "filepath.Abs",
+                classify_path_primitive_go("filepath.Abs", &unknown()),
+            ),
+            (
+                "File.expand_path",
+                classify_path_primitive_ruby("File.expand_path", &unknown()),
+            ),
+            (
+                "realpath",
+                classify_path_primitive_php("realpath", &unknown()),
+            ),
+            (
+                "fs::canonicalize",
+                classify_path_primitive_rust("fs::canonicalize", &unknown()),
+            ),
+        ] {
+            let out = out.unwrap_or_else(|| panic!("{callee}"));
+            assert_eq!(out.dotdot, Tri::No, "{callee}");
+            assert_eq!(out.absolute, Tri::Yes, "{callee}");
+            assert_eq!(out.normalized, Tri::Yes, "{callee}");
+            // Rooted but not contained: the sink still needs a prefix lock.
+            assert!(!out.is_path_traversal_safe(), "{callee}");
+        }
+    }
+
+    #[test]
+    fn basename_is_a_leaf_in_every_language() {
+        for (callee, out) in [
+            (
+                "path.basename",
+                classify_path_primitive_js("path.basename", &unknown()),
+            ),
+            (
+                "os.path.basename",
+                classify_path_primitive_python("os.path.basename", &unknown()),
+            ),
+            (
+                "File.basename",
+                classify_path_primitive_ruby("File.basename", &unknown()),
+            ),
+            (
+                "filepath.Base",
+                classify_path_primitive_go("filepath.Base", &unknown()),
+            ),
+            (
+                "basename",
+                classify_path_primitive_php("basename", &unknown()),
+            ),
+        ] {
+            let out = out.unwrap_or_else(|| panic!("{callee}"));
+            assert_eq!(out.absolute, Tri::No, "{callee}");
+            assert_eq!(out.prefix_lock, None, "{callee}");
+            // `basename("a/..")` is `..`: the leaf proves nothing about it.
+            assert_eq!(out.dotdot, Tri::Maybe, "{callee}");
+        }
+        // An input already free of `..` stays free of it.
+        let clean = PathFact::top().with_dotdot_cleared();
+        let out = classify_path_primitive_go("filepath.Base", &clean).unwrap();
+        assert!(out.is_path_traversal_safe());
+    }
+
+    #[test]
+    fn java_path_conversions_keep_the_fact() {
+        let mut f = PathFact::top();
+        f.dotdot = Tri::No;
+        f.normalized = Tri::Yes;
+        for callee in ["np.toFile", "f.toPath", "p.toString", "f.getPath"] {
+            let out = classify_path_primitive_java(callee, &f).expect(callee);
+            assert_eq!(out.dotdot, Tri::No, "{callee}");
+            assert_eq!(out.normalized, Tri::Yes, "{callee}");
+        }
+    }
+
+    #[test]
+    fn rust_canonicalize_is_found_through_result_adapters() {
+        for callee in [
+            "base.join.canonicalize.unwrap",
+            "base.join.canonicalize.expect",
+            "base.join.canonicalize.map_err",
+            "base.join.canonicalize.map_err.unwrap",
+            "base.join.canonicalize.context",
+        ] {
+            let out = classify_path_primitive_rust(callee, &unknown()).expect(callee);
+            assert_eq!(out.dotdot, Tri::No, "{callee}");
+            assert_eq!(out.absolute, Tri::Yes, "{callee}");
+        }
+        // The fallback of `unwrap_or*` is another path: not seen through.
+        assert!(
+            classify_path_primitive_rust("base.join.canonicalize.unwrap_or", &unknown()).is_none()
+        );
+    }
+
+    // ── Prefix assertions and rejections for the normalised idioms ───────
+
+    #[test]
+    fn leading_dotdot_is_its_own_rejection_axis() {
+        for cond in [
+            "p.startswith('..')",
+            "p.startsWith(\"..\")",
+            "strings.HasPrefix(p, \"..\")",
+            "p.start_with?('..')",
+        ] {
+            assert_eq!(
+                classify_path_rejection_axes(cond).as_slice(),
+                [PathRejection::LeadingDotDot].as_slice(),
+                "{cond}"
+            );
+        }
+        // A one-separator test misses a normalised `..` and `..\\x`, so it is
+        // not a leading-dotdot rejection.
+        for cond in ["p.startsWith('../')", "strings.HasPrefix(p, \"..\\\\\")"] {
+            assert!(classify_path_rejection_axes(cond).is_empty(), "{cond}");
+        }
+        // Mixed with the absolute test, each clause keeps its axis.
+        let axes = classify_path_rejection_axes("p.startswith('..') or p.startswith('/')");
+        assert!(axes.contains(&PathRejection::LeadingDotDot));
+        assert!(axes.contains(&PathRejection::AbsoluteSlash));
+        assert!(!axes.contains(&PathRejection::DotDot));
+    }
+
+    #[test]
+    fn literal_joined_to_more_text_is_not_the_whole_root() {
+        let lock = |r: &str| PathAssertion::PrefixLock(r.to_string());
+        assert_eq!(
+            classify_path_assertion("p.startswith('/srv/data/')"),
+            lock("/srv/data/")
+        );
+        // The literal is only a fragment of the root, so the lock is opaque.
+        for cond in [
+            "p.startswith('/srv/data' + os.sep)",
+            "p.startswith(\"/srv/data\" + sep)",
+        ] {
+            assert_eq!(
+                classify_path_assertion(cond),
+                lock(OPAQUE_PREFIX_LOCK),
+                "{cond}"
+            );
+        }
+    }
+
+    #[test]
+    fn sentinel_comparison_moves_the_locked_edge() {
+        let lock = |r: &str| PathAssertion::PrefixLock(r.to_string());
+        let unless = |r: &str| PathAssertion::PrefixLockUnless(r.to_string());
+        // Comparisons that keep the polarity of the prefix test.
+        for cond in [
+            "p.startsWith(ROOT) === true",
+            "p.startsWith(ROOT) !== false",
+            "p.startsWith(ROOT) != false",
+            "p.startswith(ROOT) == True",
+            "p.startswith(ROOT) is True",
+            "p.startswith(ROOT) is not False",
+            "true === p.startsWith(ROOT)",
+            "!p.startsWith(ROOT) === false",
+            // A whole-condition `!( ... )` is the caller's `condition_negated`.
+            "!(p.startsWith(ROOT) === true)",
+        ] {
+            assert_eq!(
+                classify_path_assertion(cond),
+                lock(OPAQUE_PREFIX_LOCK),
+                "{cond}"
+            );
+        }
+        // Comparisons that invert it: the lock holds on the false edge.
+        for cond in [
+            "p.startsWith(ROOT) === false",
+            "p.startsWith(ROOT) == false",
+            "p.startsWith(ROOT) !== true",
+            "p.startsWith(ROOT) != true",
+            "p.startswith(ROOT) == False",
+            "p.startswith(ROOT) is False",
+            "p.startswith(ROOT) != True",
+            "p.startswith(ROOT) is not True",
+            "false === p.startsWith(ROOT)",
+            "target.starts_with(base) == false",
+            // The CFG reports one `!` as `condition_negated`; the second is ours.
+            "!!p.startsWith(ROOT)",
+        ] {
+            assert_eq!(
+                classify_path_assertion(cond),
+                unless(OPAQUE_PREFIX_LOCK),
+                "{cond}"
+            );
+        }
+        // An unknown sentinel locks neither edge.
+        for cond in [
+            "p.startsWith(ROOT) === 0",
+            "p.startsWith(ROOT) === undefined",
+            "p.startsWith(ROOT) === other",
+        ] {
+            assert_eq!(classify_path_assertion(cond), PathAssertion::None, "{cond}");
+        }
+        // Clauses of a compound condition carry their own polarity.
+        assert_eq!(
+            classify_path_assertion("p.startsWith(ROOT) === false && ok"),
+            PathAssertion::None
+        );
+        assert_eq!(
+            classify_path_assertion("p.startsWith(ROOT) === false || bad"),
+            unless(OPAQUE_PREFIX_LOCK)
+        );
+    }
+
+    #[test]
+    fn sentinel_comparison_drops_misdirected_rejection_axes() {
+        // `x.includes("..") === false` is true when there is no `..`, so the
+        // axis holds on the true edge, not the false edge the table assumes.
+        for cond in [
+            "x.includes('..') === false",
+            "x.includes('..') == false",
+            "x.includes('..') !== true",
+            "x.__contains__('..') == False",
+            "!!x.includes('..')",
+        ] {
+            assert!(classify_path_rejection_axes(cond).is_empty(), "{cond}");
+        }
+        for cond in [
+            "x.includes('..') === true",
+            "x.includes('..') !== false",
+            "x.includes('..')",
+            "!x.includes('..')",
+        ] {
+            assert_eq!(
+                classify_path_rejection_axes(cond).as_slice(),
+                &[PathRejection::DotDot],
+                "{cond}"
+            );
+        }
+    }
+
+    #[test]
+    fn disjunction_binds_looser_than_conjunction() {
+        // `A && B || C` also takes the true edge when only `C` holds.
+        for cond in [
+            "p.startsWith('/srv/files/') && ok || isAdmin",
+            "strpos($p, '/srv/files/') === 0 && $ok or $admin",
+            "isAdmin || p.startsWith('/srv/files/') && ok",
+        ] {
+            assert_eq!(classify_path_assertion(cond), PathAssertion::None, "{cond}");
+        }
+        // A conjunction clause inside a disjunction does not lock the false edge.
+        assert_eq!(
+            classify_path_assertion("!p.startsWith('/srv/files/') && ok || bad"),
+            PathAssertion::None
+        );
+        // Plain conjunction still locks the true edge.
+        assert_eq!(
+            classify_path_assertion("p.startsWith('/srv/files/') && ok"),
+            PathAssertion::PrefixLock("/srv/files/".to_string())
+        );
+    }
+
+    #[test]
+    fn containment_spellings_attach_a_prefix_lock() {
+        let lit = |s: &str| PathAssertion::PrefixLock(s.to_string());
+        assert_eq!(
+            classify_path_assertion("p.is_relative_to('/srv/files')"),
+            lit("/srv/files")
+        );
+        assert_eq!(
+            classify_path_assertion("p.is_relative_to(base)"),
+            lit(OPAQUE_PREFIX_LOCK)
+        );
+        assert_eq!(
+            classify_path_assertion("str_starts_with($real, '/srv/files/')"),
+            lit("/srv/files/")
+        );
+        assert_eq!(
+            classify_path_assertion("str_starts_with($real, $base)"),
+            lit(OPAQUE_PREFIX_LOCK)
+        );
+    }
+
+    #[test]
+    fn strpos_zero_is_a_prefix_test_with_polarity() {
+        let lit = |s: &str| s.to_string();
+        assert_eq!(
+            classify_path_assertion("strpos($real, '/srv/files/') === 0"),
+            PathAssertion::PrefixLock(lit("/srv/files/"))
+        );
+        assert_eq!(
+            classify_path_assertion("strpos($real, $base) !== 0"),
+            PathAssertion::PrefixLockUnless(lit(OPAQUE_PREFIX_LOCK))
+        );
+        // Not a prefix test: another offset, a lone "/", no comparison, or a
+        // loose comparison (`false == 0` holds, so it also passes when the
+        // root is absent).
+        for cond in [
+            "strpos($real, $base) === 1",
+            "strpos($real, '/') === 0",
+            "strpos($real, $base)",
+            "strpos($real, $base) === false",
+            "strpos($real, $base) == 0",
+            "strpos($real, $base) != 0",
+            "strpos($real, $base) === 0.5",
+        ] {
+            assert_eq!(classify_path_assertion(cond), PathAssertion::None, "{cond}");
+        }
+    }
+
+    #[test]
+    fn disjunction_locks_the_false_edge_through_a_negated_root_test() {
+        let unless = |root: &str| PathAssertion::PrefixLockUnless(root.to_string());
+        assert_eq!(
+            classify_path_assertion("$p === false || !str_starts_with($p, '/srv/files/')"),
+            unless("/srv/files/")
+        );
+        assert_eq!(
+            classify_path_assertion("not p.startswith(BASE) or not os.path.exists(p)"),
+            unless(OPAQUE_PREFIX_LOCK)
+        );
+        assert_eq!(
+            classify_path_assertion("$p === false || strpos($p, $base) !== 0"),
+            unless(OPAQUE_PREFIX_LOCK)
+        );
+        // A positive root test inside a disjunction proves nothing.
+        assert_eq!(
+            classify_path_assertion("p.startswith(BASE) or other"),
+            PathAssertion::None
+        );
+        // Under a whole-condition negation the inner disjunction decides;
+        // the caller flips the edge for the negation.
+        assert_eq!(
+            classify_path_assertion("!($p === false || !str_starts_with($p, '/srv/files/'))"),
+            unless("/srv/files/")
+        );
+    }
+
+    #[test]
+    fn conjunction_locks_only_the_true_edge_of_a_positive_root_test() {
+        assert_eq!(
+            classify_path_assertion("p.startswith('/srv/files/') and os.path.isfile(p)"),
+            PathAssertion::PrefixLock("/srv/files/".to_string())
+        );
+        // The false edge of `A && B` proves neither clause false, so a
+        // negated root test or a strpos `!== 0` inside it locks nothing.
+        for cond in [
+            "!p.startsWith('/srv/files/') && strict",
+            "strpos($p, $base) !== 0 && $strict",
+            "not p.startswith(BASE) and strict",
+        ] {
+            assert_eq!(classify_path_assertion(cond), PathAssertion::None, "{cond}");
+        }
+    }
+
+    #[test]
+    fn starts_with_view_peels_path_chain() {
+        let v = classify_starts_with_receiver_view(
+            "!langFile.toPath().normalize().toAbsolutePath().startsWith(dir.toPath().normalize())",
+        )
+        .unwrap();
+        assert_eq!(v.root, "langFile");
+        assert!(v.normalizes && v.path_valued);
+    }
+
+    #[test]
+    fn starts_with_view_without_normalize_does_not_normalize() {
+        let v = classify_starts_with_receiver_view("f.toPath().toAbsolutePath().startsWith(root)")
+            .unwrap();
+        assert!(!v.normalizes && v.path_valued);
+    }
+
+    #[test]
+    fn starts_with_view_string_valued_is_not_path_valued() {
+        let v =
+            classify_starts_with_receiver_view("f.getCanonicalPath().startsWith(root)").unwrap();
+        assert!(v.normalizes && !v.path_valued);
+    }
+
+    #[test]
+    fn starts_with_view_rejects_resolve_and_bare_and_compound() {
+        assert!(
+            classify_starts_with_receiver_view("f.toPath().resolve(x).startsWith(r)").is_none()
+        );
+        assert!(classify_starts_with_receiver_view("p.startsWith(r)").is_none());
+        assert!(
+            classify_starts_with_receiver_view("ok && f.toPath().normalize().startsWith(r)")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn starts_with_view_lists_root_argument_calls() {
+        let v = classify_starts_with_receiver_view(
+            "!f.toPath().normalize().startsWith(req.getParameter(\"r\"))",
+        )
+        .unwrap();
+        assert_eq!(v.root_arg_callees, vec!["req.getParameter".to_string()]);
+        let v =
+            classify_starts_with_receiver_view("f.toPath().normalize().startsWith(root)").unwrap();
+        assert!(v.root_arg_callees.is_empty());
+    }
+
+    #[test]
+    fn starts_with_view_accepts_wrapped_chain() {
+        let v = classify_starts_with_receiver_view(
+            "!f.toPath().normalize().toAbsolutePath()\n                .startsWith(root)",
+        )
+        .unwrap();
+        assert_eq!(v.root, "f");
+    }
+
+    #[test]
+    fn separator_rejection_reads_rust_contains() {
+        let both = classify_separator_rejection("name.contains('/') || name.contains('\\\\')");
+        assert!(both.contains('/') && both.contains('\\'));
+        let arr = classify_separator_rejection("name.contains(&['/', '\\\\'][..])");
+        assert!(arr.contains('/') && arr.contains('\\'));
+        let one = classify_separator_rejection("name.contains(\"/\")");
+        assert!(one.contains('/') && !one.contains('\\'));
+        assert!(classify_separator_rejection("name.as_str().contains('/')").contains('/'));
+    }
+
+    #[test]
+    fn separator_rejection_ignores_other_shapes() {
+        // A single `!` on the whole condition is folded by the caller.
+        assert!(classify_separator_rejection("!name.contains('/')").contains('/'));
+        // Inside a disjunction a negated clause proves nothing.
+        assert!(classify_separator_rejection("ok || !name.contains('/')").is_empty());
+        // A conjunction is false when either side is.
+        assert!(classify_separator_rejection("a && name.contains('/')").is_empty());
+        // Not a separator, or not a plain receiver.
+        assert!(classify_separator_rejection("name.contains(\"..\")").is_empty());
+        assert!(classify_separator_rejection("name.contains(\"a/\")").is_empty());
+        assert!(classify_separator_rejection("f(name).contains('/')").is_empty());
+        assert!(classify_separator_rejection("name.contains('/').then(x)").is_empty());
+    }
+
+    #[test]
+    fn strip_prefix_tests_lock_the_matching_edge() {
+        assert_eq!(
+            classify_path_assertion("p.strip_prefix(\"/srv/data\").is_ok()"),
+            PathAssertion::PrefixLock("/srv/data".into())
+        );
+        assert_eq!(
+            classify_path_assertion("p.strip_prefix(&base).is_err()"),
+            PathAssertion::PrefixLockUnless(OPAQUE_PREFIX_LOCK.into())
+        );
+        assert_eq!(
+            classify_path_assertion("let Ok(_) = resolved.strip_prefix(base)"),
+            PathAssertion::PrefixLock(OPAQUE_PREFIX_LOCK.into())
+        );
+        assert_eq!(
+            classify_path_assertion("let Ok(rel) = resolved.as_path().strip_prefix(base)"),
+            PathAssertion::PrefixLock(OPAQUE_PREFIX_LOCK.into())
+        );
+        assert_eq!(
+            classify_path_assertion("let Err(_) = resolved.strip_prefix(base)"),
+            PathAssertion::PrefixLockUnless(OPAQUE_PREFIX_LOCK.into())
+        );
+        assert!(is_strip_prefix_test("p.strip_prefix(&base).is_err()"));
+    }
+
+    #[test]
+    fn strip_prefix_other_shapes_lock_nothing() {
+        // `str::strip_prefix` returns an `Option` and compares bytes.
+        assert_eq!(
+            classify_path_assertion("s.strip_prefix(\"/srv\").is_some()"),
+            PathAssertion::None
+        );
+        assert_eq!(
+            classify_path_assertion("let Some(rest) = s.strip_prefix(\"/srv\")"),
+            PathAssertion::None
+        );
+        // The result is used for something else first.
+        assert_eq!(
+            classify_path_assertion("p.strip_prefix(base).map(f).is_ok()"),
+            PathAssertion::None
+        );
+        // Receiver is not a plain name.
+        assert_eq!(
+            classify_path_assertion("f(p).strip_prefix(base).is_ok()"),
+            PathAssertion::None
+        );
+        // A guarded or refutable pattern.
+        assert_eq!(
+            classify_path_assertion("let Ok(a.b) = p.strip_prefix(base)"),
+            PathAssertion::None
+        );
+    }
+
+    #[test]
+    fn rust_format_components_need_a_rooted_separator_before_each_placeholder() {
+        assert!(rust_format_fills_components("/srv/files/{}"));
+        assert!(rust_format_fills_components("/srv/{}/{name}.json"));
+        assert!(rust_format_fills_components("/srv/files/{0}"));
+        // Placeholder glued to the root's last component.
+        assert!(!rust_format_fills_components("/srv/files{}"));
+        assert!(!rust_format_fills_components("/srv/files/x{}"));
+        // Not rooted.
+        assert!(!rust_format_fills_components("srv/{}"));
+        assert!(!rust_format_fills_components("{}/{}"));
+        // A format spec can write dots of its own.
+        assert!(!rust_format_fills_components("/srv/{:.>2}"));
+        // Two placeholders in one component, or a lone `.` after one.
+        assert!(!rust_format_fills_components("/srv/{}{}"));
+        assert!(!rust_format_fills_components("/srv/{}./x"));
+        // Literal `..`, escaped braces, no placeholder at all.
+        assert!(!rust_format_fills_components("/srv/../{}"));
+        assert!(!rust_format_fills_components("/srv/{{}}/{}"));
+        assert!(!rust_format_fills_components("/srv/files/"));
+        // The root directory alone confines nothing.
+        assert!(!rust_format_fills_components("/{}"));
+        assert!(!rust_format_fills_components("//{}/data"));
+        assert!(!rust_format_fills_components("/./{}"));
+        assert!(rust_format_fills_components("/tmp/{}"));
+    }
+
+    #[test]
+    fn rust_path_text_survives_conversions_joins_and_format() {
+        assert!(rust_call_keeps_path_text("Path::new(\"/srv/files\").join"));
+        assert!(rust_call_keeps_path_text("name.to_string"));
+        assert!(rust_call_keeps_path_text("format"));
+        assert!(rust_call_keeps_path_text("std::fs::canonicalize"));
+        assert!(rust_call_keeps_path_text(
+            "String::from_utf8(bytes.to_vec()).unwrap_or_default"
+        ));
+        assert!(rust_call_keeps_path_text("p.as_path().display().to_string"));
+        assert!(rust_call_keeps_path_text(
+            "Some(name.to_owned()).ok_or(\"none\").map_err(|e| e.to_string()).unwrap"
+        ));
+        assert!(!rust_call_keeps_path_text("name.parse::<String>().unwrap"));
+    }
+
+    #[test]
+    fn rust_identity_conversion_after_a_rewrite_forgets_the_input() {
+        let safe = PathFact::top()
+            .with_dotdot_cleared()
+            .with_prefix_lock("/srv/files/");
+        assert_eq!(
+            classify_path_primitive_rust("target.to_string", &safe),
+            Some(safe.clone())
+        );
+        let out = classify_path_primitive_rust(
+            "percent_decode_str(&target).decode_utf8_lossy().to_string",
+            &safe,
+        )
+        .unwrap();
+        assert!(out.is_top());
+        let out = classify_path_primitive_rust(
+            "Path::new(&urlencoding::decode(&target).unwrap().into_owned()).canonicalize",
+            &safe,
+        )
+        .unwrap();
+        assert!(out.prefix_lock.is_none());
+    }
+
+    #[test]
+    fn rust_path_text_stops_at_rewriting_calls() {
+        assert!(!rust_call_keeps_path_text(
+            "urlencoding::decode(&name).unwrap().into_owned"
+        ));
+        assert!(!rust_call_keeps_path_text(
+            "percent_decode_str(&target).decode_utf8_lossy().to_string"
+        ));
+        assert!(!rust_call_keeps_path_text("name.replace(\"%2F\", \"/\")"));
+        assert!(!rust_call_keeps_path_text("name.trim"));
+        // A rewrite inside an argument or a closure counts too.
+        assert!(!rust_call_keeps_path_text(
+            "opt.unwrap_or(urlencoding::decode(&name).unwrap().into_owned())"
+        ));
+        assert!(!rust_call_keeps_path_text(
+            "Path::new(&n).join(base64::decode(&x).unwrap())"
+        ));
+        // Parentheses inside literals are not calls.
+        assert!(rust_call_keeps_path_text("Path::new(\"/srv/(x)\").join"));
+        assert!(!rust_call_keeps_path_text("expand_home(\"~(\").to_string"));
     }
 }

@@ -11,9 +11,13 @@
 //! functions.
 
 use crate::interop::InteropEdge;
+use crate::labels::{self, LangAnalysisRules};
 use crate::rust_resolve::RustUseMap;
-use crate::summary::{CalleeQuery, CalleeResolution, GlobalSummaries};
+use crate::summary::{
+    CallReceiver, CalleeQuery, CalleeResolution, GlobalSummaries, classify_call_receiver,
+};
 use crate::symbol::{FuncKey, Lang};
+use crate::utils::config::Config;
 use petgraph::graph::NodeIndex;
 use petgraph::prelude::*;
 use smallvec::SmallVec;
@@ -35,6 +39,7 @@ pub struct CallEdge {
 pub struct UnresolvedCallee {
     pub caller: FuncKey,
     pub callee_name: String,
+    pub has_return_model: bool,
 }
 
 /// A callee that matched multiple function definitions, ambiguous.
@@ -60,6 +65,109 @@ pub struct CallGraph {
     pub unresolved_ambiguous: Vec<AmbiguousCallee>,
 }
 
+/// Coverage estimate for a potential function model, based on direct callers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ModelPriority {
+    pub language: Lang,
+    pub callee: String,
+    /// Distinct caller identities, independent of call-site frequency.
+    pub callers: usize,
+    /// Distinct files containing those callers.
+    pub files: usize,
+}
+
+impl CallGraph {
+    /// Rank unresolved names within each language by caller count, then file
+    /// count and qualified name. Ambiguous calls have candidate definitions
+    /// already. Models requiring argument or import context may still appear.
+    pub fn model_priorities(&self, config: &Config) -> Vec<ModelPriority> {
+        use std::collections::HashSet;
+
+        let mut groups: HashMap<(Lang, &str), HashSet<&FuncKey>> = HashMap::new();
+        for call in &self.unresolved_not_found {
+            if call.has_return_model {
+                continue;
+            }
+            let language = call.caller.lang;
+            let mut callee = call.callee_name.trim();
+            if language == Lang::Rust {
+                callee = trim_trailing_turbofish(callee);
+            }
+            // Raw callees can contain entire expressions. Keep qualified
+            // names, but never report arguments or source fragments.
+            if !labels::is_qualified_call_name(callee) {
+                continue;
+            }
+            groups
+                .entry((language, callee))
+                .or_default()
+                .insert(&call.caller);
+        }
+
+        // Look up rules once per language and models once per distinct name.
+        let mut rules = HashMap::new();
+        let mut rows = Vec::new();
+        for ((language, callee), callers) in groups {
+            let active = rules
+                .entry(language)
+                .or_insert_with(|| labels::build_lang_rules(config, language.as_str()));
+            if has_call_model(language, callee, active) {
+                continue;
+            }
+            let files = callers
+                .iter()
+                .map(|key| key.namespace.as_str())
+                .collect::<HashSet<_>>();
+            rows.push(ModelPriority {
+                language,
+                callee: callee.to_owned(),
+                callers: callers.len(),
+                files: files.len(),
+            });
+        }
+        rows.sort_unstable_by(|a, b| {
+            a.language
+                .as_str()
+                .cmp(b.language.as_str())
+                .then_with(|| b.callers.cmp(&a.callers))
+                .then_with(|| b.files.cmp(&a.files))
+                .then_with(|| a.callee.cmp(&b.callee))
+        });
+        rows
+    }
+}
+
+fn has_call_model(language: Lang, callee: &str, rules: &LangAnalysisRules) -> bool {
+    use crate::ssa::pointsto::classify_container_op;
+    use crate::symex::strings::{classify_string_method, classify_transform_method};
+    let lang = language.as_str();
+    // CFG lowering assigns these calls their semantics directly. Other
+    // double-underscore names can be genuine user-defined functions.
+    matches!(
+        callee,
+        "__index_get__"
+            | "__index_set__"
+            | "__selected_property_write__"
+            | "__flask_html_body__"
+            | "__python_session_store__"
+            | "__go_session_claim__"
+            | "__go_session_key__"
+            | "__nest_html_body__"
+            | "__nest_redirect__"
+            | "__spring_html_body__"
+            | "__spring_redirect__"
+    ) || classify_container_op(callee, language).is_some()
+        || !labels::classify_all_ctx(lang, callee, Some(&rules.extra_labels), None).is_empty()
+        || !labels::classify_gated_sink(lang, callee, |_| None, |_| None, |_| true).is_empty()
+        || labels::arg_propagation(lang, callee).is_some()
+        || labels::output_param_source_positions(lang, callee).is_some()
+        || labels::lookup_receiver_validator(lang, callee).is_some()
+        || labels::is_promise_combinator(lang, callee).is_some()
+        || labels::is_promise_callback_method(lang, callee_leaf_name(callee))
+        || classify_string_method(callee, &[], language).is_some()
+        || classify_transform_method(callee, language).is_some()
+}
+
 /// Result of SCC / topological analysis on the call graph.
 pub struct CallGraphAnalysis {
     /// Strongly connected components.
@@ -75,6 +183,40 @@ pub struct CallGraphAnalysis {
 }
 
 //  Callee-name normalization
+
+/// Drop a trailing Rust turbofish (`run_it::<u8>` becomes `run_it`).
+///
+/// The CFG keeps the generic arguments in the callee text, and the `::` split
+/// that finds the leaf would otherwise return `<u8>` (or `String>` for
+/// `run_it::<std::string::String>`), so a generic user function never resolved
+/// to its summary.  Walks back over the balanced `<..>` group, skipping the `>`
+/// of a `->` inside it, and only trims when `::` sits right before the `<`.
+pub(crate) fn trim_trailing_turbofish(raw: &str) -> &str {
+    if !raw.ends_with('>') {
+        return raw;
+    }
+    let bytes = raw.as_bytes();
+    let mut depth = 0u32;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'>' if i == 0 || bytes[i - 1] != b'-' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return if i >= 2 && bytes[i - 2] == b':' && bytes[i - 1] == b':' {
+                        &raw[..i - 2]
+                    } else {
+                        raw
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    raw
+}
 
 /// Extract the last segment of a qualified callee name for resolution.
 ///
@@ -100,6 +242,7 @@ pub struct CallGraphAnalysis {
 /// ""                   → ""
 /// ```
 pub(crate) fn normalize_callee_name(raw: &str) -> &str {
+    let raw = trim_trailing_turbofish(raw);
     // Try "::" separators first (Rust / C++ qualification)
     if let Some(pos) = raw.rfind("::") {
         let before_last = &raw[..pos];
@@ -137,8 +280,37 @@ pub(crate) fn normalize_callee_name(raw: &str) -> &str {
 /// "foo"           → "foo"
 /// ```
 pub(crate) fn callee_leaf_name(raw: &str) -> &str {
+    #[cfg(feature = "dynamic")]
+    let raw = trim_trailing_turbofish(raw);
+
+    #[cfg(feature = "dynamic")]
     let after_colons = raw.rsplit("::").next().unwrap_or(raw);
-    after_colons.rsplit('.').next().unwrap_or(after_colons)
+
+    #[cfg(feature = "dynamic")]
+    {
+        after_colons.rsplit('.').next().unwrap_or(after_colons)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        callee_leaf_and_method(raw).0
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Return the leaf and whether it follows a method separator. A lone colon
+/// is part of the leaf. Both separators are ASCII and end on a UTF-8 boundary.
+pub(crate) fn callee_leaf_and_method(raw: &str) -> (&str, bool) {
+    let raw = trim_trailing_turbofish(raw);
+    let bytes = raw.as_bytes();
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b'.' => return (&raw[i + 1..], true),
+            b':' if i > 0 && bytes[i - 1] == b':' => return (&raw[i + 1..], false),
+            _ => {}
+        }
+    }
+    (raw, false)
 }
 
 /// Extract the segment *immediately before* the leaf as a container hint.
@@ -149,6 +321,7 @@ pub(crate) fn callee_leaf_name(raw: &str) -> &str {
 /// enough context to pick the right method when two classes in the same file
 /// define the same leaf name.
 pub(crate) fn callee_container_hint(raw: &str) -> &str {
+    let raw = trim_trailing_turbofish(raw);
     if let Some(pos) = raw.rfind("::") {
         let prefix = &raw[..pos];
         return prefix.rsplit("::").next().unwrap_or(prefix);
@@ -158,6 +331,32 @@ pub(crate) fn callee_container_hint(raw: &str) -> &str {
         return prefix.rsplit('.').next().unwrap_or(prefix);
     }
     ""
+}
+
+/// Whether the call `raw_callee` made inside `caller` may be `caller`
+/// calling itself.
+///
+/// Name-based resolution matches on the leaf name, so a call that only
+/// shares the caller's name (`repo.find(id)` inside `find`,
+/// `super.init(cfg)` inside `init`, `parent::events()` inside `events`,
+/// `json.dumps(o)` inside `dumps`) would otherwise become a self edge and
+/// mark the caller recursive.  Only a bare call or a call on the caller's
+/// own instance or class can be self-recursion.  A receiver chain
+/// (`this.repo`, `$this->inner`, `h.mux`) is a field of some object and
+/// never the caller's own instance.
+pub(crate) fn site_may_call_self(caller: &FuncKey, raw_callee: &str) -> bool {
+    let prefix = if let Some(pos) = raw_callee.rfind("::") {
+        &raw_callee[..pos]
+    } else if let Some(pos) = raw_callee.rfind('.') {
+        &raw_callee[..pos]
+    } else {
+        return true;
+    };
+    if prefix.contains('.') || prefix.contains("->") || prefix.contains("::") {
+        return false;
+    }
+    let container = Some(caller.container.as_str()).filter(|c| !c.is_empty());
+    classify_call_receiver(caller.lang, Some(prefix), container) == CallReceiver::Own
 }
 
 /// Strip the optional `"<pkg>::"` package prefix from a call-graph
@@ -294,6 +493,9 @@ impl ClassMethodIndex {
 pub struct TypeHierarchyIndex {
     /// `(lang, super_type)` → distinct sub-type / impl container names.
     by_super: HashMap<(Lang, String), SmallVec<[String; 4]>>,
+    /// `(lang, sub_type)` → distinct direct super-type names, in the order
+    /// the declarations list them.  Resolves `super.m()` / `parent::m()`.
+    by_sub: HashMap<(Lang, String), SmallVec<[String; 2]>>,
 }
 
 impl TypeHierarchyIndex {
@@ -304,6 +506,7 @@ impl TypeHierarchyIndex {
     /// summary) collapse via the membership check.
     pub fn build(summaries: &GlobalSummaries) -> Self {
         let mut by_super: HashMap<(Lang, String), SmallVec<[String; 4]>> = HashMap::new();
+        let mut by_sub: HashMap<(Lang, String), SmallVec<[String; 2]>> = HashMap::new();
 
         for (key, summary) in summaries.iter() {
             let lang = key.lang;
@@ -315,10 +518,23 @@ impl TypeHierarchyIndex {
                 if !subs.iter().any(|s| s == sub) {
                     subs.push(sub.clone());
                 }
+                let sups = by_sub.entry((lang, sub.clone())).or_default();
+                if !sups.iter().any(|s| s == sup) {
+                    sups.push(sup.clone());
+                }
             }
         }
 
-        TypeHierarchyIndex { by_super }
+        TypeHierarchyIndex { by_super, by_sub }
+    }
+
+    /// Return the distinct direct super-type names of `sub_type`.  Empty
+    /// when none were recorded.
+    pub fn supers_of(&self, lang: Lang, sub_type: &str) -> &[String] {
+        self.by_sub
+            .get(&(lang, sub_type.to_string()))
+            .map(|v| v.as_slice())
+            .unwrap_or_default()
     }
 
     /// Return the distinct sub-type / impl container names for
@@ -471,7 +687,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     .collect()
             })
             .unwrap_or_default();
-
+        #[cfg(feature = "dynamic")]
         for site in &summary.callees {
             let raw_callee = site.name.as_str();
             // Use leaf name for the initial lookup (FuncKey.name is always leaf).
@@ -481,6 +697,22 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
             // Structured arity carried per call site, used to disambiguate
             // same-name/different-arity overloads during resolution.
             let arity_hint: Option<usize> = site.arity;
+            // The receiver segment right before the leaf (`repo` in
+            // `this.repo.find`), which is what the resolver's
+            // caller-container step keys on.  `site.receiver` holds the
+            // root of the chain (`this`) and is only the fallback for a
+            // callee name that does not spell its receiver.
+            let receiver_hint: Option<&str> = site.receiver.as_deref().map(|root| {
+                let immediate = callee_container_hint(raw_callee);
+                if immediate.is_empty() {
+                    root
+                } else {
+                    immediate
+                }
+            });
+            // Name-based resolution may only produce a self edge for a call
+            // on the caller's own instance; see `site_may_call_self`.
+            let may_call_self = site_may_call_self(caller_key, raw_callee);
 
             // Devirtualisation: for method calls whose SSA summary
             // recorded a typed container, resolve via ClassMethodIndex
@@ -504,13 +736,8 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     Some(container),
                     leaf,
                 );
-                let arity_filtered: Vec<&FuncKey> = widened
-                    .iter()
-                    .filter(|k| match arity_hint {
-                        Some(a) => k.arity == Some(a),
-                        None => true,
-                    })
-                    .collect();
+                let fits = |k: &FuncKey| k.accepts_arity(arity_hint);
+                let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
                 if arity_filtered.len() == 1 {
                     if let Some(&target_node) = index.get(arity_filtered[0]) {
                         graph.add_edge(
@@ -539,10 +766,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                 let direct_matches: Vec<&FuncKey> = method_index
                     .resolve(caller_key.lang, Some(container), leaf)
                     .iter()
-                    .filter(|k| match arity_hint {
-                        Some(a) => k.arity == Some(a),
-                        None => true,
-                    })
+                    .filter(|k| fits(k))
                     .collect();
                 if !arity_filtered.is_empty() && arity_filtered.len() > direct_matches.len() {
                     // Hierarchy fan-out path: add an edge per
@@ -578,7 +802,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                         caller_container,
                         receiver_type: Some(container),
                         namespace_qualifier: site.qualifier.as_deref(),
-                        receiver_var: site.receiver.as_deref(),
+                        receiver_var: receiver_hint,
                         arity: arity_hint,
                     });
                     if let CalleeResolution::Resolved(key) = resolution
@@ -645,7 +869,6 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                         None
                     }
                 });
-                let receiver_var = site.receiver.clone();
                 let caller_container: Option<&str> = if caller_key.container.is_empty() {
                     None
                 } else {
@@ -658,14 +881,16 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     caller_container,
                     receiver_type: None,
                     namespace_qualifier: namespace_qualifier.as_deref(),
-                    receiver_var: receiver_var.as_deref(),
+                    receiver_var: receiver_hint,
                     arity: arity_hint,
                 })
             };
 
             match resolution {
                 CalleeResolution::Resolved(target_key) => {
-                    if let Some(&target_node) = index.get(&target_key) {
+                    if let Some(&target_node) = index.get(&target_key)
+                        && (may_call_self || target_node != caller_node)
+                    {
                         graph.add_edge(
                             caller_node,
                             target_node,
@@ -693,6 +918,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     unresolved_not_found.push(UnresolvedCallee {
                         caller: caller_key.clone(),
                         callee_name: raw_callee.to_string(),
+                        has_return_model: site.has_return_model,
                     });
                 }
                 CalleeResolution::Ambiguous(candidates) => {
@@ -709,6 +935,344 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                             .collect();
                         if narrowed.len() == 1
                             && let Some(&target_node) = index.get(&narrowed[0])
+                            && (may_call_self || target_node != caller_node)
+                        {
+                            graph.add_edge(
+                                caller_node,
+                                target_node,
+                                CallEdge {
+                                    call_site: raw_callee.to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    unresolved_ambiguous.push(AmbiguousCallee {
+                        caller: caller_key.clone(),
+                        callee_name: raw_callee.to_string(),
+                        candidates,
+                    });
+                }
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // Java declared receiver types, for class-hierarchy edges on calls
+        // that name-based resolution leaves unresolved.
+        let declared_receivers: HashMap<u32, &str> = summaries
+            .get_ssa(caller_key)
+            .map(|ssa| {
+                ssa.declared_call_receivers
+                    .iter()
+                    .map(|(ord, c)| (*ord, c.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        #[cfg(not(feature = "dynamic"))]
+        for site in &summary.callees {
+            let raw_callee = site.name.as_str();
+            // Use leaf name for the initial lookup (FuncKey.name is always leaf).
+            let leaf = callee_leaf_name(raw_callee);
+            // Two-segment form for diagnostics / fallback disambiguation.
+            let qualified = normalize_callee_name(raw_callee);
+            // Structured arity carried per call site, used to disambiguate
+            // same-name/different-arity overloads during resolution.
+            // A Rust method call also passes its `self` formal (the receiver),
+            // which `FuncKey::arity` counts.
+            let rust_method_site = caller_key.lang == Lang::Rust
+                && (site.receiver.is_some() || crate::summary::rust_method_call_syntax(raw_callee));
+            let arity_hint: Option<usize> = if rust_method_site {
+                site.arity.map(|a| a + 1)
+            } else {
+                site.arity
+            };
+            // That arity only fits a method taking `self`; a same-name free
+            // function is not a target of `recv.m(..)`.
+            let method_target_ok = |key: &FuncKey| -> bool {
+                !rust_method_site
+                    || crate::summary::rust_method_call_target(
+                        key,
+                        summaries
+                            .get(key)
+                            .and_then(|fs| fs.param_names.first())
+                            .map(String::as_str),
+                    )
+            };
+            // The receiver segment right before the leaf (`repo` in
+            // `this.repo.find`), which is what the resolver's
+            // caller-container step keys on.  `site.receiver` holds the
+            // root of the chain (`this`) and is only the fallback for a
+            // callee name that does not spell its receiver.
+            let receiver_hint: Option<&str> = site.receiver.as_deref().map(|root| {
+                let immediate = callee_container_hint(raw_callee);
+                if immediate.is_empty() {
+                    root
+                } else {
+                    immediate
+                }
+            });
+            // Name-based resolution may only produce a self edge for a call
+            // on the caller's own instance; see `site_may_call_self`.
+            let may_call_self = site_may_call_self(caller_key, raw_callee);
+
+            // Devirtualisation: for method calls whose SSA summary
+            // recorded a typed container, resolve via ClassMethodIndex
+            // first. Single match → direct edge; multi → fall through
+            // with `receiver_type` set; zero → name-only fallback so
+            // misclassified receivers never silently drop edges.
+            let typed_container: Option<&str> = if site.receiver.is_some() {
+                typed_receivers.get(&site.ordinal).copied()
+            } else {
+                None
+            };
+
+            if let Some(container) = typed_container {
+                // Resolve the typed container plus every known
+                // sub-type / impl, so a super-class / trait / interface
+                // receiver fans out to every concrete implementer.
+                // No hierarchy entry → direct-container lookup.
+                let widened: Vec<FuncKey> = hierarchy.resolve_with_hierarchy(
+                    &method_index,
+                    caller_key.lang,
+                    Some(container),
+                    leaf,
+                );
+                let fits = |k: &FuncKey| k.accepts_arity(arity_hint);
+                let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
+                if arity_filtered.len() == 1 {
+                    if let Some(&target_node) = index.get(arity_filtered[0]) {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                    }
+                    continue;
+                }
+                // multiple arity-filtered candidates means
+                // genuine virtual dispatch through a super-type, fan
+                // out to *every* implementer.  This widens edges
+                // (correctly: the call genuinely may target any
+                // implementer at runtime) so SCC sizes may grow on
+                // codebases with deep inheritance hierarchies.
+                //
+                // Authoritative narrowing via `resolve_callee` only
+                // applies when the typed container is a *concrete*
+                // class (sub-types empty); we detect this by checking
+                // whether the direct method_index lookup would yield
+                // every arity-filtered candidate.  If hierarchy
+                // expansion produced extra candidates, fan out.
+                let direct_matches: Vec<&FuncKey> = method_index
+                    .resolve(caller_key.lang, Some(container), leaf)
+                    .iter()
+                    .filter(|k| fits(k))
+                    .collect();
+                if !arity_filtered.is_empty() && arity_filtered.len() > direct_matches.len() {
+                    // Hierarchy fan-out path: add an edge per
+                    // implementer.  Continue past the
+                    // `resolve_callee` block so we don't double-add.
+                    for &target_key in &arity_filtered {
+                        if let Some(&target_node) = index.get(target_key) {
+                            graph.add_edge(
+                                caller_node,
+                                target_node,
+                                CallEdge {
+                                    call_site: raw_callee.to_string(),
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                }
+                // Either zero matches (fall through to legacy path) or
+                // multiple matches on the direct container, let
+                // `resolve_callee` apply its authoritative
+                // receiver_type filter + tie-breakers.
+                if !arity_filtered.is_empty() {
+                    let caller_container: Option<&str> = if caller_key.container.is_empty() {
+                        None
+                    } else {
+                        Some(caller_key.container.as_str())
+                    };
+                    let resolution = summaries.resolve_callee(&CalleeQuery {
+                        name: leaf,
+                        caller_lang: caller_key.lang,
+                        caller_namespace: &caller_key.namespace,
+                        caller_container,
+                        receiver_type: Some(container),
+                        namespace_qualifier: site.qualifier.as_deref(),
+                        receiver_var: receiver_hint,
+                        arity: arity_hint,
+                        caller_name: Some(caller_key.name.as_str()),
+                        receiver_class: declared_receivers.get(&site.ordinal).copied(),
+                    });
+                    if let CalleeResolution::Resolved(key) = resolution
+                        && let Some(&target_node) = index.get(&key)
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                    // Authoritative receiver_type miss with multiple
+                    // bare candidates: fall through to today's path.
+                }
+            }
+
+            // Rust callers with a module-qualified call (no receiver) go
+            // through the `use`-map aware resolver first.  When the call has
+            // a structured receiver it is a method call, the qualifier is
+            // an impl/trait name, not a module path, so we fall back to the
+            // structured resolver.  All other languages skip the use-map
+            // branch entirely.
+            let use_rust_path = caller_key.lang == Lang::Rust && site.receiver.is_none();
+            let resolution = if use_rust_path {
+                summaries.resolve_callee_key_rust(
+                    leaf,
+                    site.qualifier.as_deref(),
+                    arity_hint,
+                    &caller_key.namespace,
+                    rust_use_map.as_ref(),
+                )
+            } else {
+                // Non-Rust, or Rust method call with a receiver: route
+                // through the qualified-first resolver.  We deliberately
+                // categorize each hint so the resolver can apply the right
+                // policy:
+                //
+                //   * `namespace_qualifier`, structured module/namespace
+                //     prefix (`env` in `env::var`, `http` in `http.Get`).
+                //   * `receiver_var`, syntactic receiver variable (e.g.
+                //     `obj` in `obj.method`); used only as a last tie-break.
+                //   * `caller_container`, caller's own class/impl, so bare
+                //     `foo()` inside a method resolves to the same class.
+                //
+                // The raw text-parsed container (legacy
+                // `callee_container_hint`) is only consulted when the
+                // structured `CalleeSite` fields are absent (e.g. old
+                // summaries loaded from SQLite without `qualifier`).
+                let parsed_container = {
+                    let raw = callee_container_hint(raw_callee);
+                    if raw.is_empty() {
+                        None
+                    } else {
+                        Some(raw.to_string())
+                    }
+                };
+                let namespace_qualifier = site.qualifier.clone().or_else(|| {
+                    if site.receiver.is_none() {
+                        parsed_container.clone()
+                    } else {
+                        None
+                    }
+                });
+                let caller_container: Option<&str> = if caller_key.container.is_empty() {
+                    None
+                } else {
+                    Some(caller_key.container.as_str())
+                };
+                summaries.resolve_callee(&CalleeQuery {
+                    name: leaf,
+                    caller_lang: caller_key.lang,
+                    caller_namespace: &caller_key.namespace,
+                    caller_container,
+                    receiver_type: None,
+                    namespace_qualifier: namespace_qualifier.as_deref(),
+                    receiver_var: receiver_hint,
+                    arity: arity_hint,
+                    caller_name: Some(caller_key.name.as_str()),
+                    receiver_class: declared_receivers.get(&site.ordinal).copied(),
+                })
+            };
+
+            if !matches!(resolution, CalleeResolution::Resolved(_)) {
+                let dispatched = declared_dispatch_targets(
+                    summaries,
+                    caller_key,
+                    site,
+                    receiver_hint,
+                    leaf,
+                    &declared_receivers,
+                );
+                let mut added = false;
+                for target_key in &dispatched {
+                    if let Some(&target_node) = index.get(target_key)
+                        && target_node != caller_node
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                        added = true;
+                    }
+                }
+                if added {
+                    continue;
+                }
+            }
+
+            match resolution {
+                CalleeResolution::Resolved(target_key) => {
+                    if method_target_ok(&target_key)
+                        && let Some(&target_node) = index.get(&target_key)
+                        && (may_call_self || target_node != caller_node)
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                    }
+                }
+                CalleeResolution::NotFound => {
+                    // Try interop edges before recording as not-found.
+                    if let Some(target_key) =
+                        resolve_via_interop(raw_callee, caller_key, interop_edges)
+                        && let Some(&target_node) = index.get(&target_key)
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                    unresolved_not_found.push(UnresolvedCallee {
+                        caller: caller_key.clone(),
+                        callee_name: raw_callee.to_string(),
+                        has_return_model: site.has_return_model,
+                    });
+                }
+                CalleeResolution::Ambiguous(candidates) => {
+                    // Use the two-segment qualified name to narrow ambiguous candidates.
+                    // If the callee was qualified (e.g. "env::var"), prefer candidates
+                    // whose namespace contains the qualifier prefix.
+                    if qualified != leaf {
+                        let qualifier =
+                            &qualified[..qualified.len() - leaf.len()].trim_end_matches([':', '.']);
+                        let narrowed: Vec<_> = candidates
+                            .iter()
+                            .filter(|k| k.namespace.contains(qualifier))
+                            .cloned()
+                            .collect();
+                        if narrowed.len() == 1
+                            && method_target_ok(&narrowed[0])
+                            && let Some(&target_node) = index.get(&narrowed[0])
+                            && (may_call_self || target_node != caller_node)
                         {
                             graph.add_edge(
                                 caller_node,
@@ -736,6 +1300,56 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
         unresolved_not_found,
         unresolved_ambiguous,
     }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The project methods a Java call that name-based resolution leaves
+/// unresolved can dispatch to: through the receiver's declared type, or
+/// through the caller's own class for a call on the caller's instance (a
+/// template method calling an abstract method).  See
+/// [`GlobalSummaries::dispatch_targets`].  Empty for other
+/// languages, `Type::` paths and receivers without a declared type.
+fn declared_dispatch_targets(
+    summaries: &GlobalSummaries,
+    caller_key: &FuncKey,
+    site: &crate::summary::CalleeSite,
+    receiver_hint: Option<&str>,
+    leaf: &str,
+    declared_receivers: &HashMap<u32, &str>,
+) -> Vec<FuncKey> {
+    if caller_key.lang != Lang::Java || site.qualifier.is_some() {
+        return Vec::new();
+    }
+    let (own, declared) = match receiver_hint {
+        None | Some("this") => {
+            let cc = caller_key.container.as_str();
+            (true, cc.rsplit("::").next().unwrap_or(cc))
+        }
+        Some(_) => match declared_receivers.get(&site.ordinal) {
+            Some(ty) => (false, *ty),
+            None => return Vec::new(),
+        },
+    };
+    if declared.is_empty() {
+        return Vec::new();
+    }
+    let caller_container = Some(caller_key.container.as_str()).filter(|c| !c.is_empty());
+    summaries.dispatch_targets(
+        &CalleeQuery {
+            name: leaf,
+            caller_lang: caller_key.lang,
+            caller_namespace: &caller_key.namespace,
+            caller_container,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: receiver_hint,
+            arity: site.arity,
+            caller_name: Some(caller_key.name.as_str()),
+            receiver_class: None,
+        },
+        own,
+        declared,
+    )
 }
 
 /// Check interop edges for a matching cross-language bridge.
@@ -786,9 +1400,15 @@ pub fn analyse(cg: &CallGraph) -> CallGraphAnalysis {
 
 //  File-level batch ordering
 
-/// A batch of files at a single topological position, annotated with whether
-/// any contributing SCC contains mutual recursion (len > 1) and whether any
-/// such SCC has nodes in more than one file (`cross_file`).
+/// A batch of files that pass 2 analyses in parallel against the same
+/// `global_summaries` state, annotated with whether its files take part in
+/// a recursive SCC and whether any such SCC has nodes in more than one file
+/// (`cross_file`).
+///
+/// Every file in a batch sits at the same level of the file dependency
+/// DAG (see [`scc_file_batches_with_metadata`]), so no file in a batch
+/// calls into a file of a later batch, and files of the same batch only
+/// call each other when they are part of one file-level cycle.
 ///
 /// `has_mutual_recursion` triggers the SCC fixed-point loop in
 /// `run_topo_batches`.  `cross_file` is a tighter
@@ -808,6 +1428,35 @@ pub struct FileBatch<'a> {
     /// recursive (else it would topo-sort linearly across files and not
     /// be batched together).
     pub cross_file: bool,
+    /// Fixed-point group of each file, parallel to `files`.  Files whose
+    /// functions share a recursive SCC (directly, or through a chain of
+    /// such SCCs) get the same group.  A recursive batch holds every
+    /// recursive file of its level, so one batch can carry many unrelated
+    /// groups; when the fixed-point cap is hit, only the groups that were
+    /// still changing get the unconverged tag.  Empty for non-recursive
+    /// batches.
+    pub fixpoint_group: Vec<usize>,
+    /// Per fixed-point group (indexed by the values in `fixpoint_group`):
+    /// true when any SCC in the group spans more than one file.
+    pub group_cross_file: Vec<bool>,
+}
+
+impl FileBatch<'_> {
+    /// Fixed-point group of `files[i]`.  A batch without group data
+    /// (non-recursive, or built by hand) is treated as a single group.
+    pub fn group_of(&self, i: usize) -> usize {
+        self.fixpoint_group.get(i).copied().unwrap_or(0)
+    }
+
+    /// Whether fixed-point group `group` contains an SCC that spans files.
+    /// Falls back to the batch-wide `cross_file` flag when the batch has
+    /// no group data.
+    pub fn group_is_cross_file(&self, group: usize) -> bool {
+        self.group_cross_file
+            .get(group)
+            .copied()
+            .unwrap_or(self.cross_file)
+    }
 }
 
 /// Returns `true` when the given SCC has nodes belonging to more than one
@@ -1049,13 +1698,37 @@ pub fn scc_is_recursive(cg: &CallGraph, scc: &[NodeIndex]) -> bool {
     }
 }
 
-/// Map SCC topological order to an ordered sequence of file-path batches
-/// annotated with whether any contributing SCC is mutually recursive
-/// (`len > 1`) or cross-file.
+/// Order the files of a scan into pass-2 batches, callee files first.
 ///
-/// A file is placed in the earliest batch where any of its functions appear
-/// (min topo index), so leaf callees become available before the callers
-/// that depend on them.
+/// Batches follow the file dependency DAG, not the function-level SCC
+/// order.  File `f` depends on file `g` when any function in `f` calls a
+/// function in `g`.  The file graph is condensed into its SCCs (file-level
+/// cycles, which are common: `a` calls a helper in `b` that calls back into
+/// a leaf in `a`) and every file gets the level of its file SCC, where
+/// leaves are level 0 and every other SCC sits one above the highest file
+/// SCC it calls into.  All files of a level go into the same batch, so:
+///
+/// * a file is analysed after every file it calls into, unless the two
+///   are part of one file-level cycle, in which case they share a level;
+/// * files on the same level never call each other outside such a cycle,
+///   so they can run in parallel against the same `global_summaries`
+///   state without losing callee-first refinement;
+/// * every file of a cross-file recursive SCC lands in the same level, so
+///   the fixed-point loop iterates the whole SCC jointly.
+///
+/// Each level is split into a recursive batch (files with a function in a
+/// recursive SCC, see [`scc_is_recursive`]), which runs the fixed-point
+/// loop, followed by a non-recursive batch, which runs a single refining
+/// pass.  Recursive files are grouped by the recursive SCCs they share
+/// (`FileBatch::fixpoint_group`) so a cap hit is reported against the
+/// group that was still changing.
+///
+/// Batch membership and order depend only on the shape of the call graph,
+/// never on node insertion order or on the order of `all_files` (the
+/// parallel file walker yields paths in a different order on every run).
+/// Files inside a batch are sorted by path, which is also the order their
+/// refinements are merged back into `global_summaries`, so the schedule is
+/// reproducible across runs and thread counts.
 ///
 /// Returns `(ordered_batches, orphan_files)`. Orphans are paths from
 /// `all_files` that have no functions in the call graph.
@@ -1067,86 +1740,184 @@ pub fn scc_file_batches_with_metadata<'a>(
 ) -> (Vec<FileBatch<'a>>, Vec<&'a PathBuf>) {
     let root_str = root.to_string_lossy();
 
-    // 1. Map relative-path → &PathBuf for each file in all_files.
-    let mut rel_to_path: HashMap<String, &'a PathBuf> = HashMap::with_capacity(all_files.len());
-    for p in all_files {
-        let abs = p.to_string_lossy();
-        let rel = crate::symbol::normalize_namespace(&abs, Some(&root_str));
-        rel_to_path.insert(rel, p);
-    }
-
-    // 2. Build file relative-path → (min topo index, has_mutual_recursion, cross_file).
-    //    `cross_file` is set whenever the file participates in an SCC whose
-    //    nodes span more than one namespace, the cross-file signal.
+    // 1. One file id per distinct namespace.
     //
     //    Call-graph namespaces are package-qualified (`pkg::rel`) for any
-    //    file inside a resolved package, while `rel_to_path` above keys by
+    //    file inside a resolved package, while `all_files` below is keyed by
     //    the plain `normalize_namespace` form (`rel`). Strip the package
     //    prefix here so both conventions agree; otherwise every
-    //    package-resident file misses `file_topo` and lands in `orphans`,
+    //    package-resident file misses the lookup and lands in `orphans`,
     //    silently disabling the topo/SCC machinery for exactly the repos it
     //    was built for (any project with a named package.json).
-    let mut file_topo: HashMap<&str, (usize, bool, bool)> = HashMap::new();
-    for (topo_pos, &scc_idx) in analysis.topo_scc_callee_first.iter().enumerate() {
-        let scc_recursive = scc_is_recursive(cg, &analysis.sccs[scc_idx]);
-        let scc_cross_file = scc_spans_files(cg, &analysis.sccs[scc_idx]);
-        for &node in &analysis.sccs[scc_idx] {
-            let ns = strip_package_prefix(&cg.graph[node].namespace);
-            file_topo
-                .entry(ns)
-                .and_modify(|(min_pos, recursive, cross_file)| {
-                    if topo_pos < *min_pos {
-                        *min_pos = topo_pos;
-                    }
-                    *recursive |= scc_recursive;
-                    *cross_file |= scc_cross_file;
-                })
-                .or_insert((topo_pos, scc_recursive, scc_cross_file));
+    let mut file_id: HashMap<&str, usize> = HashMap::new();
+    let mut node_file: Vec<usize> = Vec::with_capacity(cg.graph.node_count());
+    for node in cg.graph.node_indices() {
+        let ns = strip_package_prefix(&cg.graph[node].namespace);
+        let next = file_id.len();
+        node_file.push(*file_id.entry(ns).or_insert(next));
+    }
+    let n_files = file_id.len();
+
+    // 2. File dependency graph: `f -> g` when a function in `f` calls a
+    //    function in `g`.  Self edges are dropped; recursion inside a file
+    //    is handled by the function-level SCC metadata below.
+    let mut file_graph: DiGraph<(), ()> = DiGraph::with_capacity(n_files, 0);
+    for _ in 0..n_files {
+        file_graph.add_node(());
+    }
+    let mut seen_edges: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    for edge in cg.graph.edge_references() {
+        let from = node_file[edge.source().index()];
+        let to = node_file[edge.target().index()];
+        if from != to && seen_edges.insert((from, to)) {
+            file_graph.add_edge(NodeIndex::new(from), NodeIndex::new(to), ());
         }
     }
 
-    // 3. Group files by min topo index, preserving order via BTreeMap.
-    //    Track mutual-recursion and cross-file flags per group.
-    let mut topo_groups: BTreeMap<usize, (Vec<&'a PathBuf>, bool, bool)> = BTreeMap::new();
-    let mut orphans: Vec<&'a PathBuf> = Vec::new();
+    // 3. Level of each file SCC.  `tarjan_scc` emits SCCs in reverse
+    //    topological order, so every callee SCC already has its level when
+    //    a caller SCC is visited.
+    let file_sccs = petgraph::algo::tarjan_scc(&file_graph);
+    let mut file_scc_of = vec![0usize; n_files];
+    for (i, scc) in file_sccs.iter().enumerate() {
+        for &n in scc {
+            file_scc_of[n.index()] = i;
+        }
+    }
+    let mut scc_level = vec![0usize; file_sccs.len()];
+    for (i, scc) in file_sccs.iter().enumerate() {
+        let mut level = 0;
+        for &n in scc {
+            for callee in file_graph.neighbors(n) {
+                let j = file_scc_of[callee.index()];
+                if j != i {
+                    debug_assert!(j < i, "tarjan_scc must emit callee SCCs first");
+                    level = level.max(scc_level[j] + 1);
+                }
+            }
+        }
+        scc_level[i] = level;
+    }
 
-    for p in all_files {
+    // 4. Recursion metadata.  A file is recursive when one of its
+    //    functions sits in a recursive SCC.  Files that share a recursive
+    //    SCC are unioned into one fixed-point group; a group is cross-file
+    //    when any of its SCCs spans files.
+    let mut recursive = vec![false; n_files];
+    let mut group_parent: Vec<usize> = (0..n_files).collect();
+    let mut cross_file_members: Vec<usize> = Vec::new();
+    for scc in &analysis.sccs {
+        if !scc_is_recursive(cg, scc) {
+            continue;
+        }
+        let first = node_file[scc[0].index()];
+        let mut spans_files = false;
+        for &n in scc {
+            let f = node_file[n.index()];
+            recursive[f] = true;
+            if f != first {
+                spans_files = true;
+                union_files(&mut group_parent, first, f);
+            }
+        }
+        if spans_files {
+            cross_file_members.push(first);
+        }
+    }
+    let mut group_is_cross_file = vec![false; n_files];
+    for f in cross_file_members {
+        let r = find_file_group(&mut group_parent, f);
+        group_is_cross_file[r] = true;
+    }
+
+    // 5. Bucket the files by level, in path order so merges after the
+    //    parallel section do not depend on the walker's output order.
+    let mut sorted_files: Vec<&'a PathBuf> = all_files.iter().collect();
+    sorted_files.sort();
+    #[allow(clippy::type_complexity)]
+    let mut levels: BTreeMap<usize, (Vec<(&'a PathBuf, usize)>, Vec<&'a PathBuf>)> =
+        BTreeMap::new();
+    let mut orphans: Vec<&'a PathBuf> = Vec::new();
+    for p in sorted_files {
         let abs = p.to_string_lossy();
         let rel = crate::symbol::normalize_namespace(&abs, Some(&root_str));
-        if let Some(&(topo_pos, recursive, cross_file)) = file_topo.get(rel.as_str()) {
-            let entry = topo_groups
-                .entry(topo_pos)
-                .or_insert_with(|| (Vec::new(), false, false));
-            entry.0.push(p);
-            entry.1 |= recursive;
-            entry.2 |= cross_file;
-        } else {
-            orphans.push(p);
+        match file_id.get(rel.as_str()) {
+            Some(&f) => {
+                let entry = levels.entry(scc_level[file_scc_of[f]]).or_default();
+                if recursive[f] {
+                    entry.0.push((p, f));
+                } else {
+                    entry.1.push(p);
+                }
+            }
+            None => orphans.push(p),
         }
     }
 
-    let batches: Vec<FileBatch<'a>> = topo_groups
-        .into_values()
-        .map(|(files, has_mutual_recursion, cross_file)| FileBatch {
-            files,
-            has_mutual_recursion,
-            cross_file,
-        })
-        .collect();
+    // 6. Emit the recursive batch of each level before its non-recursive
+    //    batch.  Within a level the two only interact through a file-level
+    //    cycle; recursive helpers are more often callees than callers, so
+    //    letting the non-recursive files see their converged summaries is
+    //    the better default.
+    let mut batches: Vec<FileBatch<'a>> = Vec::new();
+    for (recursive_files, plain_files) in levels.into_values() {
+        if !recursive_files.is_empty() {
+            let mut files = Vec::with_capacity(recursive_files.len());
+            let mut fixpoint_group = Vec::with_capacity(recursive_files.len());
+            let mut group_cross_file: Vec<bool> = Vec::new();
+            let mut dense: HashMap<usize, usize> = HashMap::new();
+            for (p, f) in recursive_files {
+                let r = find_file_group(&mut group_parent, f);
+                let g = *dense.entry(r).or_insert_with(|| {
+                    group_cross_file.push(group_is_cross_file[r]);
+                    group_cross_file.len() - 1
+                });
+                files.push(p);
+                fixpoint_group.push(g);
+            }
+            let cross_file = group_cross_file.iter().any(|&c| c);
+            batches.push(FileBatch {
+                files,
+                has_mutual_recursion: true,
+                cross_file,
+                fixpoint_group,
+                group_cross_file,
+            });
+        }
+        if !plain_files.is_empty() {
+            batches.push(FileBatch {
+                files: plain_files,
+                has_mutual_recursion: false,
+                cross_file: false,
+                fixpoint_group: Vec::new(),
+                group_cross_file: Vec::new(),
+            });
+        }
+    }
     (batches, orphans)
 }
 
-/// Map SCC topological order to an ordered sequence of file-path batches.
-///
-/// Uses **min** topo index: a file is placed in the earliest batch where any
-/// of its functions appear. This ensures leaf callees are available as early
-/// as possible for files that depend on them. Caller functions in the same
-/// file that happen to be in a later SCC are no worse off than the current
-/// fully-parallel approach, they simply don't yet benefit from ordering,
-/// but nothing is lost.
-///
-/// Returns `(ordered_batches, orphan_files)` where orphan_files are paths
-/// from `all_files` that have no functions in the call graph.
+/// Union-find lookup with path halving, used to group files that share a
+/// recursive SCC in [`scc_file_batches_with_metadata`].
+fn find_file_group(parent: &mut [usize], mut f: usize) -> usize {
+    while parent[f] != f {
+        parent[f] = parent[parent[f]];
+        f = parent[f];
+    }
+    f
+}
+
+fn union_files(parent: &mut [usize], a: usize, b: usize) {
+    let ra = find_file_group(parent, a);
+    let rb = find_file_group(parent, b);
+    if ra != rb {
+        parent[rb.max(ra)] = ra.min(rb);
+    }
+}
+
+/// File lists of [`scc_file_batches_with_metadata`], without the
+/// recursion metadata.  Test-only convenience for ordering assertions.
 #[cfg(test)]
 pub(super) fn scc_file_batches<'a>(
     cg: &CallGraph,
@@ -1154,41 +1925,8 @@ pub(super) fn scc_file_batches<'a>(
     all_files: &'a [PathBuf],
     root: &Path,
 ) -> (Vec<Vec<&'a PathBuf>>, Vec<&'a PathBuf>) {
-    let root_str = root.to_string_lossy();
-
-    // 1. Map relative-path → &PathBuf for each file in all_files.
-    let mut rel_to_path: HashMap<String, &'a PathBuf> = HashMap::with_capacity(all_files.len());
-    for p in all_files {
-        let abs = p.to_string_lossy();
-        let rel = crate::symbol::normalize_namespace(&abs, Some(&root_str));
-        rel_to_path.insert(rel, p);
-    }
-
-    // 2. Build file relative-path → min topo index.
-    let mut file_min_topo: HashMap<&str, usize> = HashMap::new();
-    for (topo_pos, &scc_idx) in analysis.topo_scc_callee_first.iter().enumerate() {
-        for &node in &analysis.sccs[scc_idx] {
-            let ns = &cg.graph[node].namespace;
-            file_min_topo.entry(ns.as_str()).or_insert(topo_pos);
-        }
-    }
-
-    // 3. Group files by min topo index, preserving order via BTreeMap.
-    let mut topo_groups: BTreeMap<usize, Vec<&'a PathBuf>> = BTreeMap::new();
-    let mut orphans: Vec<&'a PathBuf> = Vec::new();
-
-    for p in all_files {
-        let abs = p.to_string_lossy();
-        let rel = crate::symbol::normalize_namespace(&abs, Some(&root_str));
-        if let Some(&topo_pos) = file_min_topo.get(rel.as_str()) {
-            topo_groups.entry(topo_pos).or_default().push(p);
-        } else {
-            orphans.push(p);
-        }
-    }
-
-    let batches: Vec<Vec<&'a PathBuf>> = topo_groups.into_values().collect();
-    (batches, orphans)
+    let (batches, orphans) = scc_file_batches_with_metadata(cg, analysis, all_files, root);
+    (batches.into_iter().map(|b| b.files).collect(), orphans)
 }
 
 //  Tests
@@ -1261,6 +1999,22 @@ mod tests {
         assert_eq!(callee_leaf_name("pkg.mod.func"), "func");
         assert_eq!(callee_leaf_name("foo"), "foo");
         assert_eq!(callee_leaf_name(""), "");
+    }
+
+    #[test]
+    fn rust_turbofish_does_not_hide_the_callee() {
+        assert_eq!(callee_leaf_name("run_it::<u8>"), "run_it");
+        assert_eq!(callee_leaf_name("run_it::<std::string::String>"), "run_it");
+        assert_eq!(callee_leaf_name("run_it::<fn(u8) -> u8>"), "run_it");
+        assert_eq!(callee_leaf_name("x.parse::<u32>"), "parse");
+        assert_eq!(
+            normalize_callee_name("sqlx::query_as::<_, User>"),
+            "sqlx::query_as"
+        );
+        assert_eq!(callee_container_hint("Repo::load::<Row>"), "Repo");
+        // Not a turbofish: nothing is trimmed.
+        assert_eq!(callee_leaf_name("Vec<u8>"), "Vec<u8>");
+        assert_eq!(callee_leaf_name("a < b >"), "a < b >");
     }
 
     // ── same name, different Rust modules ────────────────────────────────
@@ -1443,6 +2197,86 @@ mod tests {
         assert!(cg.unresolved_ambiguous.is_empty());
     }
 
+    #[test]
+    fn model_priorities_rank_distinct_callers_by_language() {
+        let summaries = vec![
+            make_summary(
+                "one",
+                "a.rs",
+                "rust",
+                0,
+                vec![
+                    "sorter",
+                    "sorter",
+                    "local",
+                    "wide",
+                    "b::format_item",
+                    "a::format_item",
+                ],
+            ),
+            make_summary("two", "a.rs", "rust", 0, vec!["sorter::<u8>", "local"]),
+            make_summary("one", "b.rs", "rust", 0, vec!["sorter", "wide"]),
+            make_summary("one", "a.py", "python", 0, vec!["sorter"]),
+        ];
+        let mut graph = build_call_graph(&merge_summaries(summaries, None), &[]);
+        let config = Config::default();
+        let rows = graph.model_priorities(&config);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.language, r.callee.as_str(), r.callers, r.files))
+                .collect::<Vec<_>>(),
+            [
+                (Lang::Python, "sorter", 1, 1),
+                (Lang::Rust, "sorter", 3, 2),
+                (Lang::Rust, "wide", 2, 2),
+                (Lang::Rust, "local", 2, 1),
+                (Lang::Rust, "a::format_item", 1, 1),
+                (Lang::Rust, "b::format_item", 1, 1),
+            ]
+        );
+        graph.unresolved_not_found.reverse();
+        assert_eq!(graph.model_priorities(&config), rows);
+    }
+
+    #[test]
+    fn model_priorities_skip_modeled_calls_and_expressions() {
+        use crate::utils::config::{CapName, ConfigLabelRule, RuleKind};
+        let caller = make_summary(
+            "one",
+            "a.py",
+            "python",
+            0,
+            vec![
+                "input",
+                "len",
+                "asyncio.gather",
+                "__flask_html_body__",
+                "__python_session_store__",
+                "__custom_format__",
+                "factory(1).render",
+                "",
+            ],
+        );
+        let graph = build_call_graph(&merge_summaries(vec![caller], None), &[]);
+        let mut config = Config::default();
+        let rows = graph.model_priorities(&config);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].callee, "__custom_format__");
+        config
+            .analysis
+            .languages
+            .entry("python".into())
+            .or_default()
+            .rules
+            .push(ConfigLabelRule {
+                matchers: vec!["__custom_format__".into()],
+                kind: RuleKind::Sanitizer,
+                cap: CapName::HtmlEscape,
+                case_sensitive: true,
+            });
+        assert!(graph.model_priorities(&config).is_empty());
+    }
+
     // ── ambiguous callee → recorded as ambiguous ─────────────────────────
 
     #[test]
@@ -1461,6 +2295,7 @@ mod tests {
         assert_eq!(cg.unresolved_ambiguous.len(), 1);
         assert_eq!(cg.unresolved_ambiguous[0].callee_name, "helper");
         assert_eq!(cg.unresolved_ambiguous[0].candidates.len(), 2);
+        assert!(cg.model_priorities(&Config::default()).is_empty());
     }
 
     // ── diamond topo order (callee-first) ────────────────────────────────
@@ -1697,10 +2532,15 @@ mod tests {
 
     #[test]
     fn scc_file_batches_multi_scc_same_file() {
-        // File has a leaf fn (SCC 0) and a caller fn (SCC 2) that calls
-        // through a middle function in another file.
-        // leaf (a.rs) ← mid (b.rs) ← caller (a.rs)
-        // With min-topo, a.rs placed at earliest SCC (leaf's position).
+        // File has a leaf fn and a caller fn that calls through a middle
+        // function in another file:
+        //   leaf (a.rs) <- mid (b.rs) <- caller (a.rs)
+        // No function is recursive, but a.rs and b.rs call each other, so
+        // the two files form a file-level cycle.  Neither order is
+        // callee-first for every function, so they share one batch and
+        // run in parallel.  (The old min-topo rule put a.rs first because
+        // of its leaf, which left `caller` reading b.rs's pass-1 summary
+        // anyway.)
         let root = Path::new("/proj");
         let leaf = make_summary("leaf", "/proj/a.rs", "rust", 0, vec![]);
         let mid = make_summary("mid", "/proj/b.rs", "rust", 0, vec!["leaf"]);
@@ -1711,6 +2551,101 @@ mod tests {
         let (batches, orphans) = build_batches(vec![leaf, mid, caller], &files, root);
 
         assert!(orphans.is_empty());
+        assert_eq!(batches.len(), 1, "file-level cycle -> one batch");
+        assert_eq!(batches[0].len(), 2);
+    }
+
+    /// Files with no call edges between them are all on level 0 and must
+    /// share one batch, in path order.  Before level batching every
+    /// file got its own batch and pass 2 ran one file at a time.
+    #[test]
+    fn scc_file_batches_independent_files_share_one_batch() {
+        let root = Path::new("/proj");
+        let names = ["a", "b", "c", "d"];
+        let summaries: Vec<FuncSummary> = names
+            .iter()
+            .map(|n| {
+                make_summary(
+                    &format!("{n}_fn"),
+                    &format!("/proj/{n}.rs"),
+                    "rust",
+                    0,
+                    vec![],
+                )
+            })
+            .collect();
+        let files: Vec<PathBuf> = names
+            .iter()
+            .map(|n| PathBuf::from(format!("/proj/{n}.rs")))
+            .collect();
+
+        let (batches, orphans) = build_metadata_batches(summaries, &files, root);
+
+        assert!(orphans.is_empty());
+        assert_eq!(batches.len(), 1, "independent files -> one parallel batch");
+        let got: Vec<&PathBuf> = batches[0].files.clone();
+        let want: Vec<&PathBuf> = files.iter().collect();
+        assert_eq!(got, want, "batch files are in path order");
+        assert!(!batches[0].has_mutual_recursion);
+    }
+
+    /// Files are levelled by the longest callee chain below them:
+    /// d.rs and the unrelated e.rs are leaves, b.rs and c.rs both call
+    /// d.rs, and a.rs calls b.rs and c.rs.
+    #[test]
+    fn scc_file_batches_diamond_levels() {
+        let root = Path::new("/proj");
+        let d = make_summary("d_fn", "/proj/d.rs", "rust", 0, vec![]);
+        let e = make_summary("e_fn", "/proj/e.rs", "rust", 0, vec![]);
+        let b = make_summary("b_fn", "/proj/b.rs", "rust", 0, vec!["d_fn"]);
+        let c = make_summary("c_fn", "/proj/c.rs", "rust", 0, vec!["d_fn"]);
+        let a = make_summary("a_fn", "/proj/a.rs", "rust", 0, vec!["b_fn", "c_fn"]);
+        let files: Vec<PathBuf> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| PathBuf::from(format!("/proj/{n}.rs")))
+            .collect();
+
+        let (batches, orphans) = build_batches(vec![a, b, c, d, e], &files, root);
+
+        assert!(orphans.is_empty());
+        let names: Vec<Vec<String>> = batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                vec!["d.rs".to_string(), "e.rs".to_string()],
+                vec!["b.rs".to_string(), "c.rs".to_string()],
+                vec!["a.rs".to_string()],
+            ]
+        );
+    }
+
+    /// A file runs after every file it calls into, even when it also owns
+    /// a leaf function.  `a_main -> b_fn -> c_fn` plus a standalone
+    /// `a_leaf`: the old min-topo rule placed a.rs at its leaf's position,
+    /// ahead of b.rs, so `a_main` never saw b.rs's refined summary.
+    #[test]
+    fn scc_file_batches_caller_file_waits_for_all_callee_files() {
+        let root = Path::new("/proj");
+        let a_leaf = make_summary("a_leaf", "/proj/a.rs", "rust", 0, vec![]);
+        let a_main = make_summary("a_main", "/proj/a.rs", "rust", 0, vec!["b_fn"]);
+        let b = make_summary("b_fn", "/proj/b.rs", "rust", 0, vec!["c_fn"]);
+        let c = make_summary("c_fn", "/proj/c.rs", "rust", 0, vec![]);
+        let files: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|n| PathBuf::from(format!("/proj/{n}.rs")))
+            .collect();
+
+        let (batches, orphans) = build_batches(vec![a_leaf, a_main, b, c], &files, root);
+
+        assert!(orphans.is_empty());
         let batch_of = |name: &str| {
             batches
                 .iter()
@@ -1719,11 +2654,8 @@ mod tests {
                 })
                 .unwrap()
         };
-        // a.rs should be in the earliest batch (min topo from leaf)
-        assert!(
-            batch_of("a.rs") < batch_of("b.rs"),
-            "a.rs has leaf fn so should be in earlier batch than b.rs"
-        );
+        assert!(batch_of("c.rs") < batch_of("b.rs"));
+        assert!(batch_of("b.rs") < batch_of("a.rs"));
     }
 
     #[test]
@@ -1793,6 +2725,53 @@ mod tests {
             "batch with mutual recursion should be marked"
         );
         assert_eq!(batches[0].files.len(), 2);
+    }
+
+    #[test]
+    fn install_called_keys_skips_self_recursion_and_test_callers() {
+        let js = |name: &str, path: &str, arity: usize, callees: Vec<&str>| {
+            make_summary(name, path, "javascript", arity, callees)
+        };
+        let mut gs = merge_summaries(
+            vec![
+                js("helper", "src/lib.js", 1, vec![]),
+                js("main", "src/app.js", 0, vec!["helper"]),
+                js("walk", "src/walk.js", 1, vec!["walk"]),
+                js("handle", "src/handle.js", 1, vec![]),
+                js("handlesInput", "src/handle.test.js", 0, vec!["handle"]),
+            ],
+            None,
+        );
+        let cg = build_call_graph(&gs, &[]);
+        gs.install_called_keys(&cg);
+        let key = |name: &str, path: &str, arity: usize| {
+            FuncKey::from_parts(
+                Lang::JavaScript,
+                path,
+                String::new(),
+                name,
+                Some(arity),
+                None,
+                crate::symbol::FuncKind::Function,
+            )
+        };
+        assert!(gs.has_known_caller(&key("helper", "src/lib.js", 1)));
+        assert!(
+            !gs.has_known_caller(&key("main", "src/app.js", 0)),
+            "nothing calls main"
+        );
+        assert!(
+            !gs.has_known_caller(&key("walk", "src/walk.js", 1)),
+            "self-recursion is not a caller"
+        );
+        assert!(
+            !gs.has_known_caller(&key("handle", "src/handle.js", 1)),
+            "a test-file caller does not make a handler internal"
+        );
+
+        // A merge invalidates the index until it is installed again.
+        gs.merge(GlobalSummaries::new());
+        assert!(!gs.has_known_caller(&key("helper", "src/lib.js", 1)));
     }
 
     #[test]
@@ -1976,6 +2955,140 @@ mod tests {
             batches[0].has_mutual_recursion,
             "self-recursive file must be flagged for the fixed-point loop"
         );
+    }
+
+    /// Every file of a cross-file recursive SCC must land in the same
+    /// batch so the fixed-point loop iterates the SCC jointly, even when
+    /// one of the files also owns an unrelated leaf function.  The old
+    /// min-topo rule split them: a.rs went to its leaf's position and the
+    /// SCC's fixed point ran over b.rs alone.
+    #[test]
+    fn scc_file_batches_with_metadata_keeps_cross_file_scc_joint() {
+        let root = Path::new("/proj");
+        let leaf = make_summary("a_leaf", "/proj/a.rs", "rust", 0, vec![]);
+        let ping = make_summary("ping", "/proj/a.rs", "rust", 0, vec!["pong"]);
+        let pong = make_summary("pong", "/proj/b.rs", "rust", 0, vec!["ping"]);
+        let files: Vec<PathBuf> = vec![PathBuf::from("/proj/a.rs"), PathBuf::from("/proj/b.rs")];
+
+        let (batches, orphans) = build_metadata_batches(vec![leaf, ping, pong], &files, root);
+
+        assert!(orphans.is_empty());
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].files.len(), 2);
+        assert!(batches[0].has_mutual_recursion);
+        assert!(batches[0].cross_file);
+        assert_eq!(batches[0].group_of(0), batches[0].group_of(1));
+        assert!(batches[0].group_is_cross_file(batches[0].group_of(0)));
+    }
+
+    /// Recursive and non-recursive files of one level go into separate
+    /// batches, recursive first.  Unrelated recursive files keep separate
+    /// fixed-point groups so a cap hit in one does not tag the other.
+    #[test]
+    fn scc_file_batches_with_metadata_splits_level_and_groups_recursive_files() {
+        let root = Path::new("/proj");
+        let ping = make_summary("ping", "/proj/a.rs", "rust", 0, vec!["pong"]);
+        let pong = make_summary("pong", "/proj/b.rs", "rust", 0, vec!["ping"]);
+        let walk = make_summary("walk", "/proj/c.rs", "rust", 0, vec!["walk"]);
+        let plain = make_summary("plain", "/proj/d.rs", "rust", 0, vec![]);
+        let files: Vec<PathBuf> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| PathBuf::from(format!("/proj/{n}.rs")))
+            .collect();
+
+        let (batches, orphans) =
+            build_metadata_batches(vec![ping, pong, walk, plain], &files, root);
+
+        assert!(orphans.is_empty());
+        assert_eq!(batches.len(), 2, "one level -> recursive + plain batch");
+
+        let rec = &batches[0];
+        assert!(rec.has_mutual_recursion);
+        assert!(rec.cross_file);
+        let rec_names: Vec<&str> = rec
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(rec_names, vec!["a.rs", "b.rs", "c.rs"]);
+        assert_eq!(rec.fixpoint_group.len(), 3);
+        assert_eq!(rec.group_of(0), rec.group_of(1), "ping/pong share a group");
+        assert_ne!(rec.group_of(0), rec.group_of(2), "walk is its own group");
+        assert!(rec.group_is_cross_file(rec.group_of(0)));
+        assert!(!rec.group_is_cross_file(rec.group_of(2)));
+
+        let plain_batch = &batches[1];
+        assert!(!plain_batch.has_mutual_recursion);
+        assert!(!plain_batch.cross_file);
+        assert_eq!(plain_batch.files.len(), 1);
+        assert!(plain_batch.files[0].ends_with("d.rs"));
+    }
+
+    /// Batch membership, order and metadata depend only on the call-graph
+    /// shape: not on the order summaries were merged in (which decides
+    /// node insertion order and hence tarjan's output), and not on the
+    /// order of `all_files` (the parallel walker's order varies by run).
+    #[test]
+    fn scc_file_batches_with_metadata_independent_of_summary_order() {
+        let root = Path::new("/proj");
+        let make_all = || {
+            vec![
+                make_summary("ping", "/proj/a.rs", "rust", 0, vec!["pong"]),
+                make_summary("pong", "/proj/b.rs", "rust", 0, vec!["ping", "util"]),
+                make_summary("util", "/proj/c.rs", "rust", 0, vec![]),
+                make_summary("walk", "/proj/d.rs", "rust", 0, vec!["walk", "util"]),
+                make_summary("main", "/proj/e.rs", "rust", 0, vec!["ping", "walk"]),
+                make_summary("solo", "/proj/f.rs", "rust", 0, vec![]),
+            ]
+        };
+        let files: Vec<PathBuf> = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .map(|n| PathBuf::from(format!("/proj/{n}.rs")))
+            .collect();
+
+        type Shape = Vec<(Vec<String>, bool, bool, Vec<usize>, Vec<bool>)>;
+        let shape_with = |summaries: Vec<FuncSummary>, files: &[PathBuf]| -> Shape {
+            let (batches, orphans) = build_metadata_batches(summaries, files, root);
+            assert!(orphans.is_empty());
+            batches
+                .into_iter()
+                .map(|b| {
+                    (
+                        b.files
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect(),
+                        b.has_mutual_recursion,
+                        b.cross_file,
+                        b.fixpoint_group,
+                        b.group_cross_file,
+                    )
+                })
+                .collect()
+        };
+
+        let shape = |summaries: Vec<FuncSummary>| shape_with(summaries, &files);
+
+        let forward = shape(make_all());
+        let mut reversed = make_all();
+        reversed.reverse();
+        assert_eq!(forward, shape(reversed));
+        let mut rotated = make_all();
+        rotated.rotate_left(2);
+        assert_eq!(forward, shape(rotated));
+        let mut walker_order = files.clone();
+        walker_order.reverse();
+        walker_order.rotate_left(1);
+        assert_eq!(forward, shape_with(make_all(), &walker_order));
+
+        // Level 0: c.rs (leaf util) and f.rs; level 1: the ping/pong
+        // cycle (a.rs, b.rs) and self-recursive d.rs; level 2: e.rs.
+        let files_of = |i: usize| forward[i].0.clone();
+        assert_eq!(files_of(0), vec!["/proj/c.rs", "/proj/f.rs"]);
+        assert_eq!(files_of(1), vec!["/proj/a.rs", "/proj/b.rs", "/proj/d.rs"]);
+        assert!(forward[1].1, "level-1 recursive batch");
+        assert_eq!(files_of(2), vec!["/proj/e.rs"]);
+        assert_eq!(forward.len(), 3);
     }
 
     // ── qualified disambiguation resolves ambiguous common names ──────
@@ -2171,10 +3284,23 @@ mod tests {
     /// when two classes in the same file define the same method name.
     #[test]
     fn receiver_field_disambiguates_methods() {
+        #[cfg(feature = "dynamic")]
         // Two `process` methods on two classes in the same file.
         let mut fs_order = make_summary("process", "src/app.rs", "rust", 1, vec![]);
+
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        // Two `process` methods on two classes in the same file.
+        let mut fs_order = make_summary("process", "src/app.rs", "rust", 2, vec![]);
+
         fs_order.container = "OrderService".into();
+        #[cfg(feature = "dynamic")]
         let mut fs_user = make_summary("process", "src/app.rs", "rust", 1, vec![]);
+
+        #[cfg(not(feature = "dynamic"))]
+        let mut fs_user = make_summary("process", "src/app.rs", "rust", 2, vec![]);
+
         fs_user.container = "UserService".into();
 
         // Caller in another file uses the structured receiver field rather
@@ -2204,6 +3330,7 @@ mod tests {
             None,
             crate::symbol::FuncKind::Function,
         );
+        #[cfg(feature = "dynamic")]
         let order_key = FuncKey::from_parts(
             Lang::Rust,
             "src/app.rs",
@@ -2213,6 +3340,18 @@ mod tests {
             None,
             crate::symbol::FuncKind::Function,
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        let order_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/app.rs",
+            "OrderService",
+            "process",
+            Some(2),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+
         let caller_node = cg.index[&caller_key];
         let order_node = cg.index[&order_key];
         let edges: Vec<_> = cg.graph.edges(caller_node).collect();
@@ -2441,10 +3580,26 @@ mod tests {
     /// two and would record the call as ambiguous (no edge at all).
     #[test]
     fn typed_call_receivers_devirtualises_method_call() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 2);
+
         // Caller's SSA summary will record `(ordinal=0, "Repository")`
         // for the single method call below.
         let caller = summary_with_sites(
@@ -2482,6 +3637,7 @@ mod tests {
 
         let cg = build_call_graph(&gs, &[]);
 
+        #[cfg(feature = "dynamic")]
         let repo_key = FuncKey::from_parts(
             Lang::Rust,
             "src/repo.rs",
@@ -2491,6 +3647,18 @@ mod tests {
             None,
             crate::symbol::FuncKind::Function,
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        let repo_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/repo.rs",
+            "Repository",
+            "findById",
+            Some(2),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+
         let caller_node = cg.index[&caller_key];
         let repo_node = cg.index[&repo_key];
 
@@ -2515,12 +3683,26 @@ mod tests {
     /// can never cause regression.
     #[test]
     fn typed_call_receivers_falls_through_on_zero_match() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         // Single `process` on `Worker`.  No `process` exists on
         // `Other`, that's the receiver type the caller's SSA
         // summary will (incorrectly) record.
         let worker = make_method_summary("process", "Worker", "src/worker.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        // Single `process` on `Worker`.  No `process` exists on
+        // `Other`, that's the receiver type the caller's SSA
+        // summary will (incorrectly) record.
+        let worker = make_method_summary("process", "Worker", "src/worker.rs", "rust", 2);
+
         let caller = summary_with_sites(
             "drive",
             "src/main.rs",
@@ -2766,10 +3948,26 @@ mod tests {
     /// every `impl Repo for X` `find`.
     #[test]
     fn b4_rust_trait_dispatch_fans_out_to_impls() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let user_repo = make_method_summary("find", "UserRepo", "src/user_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let user_repo = make_method_summary("find", "UserRepo", "src/user_repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache_repo = make_method_summary("find", "CacheRepo", "src/cache_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache_repo = make_method_summary("find", "CacheRepo", "src/cache_repo.rs", "rust", 2);
+
         let mut hierarchy_carrier = make_method_summary("__h", "Repo", "src/repo.rs", "rust", 0);
         hierarchy_carrier.hierarchy_edges = vec![
             ("UserRepo".to_string(), "Repo".to_string()),
@@ -2826,10 +4024,26 @@ mod tests {
     /// `ClassMethodIndex::resolve` lookup.
     #[test]
     fn b7_empty_hierarchy_falls_back_to_single_container() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 2);
+
         let caller = summary_with_sites(
             "lookup",
             "src/main.rs",
@@ -2880,11 +4094,28 @@ mod tests {
     /// expansion fires.
     #[test]
     fn b8_concrete_subtype_does_not_widen() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let user_repo = make_method_summary("findById", "UserRepo", "src/user_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let user_repo = make_method_summary("findById", "UserRepo", "src/user_repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache_repo =
             make_method_summary("findById", "CacheRepo", "src/cache_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache_repo =
+            make_method_summary("findById", "CacheRepo", "src/cache_repo.rs", "rust", 2);
+
         let mut h = make_method_summary("__h", "Repo", "src/repo.rs", "rust", 0);
         h.hierarchy_edges = vec![
             ("UserRepo".to_string(), "Repo".to_string()),
@@ -3250,5 +4481,52 @@ mod tests {
         assert!(!reach.reaches("/abs/scan/routes.py", "/abs/scan/helper.py"));
         // Project-relative still works.
         assert!(reach.reaches("routes.py", "helper.py"));
+    }
+
+    /// Only a bare call or a call on the caller's own instance or class
+    /// can be the caller calling itself.
+    #[test]
+    fn site_may_call_self_shapes() {
+        let method = |lang, container: &str| {
+            FuncKey::from_parts(
+                lang,
+                "src/a",
+                container,
+                "find",
+                Some(1),
+                None,
+                crate::symbol::FuncKind::Method,
+            )
+        };
+        let java = method(Lang::Java, "Person");
+        for own in ["find", "this.find", "Person.find", "Person::find"] {
+            assert!(site_may_call_self(&java, own), "{own}");
+        }
+        for other in [
+            "repo.find",
+            "this.repo.find",
+            "super.find",
+            "a.b.find",
+            "x::y::find",
+        ] {
+            assert!(!site_may_call_self(&java, other), "{other}");
+        }
+        let php = method(Lang::Php, "Cache");
+        for own in ["this.find", "self.find", "static.find"] {
+            assert!(site_may_call_self(&php, own), "{own}");
+        }
+        for other in ["parent.find", "$this->inner.find"] {
+            assert!(!site_may_call_self(&php, other), "{other}");
+        }
+        let py = method(Lang::Python, "Sub");
+        assert!(site_may_call_self(&py, "self.find"));
+        assert!(site_may_call_self(&py, "cls.find"));
+        assert!(!site_may_call_self(&py, "super().find"));
+        assert!(!site_may_call_self(&py, "json.find"));
+        // Go names the method receiver freely, so a plain receiver may be
+        // the caller's own; a field chain never is.
+        let go = method(Lang::Go, "");
+        assert!(site_may_call_self(&go, "h.find"));
+        assert!(!site_may_call_self(&go, "h.mux.find"));
     }
 }

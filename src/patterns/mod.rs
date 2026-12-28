@@ -34,7 +34,7 @@
 //! | `Xss` | `innerHTML`, `document.write`, `insertAdjacentHTML` |
 //! | `Crypto` | `md5`, `sha1`, `Math.random` for security use |
 //! | `Secrets` | Hardcoded API keys (Go, JS, TS) |
-//! | `InsecureTransport` | `InsecureSkipVerify`, `fetch("http://...")` |
+//! | `InsecureTransport` | `InsecureSkipVerify`, TLS below 1.2, `fetch("http://...")` |
 //! | `Reflection` | `Class.forName`, `Method.invoke`, `constantize` |
 //! | `MemorySafety` | `transmute`, `unsafe`, `gets`, `strcpy`, `sprintf` |
 //! | `Prototype` | `__proto__` assignment, `Object.prototype.*` |
@@ -50,15 +50,31 @@
 
 pub mod c;
 pub mod cpp;
+pub(crate) mod crypto_purpose;
+
 pub mod ejs;
 mod go;
+pub(crate) mod go_cipher;
+pub(crate) mod go_cookie;
+pub(crate) mod go_credential;
+pub(crate) mod go_jwt;
+pub(crate) mod go_rand;
+pub(crate) mod go_secrets;
+pub(crate) mod go_tls;
 mod java;
 pub mod javascript;
 mod php;
-mod python;
+pub(crate) mod python;
+pub(crate) mod python_cookie;
 mod ruby;
 pub mod rust;
+pub(crate) mod rust_bounds;
+pub mod rust_cast;
+pub(crate) mod rust_cookie;
+mod secret_values;
 pub mod typescript;
+
+pub(crate) use java::COOKIE_SECURE_RULE_ID;
 
 use crate::evidence::Confidence;
 use console::style;
@@ -221,6 +237,15 @@ impl std::fmt::Display for FindingCategory {
 }
 
 impl FindingCategory {
+    /// AST advisories included in the static benchmark's Quality scoring policy.
+    pub fn is_static_quality_advisory(rule_id: &str) -> bool {
+        cfg!(not(feature = "dynamic"))
+            && matches!(
+                rule_id,
+                "rs.memory.narrow_cast" | "java.reflection.method_invoke"
+            )
+    }
+
     /// Category for a structural / state-machine finding identified by its
     /// rule id.
     ///
@@ -306,6 +331,17 @@ pub struct Pattern {
     pub category: PatternCategory,
     /// Confidence level for findings produced by this pattern.
     pub confidence: Confidence,
+}
+
+impl Pattern {
+    /// Category used when reporting a match, including when restoring it from the index.
+    pub fn reporting_category(&self) -> FindingCategory {
+        if FindingCategory::is_static_quality_advisory(self.id) {
+            FindingCategory::Quality
+        } else {
+            self.category.finding_category()
+        }
+    }
 }
 
 /// Global, lazily-initialised registry: lang-name → pattern slice

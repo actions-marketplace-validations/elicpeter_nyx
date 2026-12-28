@@ -1,16 +1,46 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`std::env::var`, `env::var`), one rule set per
+/// environment source policy (`EnvSourcePolicy`).  The registry puts the active
+/// set in front of [`RULES`].  `source_env` is a source under both.
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["std::env::var", "env::var", "source_env"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
+    }],
+    operator: &[
+        LabelRule {
+            matchers: &["std::env::var", "env::var"],
+            label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+            case_sensitive: false,
+        },
+        LabelRule {
+            matchers: &["source_env"],
+            label: DataLabel::Source(Cap::all()),
+            case_sensitive: false,
+        },
+    ],
+};
+
+/// A member modeled on the inbound request receiver. Rust method names are
+/// case-sensitive, and a source with the same leaf on another type is unrelated.
+pub(crate) fn request_text_source(member: &str) -> bool {
+    RULES.iter().any(|r| {
+        matches!(r.label, DataLabel::Source(c) if c.contains(Cap::SQL_QUERY))
+            && r.matchers
+                .iter()
+                .any(|m| m.strip_prefix("Request.") == Some(member))
+    })
+}
+
+pub static RULES: &[LabelRule] = &[
+    // ─────────── Sources ───────────
     LabelRule {
         matchers: &["source_file"],
         label: DataLabel::Source(Cap::all()),
@@ -18,6 +48,20 @@ pub static RULES: &[LabelRule] = &[
     },
     LabelRule {
         matchers: &["fs::read_to_string", "fs::read"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    // Reads from an open `File`: the bytes land in the buffer passed as the
+    // first argument (see `OUTPUT_PARAM_SOURCES`).  Only a receiver typed as a
+    // file handle qualifies, so a `Cursor` or `&[u8]` reader over constants
+    // stays clean.
+    LabelRule {
+        matchers: &[
+            "FileHandle.read_to_end",
+            "FileHandle.read_to_string",
+            "FileHandle.read_exact",
+            "FileHandle.read",
+        ],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
@@ -48,6 +92,89 @@ pub static RULES: &[LabelRule] = &[
         ],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
+    },
+    // Accessors of a server framework's inbound request (http / hyper /
+    // axum `Request`, actix and ntex `HttpRequest` / `ServiceRequest`, tide,
+    // poem, salvo, rocket, tonic, lambda_http).  The CFG gives a formal of
+    // such a type the `Request` receiver prefix (`cfg::rust_request`), so
+    // these match only on that receiver, never on a local that happens to
+    // be called `request`.  Server state reached through the same object
+    // (`state`, `app_data`, `extensions`, `ext`, `data`, `depot`,
+    // `request_context`, `lambda_context`) and connection facts (`method`,
+    // `version`, `peer_addr`, `remote_addr`) are left out on purpose, and so
+    // is actix `head()`, which is read for those facts far more often than
+    // for the URI or headers that have their own accessors here.
+    LabelRule {
+        matchers: &[
+            // http::Request and its re-exports.
+            "Request.body",
+            "Request.into_body",
+            "Request.into_parts",
+            // actix-web / ntex.
+            "Request.path",
+            "Request.full_url",
+            "Request.query_string",
+            "Request.match_info",
+            "Request.connection_info",
+            "Request.take_payload",
+            "Request.cookie",
+            "Request.cookie_raw",
+            "Request.cookies_raw",
+            // tide.
+            "Request.param",
+            "Request.query",
+            "Request.header",
+            "Request.url",
+            "Request.host",
+            "Request.take_body",
+            "Request.body_string",
+            "Request.body_json",
+            "Request.body_bytes",
+            "Request.body_form",
+            // poem.
+            "Request.original_uri",
+            "Request.params",
+            "Request.path_params",
+            "Request.raw_path_param",
+            // salvo.
+            "Request.try_header",
+            "Request.try_param",
+            "Request.queries",
+            "Request.try_query",
+            "Request.form",
+            "Request.try_form",
+            "Request.form_or_query",
+            "Request.query_or_form",
+            "Request.form_data",
+            "Request.file",
+            "Request.files",
+            "Request.first_file",
+            "Request.all_files",
+            "Request.payload",
+            "Request.parse_params",
+            "Request.parse_queries",
+            "Request.parse_headers",
+            "Request.parse_cookies",
+            "Request.parse_json",
+            "Request.parse_form",
+            "Request.parse_body",
+            // rocket.
+            "Request.segments",
+            "Request.query_value",
+            // tonic: the message and its metadata (headers).
+            "Request.into_inner",
+            "Request.get_ref",
+            "Request.metadata",
+            // lambda_http `RequestExt` / `RequestPayloadExt`.
+            "Request.raw_http_path",
+            "Request.query_string_parameters",
+            "Request.query_string_parameters_ref",
+            "Request.path_parameters",
+            "Request.path_parameters_ref",
+            "Request.json",
+        ],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
     },
     // ───────── Sanitizers ──────────
     LabelRule {
@@ -98,6 +225,39 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::HTML_ESCAPE),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
+    LabelRule {
+        matchers: &[
+            "fs::read_to_string",
+            "fs::write",
+            "fs::read",
+            "fs::remove_file",
+            "fs::remove_dir",
+            "fs::remove_dir_all",
+            "fs::rename",
+            "fs::copy",
+            "File::open",
+            "File::create",
+            // Phase 13 - `tokio::fs` async path-traversal sinks.  The
+            // suffix matchers also catch the bare `tokio::fs::File::open`
+            // chain after paren-strip.  `tokio::fs::*` is the
+            // async-runtime-bound mirror of `std::fs::*`; same path
+            // arg-0 semantics.
+            "tokio::fs::read",
+            "tokio::fs::read_to_string",
+            "tokio::fs::write",
+            "tokio::fs::remove_file",
+            "tokio::fs::remove_dir",
+            "tokio::fs::remove_dir_all",
+            "tokio::fs::rename",
+            "tokio::fs::copy",
+            "tokio::fs::File::open",
+            "tokio::fs::File::create",
+        ],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
     LabelRule {
         matchers: &[
             "fs::read_to_string",
@@ -125,6 +285,10 @@ pub static RULES: &[LabelRule] = &[
             "tokio::fs::copy",
             "tokio::fs::File::open",
             "tokio::fs::File::create",
+            // `OpenOptions::new().create(true).append(true).open(path)`
+            // (std, tokio, fs_err, async-std): the builder chain is
+            // rewritten to `OpenOptions.open` by `builder_chain_text`.
+            "OpenOptions.open",
         ],
         label: DataLabel::Sink(Cap::FILE_IO),
         case_sensitive: false,
@@ -184,6 +348,10 @@ pub static RULES: &[LabelRule] = &[
             "HttpClient.request",
             "HttpClient.execute",
             "HttpClient.send",
+            // Outbound sockets (std, tokio, async-std).  The matching
+            // `GATED_SINKS` entries confine the sink to the address argument.
+            "TcpStream::connect",
+            "TcpStream::connect_timeout",
         ],
         label: DataLabel::Sink(Cap::SSRF),
         case_sensitive: false,
@@ -272,6 +440,14 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: false,
     },
+    // `toml::from_str` and `ron::from_str` into a concrete type are left out on
+    // purpose: like `serde_json::from_str` they have no polymorphic
+    // instantiation surface, and reporting them would flag every config loader.
+    // A `dyn` target, as a turbofish (`toml::from_str::<Box<dyn Plugin>>`) or a
+    // let annotation (`let p: Box<dyn Plugin> = toml::from_str(s)?`), is
+    // attacker-chosen type selection. The label layer recognises the turbofish
+    // (`labels::is_polymorphic_decode`) and the CFG builder the annotation
+    // (`labels::rust_target_is_dyn`), and both label it like the rule below.
     LabelRule {
         matchers: &[
             "serde_yaml::from_str",
@@ -282,8 +458,6 @@ pub static RULES: &[LabelRule] = &[
             "rmp_serde::from_slice",
             "rmp_serde::from_read",
             "ciborium::from_reader",
-            "ron::from_str",
-            "toml::from_str",
         ],
         label: DataLabel::Sink(Cap::DESERIALIZE),
         case_sensitive: false,
@@ -310,18 +484,38 @@ pub static RULES: &[LabelRule] = &[
     },
     // ─── Open redirect sinks ───
     //
-    // axum / rocket `Redirect::to(url)` / `Redirect::permanent(url)` /
-    // `Redirect::temporary(url)` build a 3xx response with the URL in the
-    // `Location` header.  Without an allowlist check, a tainted `url` is
-    // the canonical Rust open-redirect vector.  Listed unconditionally (not
+    // Redirect responses that put their argument in the `Location` header:
+    // axum, rocket, actix-web `Redirect::to` / `permanent` / `temporary`,
+    // rocket `found` / `moved`, salvo `found` / `other` /
+    // `with_status_code`, poem `see_other` / `moved_permanent`, tide `new` /
+    // `see_other`, and the warp `redirect` functions.  Without an allowlist
+    // check, a tainted URL is an open redirect.  Listed unconditionally (not
     // gated on framework detection) so non-framework helpers / re-exports
     // still surface; the framework-conditional rules below are
     // intentionally not duplicating this label.  Actix
-    // `HttpResponse::Found().header("Location", x)` is covered by the
-    // existing `header` HEADER_INJECTION sink and any Location-line
-    // co-tagging is deferred to the abstract-string-domain pattern hook.
+    // `HttpResponse::Found().header("Location", x)` is the `header` gate
+    // below; actix `insert_header((LOCATION, x))` and rocket
+    // `raw_header("Location", x)` on a redirect builder are selected by
+    // `cfg::rust_response_sinks`.
     LabelRule {
-        matchers: &["Redirect::to", "Redirect::permanent", "Redirect::temporary"],
+        matchers: &[
+            "Redirect::to",
+            "Redirect::permanent",
+            "Redirect::temporary",
+            "Redirect::found",
+            "Redirect::moved",
+            "Redirect::other",
+            "Redirect::see_other",
+            "Redirect::moved_permanent",
+            "Redirect::with_status_code",
+            "Redirect::new",
+            "warp::redirect",
+            "redirect::redirect",
+            "redirect::found",
+            "redirect::see_other",
+            "redirect::temporary",
+            "redirect::permanent",
+        ],
         label: DataLabel::Sink(Cap::OPEN_REDIRECT),
         case_sensitive: true,
     },
@@ -347,9 +541,64 @@ pub static RULES: &[LabelRule] = &[
     },
 ];
 
+#[cfg(not(feature = "dynamic"))]
+/// Builder types whose setters return the builder, keyed by type name, with
+/// the setters that may sit between `T::new(..)` and the terminal call.
+static BUILDER_CHAINS: &[(&str, &[&str])] = &[(
+    "OpenOptions",
+    &[
+        "read",
+        "write",
+        "append",
+        "truncate",
+        "create",
+        "create_new",
+        "mode",
+        "custom_flags",
+    ],
+)];
+
+#[cfg(not(feature = "dynamic"))]
+/// A builder chain rooted at a known constructor, rewritten to the builder
+/// type and the chain's terminal method: `fs::OpenOptions::new().create(true)
+/// .append(true).open` becomes `OpenOptions.open`.  Every call between the
+/// constructor and the terminal method must be one of the type's setters, so
+/// the receiver of the terminal call is the builder itself.  `None` for any
+/// other text.
+#[cold]
+#[inline(never)]
+pub(super) fn builder_chain_text(text: &str) -> Option<String> {
+    let at = text.find("::new(")?;
+    let ty_path = &text[..at];
+    let ty = ty_path.rsplit("::").next().unwrap_or(ty_path);
+    let (_, setters) = BUILDER_CHAINS.iter().find(|(name, _)| *name == ty)?;
+    let normalized = super::normalize_chained_call(&text[at + 2..]);
+    let mut segments = normalized.split('.');
+    if segments.next()? != "new" {
+        return None;
+    }
+    let rest: smallvec::SmallVec<[&str; 6]> = segments.collect();
+    let (terminal, middle) = rest.split_last()?;
+    if !middle.iter().all(|m| setters.contains(m)) || terminal.is_empty() {
+        return None;
+    }
+    Some(format!("{ty}.{terminal}"))
+}
+
 /// Rust gated sinks.  Argument-position-aware classification for callees
 /// where activation depends on a literal arg value rather than the bare
 /// callee name.
+/// Argument positions that receive the bytes of a Source-labelled read
+/// (`file.read_to_end(&mut buf)` fills `buf`).  Consulted only when the call
+/// already carries a Source label, so a same-named method on another receiver
+/// is never treated as a read.
+pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
+    ("read_to_end", &[0]),
+    ("read_to_string", &[0]),
+    ("read_exact", &[0]),
+    ("read", &[0]),
+];
+
 pub static GATED_SINKS: &[SinkGate] = &[
     // actix-web `HttpResponse::Found().header("Location", url)` (and other
     // builder variants like `Ok().header(...)`, `MovedPermanently().header(...)`).
@@ -413,9 +662,55 @@ pub static GATED_SINKS: &[SinkGate] = &[
     file_io_path_gate("fs::remove_dir"),
     file_io_path_gate("File::open"),
     file_io_path_gate("File::create"),
+    #[cfg(not(feature = "dynamic"))]
+    file_io_path_gate("OpenOptions.open"),
     file_io_path_gate_two("fs::rename"),
     file_io_path_gate_two("fs::copy"),
+    // ── Outbound socket destinations ─────────────────────────────────────
+    //
+    // `TcpStream::connect(addr)` (std, tokio, async-std) and std
+    // `TcpStream::connect_timeout(&addr, dur)` open a connection to their
+    // first argument; the flat SSRF rule above carries the label and these
+    // gates confine it to that argument.  A UDP socket's `connect(addr)` / `send_to(buf, addr)`
+    // need the receiver's type and are selected by
+    // `cfg::rust_response_sinks`.  Resolving a name (`to_socket_addrs`,
+    // `lookup_host`) and binding a listener send nothing and are not sinks.
+    SinkGate::payload_positions("TcpStream::connect", DataLabel::Sink(Cap::SSRF), true, &[0]),
+    SinkGate::payload_positions(
+        "TcpStream::connect_timeout",
+        DataLabel::Sink(Cap::SSRF),
+        true,
+        &[0],
+    ),
+    // ── SQL text argument confinement ────────────────────────────────────
+    //
+    // `sqlx::query(sql).bind(v).fetch_all(pool)` is a builder chain: the SQL
+    // text is the constructor's arg 0 and every `.bind(v)` value is a bound
+    // parameter, which the database never parses as SQL.  The flat
+    // `Sink(SQL_QUERY)` label records no payload position, so a tainted
+    // `.bind(v)` value (or the pool) was treated as injected SQL.  These gates
+    // carry the same capability and confine the sink to arg 0.
+    sql_text_gate("sqlx::query"),
+    sql_text_gate("sqlx::query_as"),
+    sql_text_gate("sqlx::query_scalar"),
+    sql_text_gate("diesel::sql_query"),
+    // Typed driver connections (`rusqlite`, `postgres`, JDBC-like handles):
+    // `conn.execute(sql, params![v])`.  The second argument is the
+    // bound-parameter set, never SQL text.
+    sql_text_gate("DatabaseConnection.execute"),
+    sql_text_gate("DatabaseConnection.query"),
+    sql_text_gate("DatabaseConnection.query_row"),
+    sql_text_gate("DatabaseConnection.prepare"),
 ];
+
+/// A `Sink(SQL_QUERY)` gate that confines the sink scan to the SQL text, which
+/// is arg 0 of the query constructor.  See the `GATED_SINKS` doc block.
+const fn sql_text_gate(matcher: &'static str) -> SinkGate {
+    SinkGate {
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        ..file_io_path_gate(matcher)
+    }
+}
 
 /// A `Sink(FILE_IO)` gate that confines the sink scan to the single
 /// path-argument position (arg 0).  See the `GATED_SINKS` doc block for the
@@ -467,7 +762,9 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "source_file"          => Kind::SourceFile,
     "block"                => Kind::Block,
     "else_clause"          => Kind::Block,
-    "match_expression"     => Kind::Block,
+    // `match` lowers through `build_switch`: one dispatch header per arm,
+    // arms mutually exclusive, the last arm the exhaustive fallback.
+    "match_expression"     => Kind::Switch,
     "match_block"          => Kind::Block,
     "match_arm"            => Kind::Block,
     "unsafe_block"         => Kind::Block,
@@ -491,6 +788,8 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "let_declaration"        => Kind::CallWrapper,
     "expression_statement"   => Kind::CallWrapper,
     "assignment_expression"  => Kind::Assignment,
+    // `x += y`: read-modify-write, see `cfg::rmw_assignment`.
+    "compound_assignment_expr" => Kind::Assignment,
     // `x.await` postfix.  Documented per-language so the contract does
     // not depend on the raw-string fallback in `cfg::push_node`; SSA
     // lowering emits `Assign(operand)` for these nodes.
@@ -558,7 +857,10 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
                 "web::Json".into(),
                 "web::Form".into(),
                 "web::Bytes".into(),
-                "HttpRequest".into(),
+                // An `HttpRequest` formal is not request data as a whole: it
+                // also carries `app_data` and `extensions`.  It is typed as a
+                // request receiver instead, so only its accessors are
+                // sources (`Request.*` in `RULES`).
                 "HttpRequest.headers".into(),
                 "HttpRequest.cookie".into(),
                 "HttpRequest.match_info".into(),
@@ -567,13 +869,15 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
             label: DataLabel::Source(Cap::all()),
             case_sensitive: true,
         });
+        // `.json(value)` is not here: it serialises the value with
+        // `Content-Type: application/json`, which a browser does not render
+        // as HTML, and the bare name also matched a client's
+        // `response.json()` read.
         rules.push(RuntimeLabelRule {
             matchers: vec![
                 "HttpResponse.body".into(),
-                "HttpResponse.json".into(),
                 "HttpResponse.content_type".into(),
                 "body".into(),
-                "json".into(),
             ],
             label: DataLabel::Sink(Cap::HTML_ESCAPE),
             case_sensitive: true,
@@ -700,12 +1004,43 @@ mod tests {
     use crate::labels::{Cap, DataLabel, Kind, classify_all};
 
     #[test]
+    fn unwrapped_read_keeps_its_output_argument() {
+        use crate::labels::output_param_source_positions;
+        let pos = |callee: &str| output_param_source_positions("rust", callee);
+        assert_eq!(pos("file.read_to_end"), Some(&[0][..]));
+        assert_eq!(pos("file.read_to_end(&mut data).unwrap"), Some(&[0][..]));
+        assert_eq!(
+            pos("f.read_to_string(&mut self.text).expect"),
+            Some(&[0][..])
+        );
+        assert_eq!(pos("file.metadata().unwrap"), None);
+        assert_eq!(pos("lock.unwrap"), None);
+    }
+
+    #[test]
     fn mod_item_is_walkable_block_not_trivia() {
         // Inline `mod foo { ... }` must be a Block so the CFG builder recurses
         // into the module body; the old Trivia mapping dropped every function,
         // source, and sink inside inline modules.
         assert_eq!(KINDS.get("mod_item"), Some(&Kind::Block));
         assert_ne!(KINDS.get("mod_item"), Some(&Kind::Trivia));
+    }
+
+    #[test]
+    fn typed_text_config_parsers_are_not_deserialize_sinks() {
+        let sinks_deser = |callee: &str| {
+            classify_all("rust", callee, None)
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::DESERIALIZE)))
+        };
+        assert!(!sinks_deser("toml::from_str"));
+        assert!(!sinks_deser("toml::from_str::<Opt>"));
+        assert!(sinks_deser("toml::from_str::<Box<dyn Plugin>>"));
+        assert!(sinks_deser("ron::from_str::<Box<dyn Plugin>>"));
+        assert!(!sinks_deser("ron::from_str"));
+        assert!(!sinks_deser("serde_json::from_str"));
+        assert!(sinks_deser("serde_yaml::from_str"));
+        assert!(sinks_deser("bincode::deserialize"));
     }
 
     /// RUSTSEC-2022-0072 (hyper-staticfile): the patched fix routes the
@@ -778,6 +1113,47 @@ mod tests {
         assert_eq!(payload_of("std::fs::read"), vec![0]);
         assert_eq!(payload_of("tokio::fs::read"), vec![0]);
         assert_eq!(payload_of("tokio::fs::File::open"), vec![0]);
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    #[test]
+    fn open_options_builder_chain_is_file_io_sink() {
+        use super::builder_chain_text;
+        assert_eq!(
+            builder_chain_text("OpenOptions::new().create(true).append(true).open").as_deref(),
+            Some("OpenOptions.open")
+        );
+        assert_eq!(
+            builder_chain_text("fs::OpenOptions::new().write(true).open").as_deref(),
+            Some("OpenOptions.open")
+        );
+        assert_eq!(
+            builder_chain_text("tokio::fs::OpenOptions::new().open").as_deref(),
+            Some("OpenOptions.open")
+        );
+        // A call that is not a setter breaks the chain: the terminal
+        // receiver is no longer the builder.
+        assert_eq!(
+            builder_chain_text("OpenOptions::new().write(true).open(p).unwrap"),
+            None
+        );
+        // Other constructors are not builders.
+        assert_eq!(builder_chain_text("Client::new().get"), None);
+        assert_eq!(builder_chain_text("std::env::var"), None);
+
+        let sinks_file_io = |callee: &str| {
+            classify_all("rust", callee, None)
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::FILE_IO)))
+        };
+        assert!(sinks_file_io(
+            "OpenOptions::new().create(true).append(true).open"
+        ));
+        assert!(!sinks_file_io("OpenOptions::new"));
+        assert_eq!(
+            payload_of("fs::OpenOptions::new().create(true).open"),
+            vec![0]
+        );
     }
 
     #[test]

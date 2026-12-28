@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 const RULE_PREFIX: &str = "taint-header-injection";
 
 fn fixture_dir(lang: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("header_injection")
@@ -175,6 +175,16 @@ fn typescript_subscript_set_with_strip_crlf_sanitized() {
 }
 
 #[test]
+fn javascript_header_read_is_not_a_header_write() {
+    assert_clean("javascript", "safe_headers_read.js");
+}
+
+#[test]
+fn typescript_header_read_is_not_a_header_write() {
+    assert_clean("typescript", "safe_headers_read.ts");
+}
+
+#[test]
 fn python_subscript_set_with_tainted_value_fires() {
     assert_unsafe("python", "unsafe_subscript_set.py");
 }
@@ -195,6 +205,25 @@ fn go_strip_crlf_sanitizes() {
 }
 
 #[test]
+fn go_response_header_add_and_inline_reflection_fire() {
+    assert_unsafe("go", "unsafe_add_header.go");
+}
+
+/// `r.Header.Set` / `out.Header.Set` write the `Header` field of an
+/// `*http.Request`, not the response; a tainted header name with a constant
+/// value is not a payload.
+#[test]
+fn go_request_side_header_and_tainted_name_are_clean() {
+    assert_clean("go", "safe_request_side_header.go");
+}
+
+/// `strconv.Itoa(len(q))` and friends emit digits only.
+#[test]
+fn go_numeric_header_values_are_clean() {
+    assert_clean("go", "safe_numeric_header.go");
+}
+
+#[test]
 fn rust_set_header_with_tainted_value_fires() {
     assert_unsafe("rust", "unsafe_set_header.rs");
 }
@@ -212,7 +241,7 @@ fn rust_strip_crlf_sanitizes() {
 /// per cap.  The fixture lives under `open_redirect/php/`.
 #[test]
 fn php_header_location_cofires_header_injection_and_open_redirect() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let dir = PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("open_redirect")

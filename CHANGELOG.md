@@ -2,6 +2,215 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
+## [Unreleased]
+
+Changes on `master` since [v0.9.0](https://github.com/getnyx/nyx/releases/tag/v0.9.0). [Full diff](https://github.com/getnyx/nyx/compare/v0.9.0...master)
+
+### Configuration and defaults
+
+- All builds now use the same [environment policy](docs/cli.md#environment-sources). Ordinary, named environment settings default to operator input. Request headers, CGI variables and pull request metadata still count as external input. The policy can be changed at runtime with `env_sources` or `--env-sources`. [#234](https://github.com/getnyx/nyx/pull/234) · [#254](https://github.com/getnyx/nyx/pull/254)
+- `nyx scan --trust-project-config` loads [project settings](docs/configuration.md#project-configuration) from a trusted `nyx.toml`. Teams can share profiles, set limits, adjust severity by rule and path, and record expiring exceptions. Use `nyx config check` to validate settings and `nyx scan --explain-config` to see the resolved values. [#378](https://github.com/getnyx/nyx/pull/378)
+- Project files support inheritance and explicit selection with `--config`. Reporting policy changes apply to cached results. Changes to analysis budgets or function models invalidate the relevant cached analysis. [#378](https://github.com/getnyx/nyx/pull/378)
+- Omitted scan flags now preserve configured mode and report limits. Editing local settings keeps unrelated sections and comments in `nyx.local`. [#378](https://github.com/getnyx/nyx/pull/378)
+- Use caller arguments to narrow the possible return values of simple selectors in all ten languages. This experimental analysis is enabled by default. Use `--no-adaptive-summaries` to disable it. [#375](https://github.com/getnyx/nyx/pull/375)
+
+### Reports and review
+
+- Missing ownership checks now appear at Medium severity. Nyx filters out permission lookups and queries already scoped to the signed-in user. High severity now requires a dynamic or response-changing header, or a property write that can reach a shared prototype. The scanner also recognizes more non-production code, including migrations, seed data, upgrade steps, release scripts, command-line tools, examples and browser tests. Across 14 applications the High count fell from 3,251 to 507. [#341](https://github.com/getnyx/nyx/pull/341)
+- Flow descriptions name the original parameter when it passes through a project helper. Nyx also recognizes helpers that return a value sanitized for the reported operation. The debug panels display all 24 capability names. [#343](https://github.com/getnyx/nyx/pull/343)
+- Static reports use the physical file for package findings. JavaScript locations point to the expression under review, including in callbacks. [#317](https://github.com/getnyx/nyx/pull/317) · [#320](https://github.com/getnyx/nyx/pull/320) · [#324](https://github.com/getnyx/nyx/pull/324)
+- The new `--model-gaps` report ranks missing function models by distinct callers and files. Custom models can describe which arguments affect a return value in any supported language. Only uncovered calls contribute to the report. [#377](https://github.com/getnyx/nyx/pull/377)
+
+### C and C++
+
+- Added the high-severity `cfg-buffer-overflow` rule for bounded writes and counted loops that exceed a known buffer capacity. The same analysis suppresses a `strcpy` finding when the source fits the destination on every path. [#229](https://github.com/getnyx/nyx/pull/229)
+- Detect use after free or delete when a dangling pointer is dereferenced, passed to a call that may use it, or returned. Double-free and use-after-close checks now cover functions wholly enclosed by active preprocessor guards. [#211](https://github.com/getnyx/nyx/pull/211) · [#215](https://github.com/getnyx/nyx/pull/215)
+- Follow writes into arrays initialized with string literals and clear stale taint after a complete overwrite with clean text. Both languages now share models for wide-character and bounds-checked input, copying, and formatting APIs. [#208](https://github.com/getnyx/nyx/pull/208) · [#222](https://github.com/getnyx/nyx/pull/222)
+- Track pointer lifetimes across function calls and local pointer and array assignments across branches. C++ analysis also follows local references, output parameters and values stored in standard containers. [#246](https://github.com/getnyx/nyx/pull/246) · [#366](https://github.com/getnyx/nyx/pull/366) · [#373](https://github.com/getnyx/nyx/pull/373) · [#391](https://github.com/getnyx/nyx/pull/391)
+- Check writes before and after array bounds, including writes through pointers. Track changing string lengths and the available space in wide string destinations. [#247](https://github.com/getnyx/nyx/pull/247) · [#267](https://github.com/getnyx/nyx/pull/267) · [#282](https://github.com/getnyx/nyx/pull/282) · [#293](https://github.com/getnyx/nyx/pull/293) · [#371](https://github.com/getnyx/nyx/pull/371)
+- Extend format checks across the `printf` family and variadic functions. Resolve calls through fixed parameters and unambiguous local function pointers, and recognize constant local format strings. [#241](https://github.com/getnyx/nyx/pull/241) · [#259](https://github.com/getnyx/nyx/pull/259) · [#268](https://github.com/getnyx/nyx/pull/268) · [#313](https://github.com/getnyx/nyx/pull/313) · [#361](https://github.com/getnyx/nyx/pull/361)
+- Keep copy bounds across constant branches and account for object macros and file-scope constants when evaluating expressions and branches. [#308](https://github.com/getnyx/nyx/pull/308) · [#325](https://github.com/getnyx/nyx/pull/325) · [#349](https://github.com/getnyx/nyx/pull/349)
+
+### Go
+
+- Added four JWT verification checks for jwt-go and jwx, a weak-cipher rule for legacy constructors, and detection of request data decoded into dynamically typed destinations. Hardcoded credential detection now covers constants, assignments, struct fields, map entries, returns, and comparisons. [#220](https://github.com/getnyx/nyx/pull/220) · [#221](https://github.com/getnyx/nyx/pull/221) · [#223](https://github.com/getnyx/nyx/pull/223) · [#224](https://github.com/getnyx/nyx/pull/224)
+- Report cookies sent without `Secure` and session or authentication cookies sent without `HttpOnly`. The checks cover `net/http`, Gin, Echo, Gorilla and Gin session options, and `Set-Cookie` headers. [#235](https://github.com/getnyx/nyx/pull/235)
+- Recognize credentials in connection strings and embedded RSA keys. Add checks for security-sensitive random values, ordinary credential comparisons, fixed initialization vectors and weak TLS settings. Triple DES reports at Low severity in Go. [#242](https://github.com/getnyx/nyx/pull/242) · [#252](https://github.com/getnyx/nyx/pull/252) · [#257](https://github.com/getnyx/nyx/pull/257) · [#262](https://github.com/getnyx/nyx/pull/262) · [#305](https://github.com/getnyx/nyx/pull/305) · [#358](https://github.com/getnyx/nyx/pull/358) · [#359](https://github.com/getnyx/nyx/pull/359)
+- Report client-controlled roles and session keys, unverified claims and request data saved to web sessions. [#237](https://github.com/getnyx/nyx/pull/237) · [#240](https://github.com/getnyx/nyx/pull/240) · [#255](https://github.com/getnyx/nyx/pull/255) · [#258](https://github.com/getnyx/nyx/pull/258)
+- Distinguish HTTP response bodies from requests. Refine reporting for serialized cookies, redirect headers, fixed hosts, authenticated values and WebSocket destinations. [#236](https://github.com/getnyx/nyx/pull/236) · [#266](https://github.com/getnyx/nyx/pull/266) · [#306](https://github.com/getnyx/nyx/pull/306) · [#332](https://github.com/getnyx/nyx/pull/332) · [#360](https://github.com/getnyx/nyx/pull/360) · [#370](https://github.com/getnyx/nyx/pull/370)
+- Cover template loading, template output in HTML responses, request text in logs and raw form data appended to files. Respect explicit non-HTML content types. [#238](https://github.com/getnyx/nyx/pull/238) · [#283](https://github.com/getnyx/nyx/pull/283) · [#315](https://github.com/getnyx/nyx/pull/315) · [#346](https://github.com/getnyx/nyx/pull/346) · [#352](https://github.com/getnyx/nyx/pull/352)
+- Expanded path checks to directory, move, link, and permission operations. LDAP analysis now checks distinguished names as well as search filters and recognizes the escaping function for each context. Grouped parameters retain their individual positions across calls, and sink checks use the relevant network address, file path, or header operand. Package aliases resolve to the imported APIs. [#212](https://github.com/getnyx/nyx/pull/212) · [#227](https://github.com/getnyx/nyx/pull/227) · [#233](https://github.com/getnyx/nyx/pull/233)
+- Added coverage for low-level process launches and `execabs`. Command checks account for whether a fixed executable can interpret its arguments as commands. Command and SQL rules suppress payloads proven to be literal, and chained database calls distinguish SQL text from bound values and scan destinations. [#206](https://github.com/getnyx/nyx/pull/206) · [#214](https://github.com/getnyx/nyx/pull/214) · [#219](https://github.com/getnyx/nyx/pull/219)
+- Authorization analysis classifies `Exec` and `Query` calls by SQL verb and recognizes caller-scoped bindings and terminating authorization guards. Zero-argument `Group()` calls no longer abort scans during route extraction. [#207](https://github.com/getnyx/nyx/pull/207) · [#225](https://github.com/getnyx/nyx/pull/225)
+- Recognize MongoDB filters and resolve SQL calls through declared or imported database handles, including SQLx. Resolve vendored methods in the correct module. [#253](https://github.com/getnyx/nyx/pull/253) · [#271](https://github.com/getnyx/nyx/pull/271) · [#292](https://github.com/getnyx/nyx/pull/292) · [#307](https://github.com/getnyx/nyx/pull/307)
+- Track JSON decoding into anonymous structs and through helpers. Preserve individual tuple results and record fields across methods, forwarded calls and alternate returns. [#275](https://github.com/getnyx/nyx/pull/275) · [#280](https://github.com/getnyx/nyx/pull/280) · [#286](https://github.com/getnyx/nyx/pull/286) · [#291](https://github.com/getnyx/nyx/pull/291) · [#298](https://github.com/getnyx/nyx/pull/298) · [#299](https://github.com/getnyx/nyx/pull/299)
+- Recognize terminating helpers, constant conditions, fixed local map entries, literal field values and file extensions. [#248](https://github.com/getnyx/nyx/pull/248) · [#347](https://github.com/getnyx/nyx/pull/347) · [#363](https://github.com/getnyx/nyx/pull/363) · [#372](https://github.com/getnyx/nyx/pull/372)
+
+### Java
+
+- Trace HTML through servlet writers’ `format` and `printf` calls. Check a servlet cookie’s last known `Secure` setting when the response emits it. Follow paths into `File.exists()`, flag security-sensitive `Math.random()` uses, and resolve cipher and digest algorithms from classpath properties. Resource edits invalidate indexed analysis that depends on them. [#184](https://github.com/getnyx/nyx/pull/184) · [#185](https://github.com/getnyx/nyx/pull/185) · [#191](https://github.com/getnyx/nyx/pull/191) · [#203](https://github.com/getnyx/nyx/pull/203)
+- Track JDBC statement batches, prove fixed SQL text through resolved helpers and initializers, and distinguish JAXP XPath expressions from their evaluation context. Follow literal map keys, fixed `ArrayList` slots after removal, fixed `charAt` switch selectors through fallthrough, and short-circuit loop exits. [#185](https://github.com/getnyx/nyx/pull/185) · [#192](https://github.com/getnyx/nyx/pull/192) · [#194](https://github.com/getnyx/nyx/pull/194) · [#197](https://github.com/getnyx/nyx/pull/197) · [#199](https://github.com/getnyx/nyx/pull/199) · [#200](https://github.com/getnyx/nyx/pull/200)
+- Classify Triple DES findings as Low severity, consistent with Go. [#257](https://github.com/getnyx/nyx/pull/257)
+
+### JavaScript and TypeScript
+
+- Refine HTML response analysis for Express, NestJS, Fastify, and Hono. Follow values through split/join operations and module-local record fields shared across handlers, and apply HTML escaping to the operand it covers. Added a rule for enabled Next.js production source maps. [#201](https://github.com/getnyx/nyx/pull/201)
+- Track outbound URLs separately from callback sinks. Check exact hostname allowlists against the actual HTTP, Axios, or socket destination, account for body parsers installed on the route, distinguish SQLite query text from bindings, and trace request data into NestJS file paths and HTML `StreamableFile` responses. [#188](https://github.com/getnyx/nyx/pull/188) · [#202](https://github.com/getnyx/nyx/pull/202)
+- Follow session fields through registered Express middleware, method checks, early returns and fallback values. [#263](https://github.com/getnyx/nyx/pull/263) · [#273](https://github.com/getnyx/nyx/pull/273) · [#277](https://github.com/getnyx/nyx/pull/277) · [#284](https://github.com/getnyx/nyx/pull/284)
+- Keep individual properties distinct in factory returns, spreads, subsequent writes and destination options. Literal property names no longer count as values. [#285](https://github.com/getnyx/nyx/pull/285) · [#288](https://github.com/getnyx/nyx/pull/288) · [#295](https://github.com/getnyx/nyx/pull/295) · [#296](https://github.com/getnyx/nyx/pull/296) · [#297](https://github.com/getnyx/nyx/pull/297)
+- Track writes through request-selected properties in both builds, text set by React effects and callbacks on locally resolved Node.js event emitters. [#328](https://github.com/getnyx/nyx/pull/328) · [#333](https://github.com/getnyx/nyx/pull/333) · [#362](https://github.com/getnyx/nyx/pull/362) · [#384](https://github.com/getnyx/nyx/pull/384)
+- Cover NestJS redirects, string responses and fallbacks, injected repositories and registered providers, h3 query fields and imported doT template compilers. Callback findings stay with the call that consumes the value. [#301](https://github.com/getnyx/nyx/pull/301) · [#310](https://github.com/getnyx/nyx/pull/310) · [#312](https://github.com/getnyx/nyx/pull/312) · [#323](https://github.com/getnyx/nyx/pull/323) · [#329](https://github.com/getnyx/nyx/pull/329) · [#330](https://github.com/getnyx/nyx/pull/330)
+
+### PHP
+
+- Preserve string operands when concatenating the result of a choice between fixed values. [#316](https://github.com/getnyx/nyx/pull/316)
+
+### Python
+
+- Trace Flask form and query keys through iteration, follow imported request methods and typed wrappers, and check the HTML body of Flask response tuples. Detect Django XSS through response writes and returned closures. Added checks for insecure cookie settings, weak random values used for security, and weak algorithms selected through `hashlib.new()`. [#188](https://github.com/getnyx/nyx/pull/188) · [#190](https://github.com/getnyx/nyx/pull/190) · [#198](https://github.com/getnyx/nyx/pull/198) · [#204](https://github.com/getnyx/nyx/pull/204)
+- Follow `pathlib` joins, resolve LDAP receivers returned by factories, and track `ConfigParser` values by instance, section, and option. Check the XPath expression separately from bound values and recognize guards on quoted interpolations. Suppress findings for provably constant `eval` and `exec` arguments and for redirects that require both HTTPS and an exact allowlisted authority. [#189](https://github.com/getnyx/nyx/pull/189) · [#193](https://github.com/getnyx/nyx/pull/193) · [#195](https://github.com/getnyx/nyx/pull/195) · [#196](https://github.com/getnyx/nyx/pull/196)
+- Flask verification now handles query strings, form fields and combined request values using a method the route accepts. Analysis recognizes named handler arguments and Marshmallow schemas and follows helper calls inside branch conditions. [#318](https://github.com/getnyx/nyx/pull/318) · [#321](https://github.com/getnyx/nyx/pull/321) · [#343](https://github.com/getnyx/nyx/pull/343) · [#350](https://github.com/getnyx/nyx/pull/350)
+- Track header names, in-memory buffers, argument lists built in place and data saved to server-side sessions. Refine XML parser reporting and omit code, command and deserialization warnings for proven constant values. [#351](https://github.com/getnyx/nyx/pull/351) · [#364](https://github.com/getnyx/nyx/pull/364) · [#367](https://github.com/getnyx/nyx/pull/367) · [#368](https://github.com/getnyx/nyx/pull/368)
+
+### Rust
+
+- Recognize typed server requests, accessors, and extractors in both default and static-only builds, including Axum, Actix, Hyper, Rocket, and Tonic. Application state and similarly named client types stay outside the request-source model. [#231](https://github.com/getnyx/nyx/pull/231)
+- Follow values assigned from `if` and `match` arms, recognize local helpers that always return a literal, and track individual literal keys and indexes in proven local maps and vectors. Sink checks distinguish real receiver and argument values from path qualifiers and method names. [#205](https://github.com/getnyx/nyx/pull/205) · [#209](https://github.com/getnyx/nyx/pull/209) · [#213](https://github.com/getnyx/nyx/pull/213) · [#217](https://github.com/getnyx/nyx/pull/217) · [#232](https://github.com/getnyx/nyx/pull/232)
+- Recognize path-containment idioms such as extracting a filename or checking a canonical path against a root. Character allowlists clear only the risks excluded by the characters they admit. [#226](https://github.com/getnyx/nyx/pull/226) · [#228](https://github.com/getnyx/nyx/pull/228)
+- Improve handler and request recognition, including getters inside formatting arguments. Credential, authorization and memory checks now run in the default build as well as the static-only build. [#256](https://github.com/getnyx/nyx/pull/256) · [#334](https://github.com/getnyx/nyx/pull/334) · [#369](https://github.com/getnyx/nyx/pull/369) · [#388](https://github.com/getnyx/nyx/pull/388)
+- Track individual values through literal match arms, local string changes, fixed map entries and `if let` bindings. Refine constant helper results and command arguments, including optional arguments. [#230](https://github.com/getnyx/nyx/pull/230) · [#239](https://github.com/getnyx/nyx/pull/239) · [#249](https://github.com/getnyx/nyx/pull/249) · [#270](https://github.com/getnyx/nyx/pull/270) · [#303](https://github.com/getnyx/nyx/pull/303) · [#309](https://github.com/getnyx/nyx/pull/309) · [#314](https://github.com/getnyx/nyx/pull/314) · [#331](https://github.com/getnyx/nyx/pull/331)
+- Improve ownership checks for session identities and local SQLx helpers. Cover request-derived roles and privileges, unreachable denial branches, ignored checks and unverified JWT claims. [#244](https://github.com/getnyx/nyx/pull/244) · [#269](https://github.com/getnyx/nyx/pull/269) · [#276](https://github.com/getnyx/nyx/pull/276) · [#327](https://github.com/getnyx/nyx/pull/327) · [#345](https://github.com/getnyx/nyx/pull/345) · [#356](https://github.com/getnyx/nyx/pull/356)
+- Extend credential comparison checks to strings, session cookies and request secrets. Improve reporting for cookie settings, cryptography, HTTP clients, LDAP and XPath. The [December 14 nightly](https://benchmark.getnyx.io/runs/20261214-223507-nightly-benchproctor-rust-160fb9f3) scored 0.6011 F1 on BenchProctor Rust. [#322](https://github.com/getnyx/nyx/pull/322) · [#335](https://github.com/getnyx/nyx/pull/335) · [#354](https://github.com/getnyx/nyx/pull/354) · [#390](https://github.com/getnyx/nyx/pull/390)
+- Track returned HTML, local template renderers and substitutions in their markup context. Recognize bounded character escapes, refresh navigation, redirect builders, origin checks and socket destinations. [#250](https://github.com/getnyx/nyx/pull/250) · [#264](https://github.com/getnyx/nyx/pull/264) · [#265](https://github.com/getnyx/nyx/pull/265) · [#272](https://github.com/getnyx/nyx/pull/272) · [#344](https://github.com/getnyx/nyx/pull/344) · [#355](https://github.com/getnyx/nyx/pull/355) · [#365](https://github.com/getnyx/nyx/pull/365) · [#388](https://github.com/getnyx/nyx/pull/388)
+- Cover constructed SQL text, filesystem inspection and creation, and checks on slice indexes. [#261](https://github.com/getnyx/nyx/pull/261) · [#281](https://github.com/getnyx/nyx/pull/281) · [#290](https://github.com/getnyx/nyx/pull/290)
+- Expand memory diagnostics for uninitialized values, `transmute_copy`, numeric addresses and borrows after the owner is dropped. Check raw slice, copy and vector lengths against local storage. [#279](https://github.com/getnyx/nyx/pull/279) · [#294](https://github.com/getnyx/nyx/pull/294) · [#300](https://github.com/getnyx/nyx/pull/300) · [#304](https://github.com/getnyx/nyx/pull/304) · [#311](https://github.com/getnyx/nyx/pull/311) · [#319](https://github.com/getnyx/nyx/pull/319) · [#326](https://github.com/getnyx/nyx/pull/326) · [#348](https://github.com/getnyx/nyx/pull/348)
+
+### Shared analysis and performance
+
+- Track which value was assigned alongside a Boolean flag when the flag is tested right after a branch. Recognize equivalent conditional expressions and explicit returns in selector helpers. [#376](https://github.com/getnyx/nyx/pull/376)
+- Reuse indexed results after unrelated constructor or overload edits. Compute simple multi-parameter returns in one pass and reduce repeated work in constant propagation, summary extraction and dead code elimination. [#377](https://github.com/getnyx/nyx/pull/377) · [#379](https://github.com/getnyx/nyx/pull/379)
+- Preserve taint through Node and Python path joins and recognize their filename sanitizers. Keep a helper’s own source in cross-file return summaries even when the return also depends on a parameter or capture. Header reads no longer inherit a header-write sink. [#210](https://github.com/getnyx/nyx/pull/210) · [#216](https://github.com/getnyx/nyx/pull/216)
+- Shell character filters now need to cover the full set of metacharacters to count as complete. [#353](https://github.com/getnyx/nyx/pull/353)
+- Unindexed scans skip diagnostics that pass one would discard. Set `NYX_REUSE_PASS2_PREPARATION=1` to reuse a bounded set of parsed files and local control-flow graphs in pass two. JavaScript and TypeScript files now qualify after Nyx rechecks their imports and project settings. Control-flow construction also uses less stack on deeply nested code. [#184](https://github.com/getnyx/nyx/pull/184) · [#185](https://github.com/getnyx/nyx/pull/185) · [#218](https://github.com/getnyx/nyx/pull/218) [#381](https://github.com/getnyx/nyx/pull/381)
+- Split scanner, SQLite persistence, framework adapters, and browser UI code into smaller modules. Shared SQLite writes roll back if a later write fails, and the Type Facts view recognizes Java file receivers. [#185](https://github.com/getnyx/nyx/pull/185) · [#187](https://github.com/getnyx/nyx/pull/187)
+
+### Documentation, builds and tests
+
+- Installation docs now lead with release binaries and `cargo binstall nyx-scanner`. The GitHub Code Scanning example uses the Nyx action and uploads its SARIF output. [#183](https://github.com/getnyx/nyx/pull/183)
+- Performance comparisons keep each revision’s own parser adapter when available. [#187](https://github.com/getnyx/nyx/pull/187)
+- Moved project links to [getnyx.io](https://getnyx.io) and [getnyx/nyx](https://github.com/getnyx/nyx), updated author and copyright information, and repaired internal Rustdoc links. [80982aa9](https://github.com/getnyx/nyx/commit/80982aa9ea56f80c7abee6ad232f58727c140a00) [#342](https://github.com/getnyx/nyx/pull/342) · [#374](https://github.com/getnyx/nyx/pull/374)
+- Frontend CI uses Node 24 and jsdom 31.0.1. Image digest updates use a GitHub App. The Java test harness pins the Maven dependency plugin and caches dependencies. Python Pub/Sub tests run in isolation. [#159](https://github.com/getnyx/nyx/pull/159) · [#163](https://github.com/getnyx/nyx/pull/163) · [#380](https://github.com/getnyx/nyx/pull/380) · [#386](https://github.com/getnyx/nyx/pull/386) · [#387](https://github.com/getnyx/nyx/pull/387)
+- Stabilize scan history and pointer snapshot tests, update fixtures for the new environment policy and refresh the `serde_json` lockfile entry. [#274](https://github.com/getnyx/nyx/pull/274) · [#287](https://github.com/getnyx/nyx/pull/287) · [#289](https://github.com/getnyx/nyx/pull/289) · [#302](https://github.com/getnyx/nyx/pull/302) · [#340](https://github.com/getnyx/nyx/pull/340)
+
+## [0.9.0] - 2026-12-01
+
+Nyx now checks independent files in parallel. A full scan of Keycloak went from 11 minutes to about 30 seconds, Ghost from 304 seconds to about 19, and Strapi from 140 seconds to about 14. Gogs and Roundcube finished within the scan timeout. [Full-scan measurements](https://github.com/getnyx/nyx/pull/124) · [Follow-up measurements](https://github.com/getnyx/nyx/pull/127)
+
+Indexed scans also reuse work between runs. On Strapi, a rescan with no edits took 1.6 seconds, down from 12.1 seconds. After a one-file edit it took 1.8 to 2.1 seconds. [Indexed rescan measurements](https://github.com/getnyx/nyx/pull/131)
+
+Across 23 repositories, the accuracy changes reduced reported Security findings from 4,220 to 2,714 (35.7%). Nyx recognizes more parameterized SQL calls and follows request data through FastAPI models and NestJS decorators. [Accuracy comparison](https://github.com/getnyx/nyx/pull/127)
+
+### Static-only builds
+
+These changes apply to builds compiled without the `dynamic` Cargo feature. The published binaries use the default features. In those binaries, `--no-verify` skips runtime verification for a scan.
+
+- Generic Rust narrowing casts (`rs.memory.narrow_cast`) and Java reflective calls (`java.reflection.method_invoke`) now appear under Quality. Use `--all` to include them. On the 23 development repositories this moved 134 findings to Quality. All 21 previously detected development CVEs still had a non-Quality finding at the registered sites. [Category changes](https://github.com/getnyx/nyx/pull/136)
+- Injection checks distinguish environment values set by the operator and the project’s own build settings from external input. Request data, standard input, and modeled command-line inputs such as Python’s `sys.argv` can still reach a finding.
+- A `cfg-unguarded-sink` finding based only on a formal parameter moves to Quality when its callers supply no evidence of external input. PHP `filter_var` clears only the risks covered by the selected filter.
+- Weak hashes used only for ETags or memoization keys, and weak random numbers used only for timer jitter, no longer trigger security findings.
+- Method resolution follows more production calls. Test files add no new dispatch edges. Nyx follows Go archive and SSH request data, more Rust receiver methods, C resource aliases, and Java exception cleanup paths.
+- Symbolic analysis still reports whether a path is feasible. Findings in this build omit concrete input examples.
+- Static-only builds now keep their indexes and target registry in the `nyx-static` data directory (index schema 8). If you specify a database path, use a separate one for each build.
+
+### Behaviour changes
+
+- **Building Nyx from source requires Rust 1.89** (previously 1.88).
+- **JSON responses are not XSS sinks.** Express `res.json(..)` and a Koa `ctx.body` set to an object or array literal are sent as `application/json`, so they no longer report as HTML injection. A `res.json` in a handler that sets a `text/html` content type, `res.send`, and a string `ctx.body` still do.
+- **Test mocks no longer report on production code.** A mock request built in a test file (`req.query = {..}`) that reaches a sink in a production file is no longer reported; the production flow is reported from the production file's own sources. `--keep-nonprod-severity` (alias `--include-nonprod`) keeps these findings.
+- **Test and non-production paths are classified relative to the scan root.** A checkout under `/opt/build` or `~/test` is no longer downgraded as a whole, and `_test.go`, `_spec.rb`, RSpec and JS `spec/` trees and Cucumber step definitions now count as test code wherever they live.
+- **`.mjs`, `.cjs`, `.mts` and `.cts` files are scanned.**
+- **Inline `nyx:ignore` covers more files and entry points.** It now applies in `.jsx` and C++ headers, on Rust lines containing a lifetime, and in `nyx serve` and library scans.
+- **Findings come out in a stable order.** Output order, which duplicate flow survives and `max_results` truncation no longer depend on the run's call-graph batch order.
+- **Existing default indexes rebuild their cached summaries on upgrade.** The default build uses schema 7. Indexed scans also drop cached summaries when analysis settings change. Adding a custom sink in `nyx.conf`, a framework to a manifest, or switching mode no longer leaves unchanged files on stale summaries.
+- **Finding chains now have distinct IDs for distinct sinks.** If two chains share the same findings but end at different sinks, both are reported. Saved chain IDs from 0.8.0 can change.
+- `nyx scan` leads with finding messages, shows paths relative to the scan root, and summarizes verification outcomes in the console.
+- **CLI output.** Scan summaries give counts for hidden findings, and baseline comparisons put file locations first. Surface reports identify their source and coverage, and rule listings include copyable IDs. Help, status, and error messages use clearer labels.
+
+### Performance
+
+- **Full scans.** Independent files are checked in parallel once their callees have been analyzed. Mutually recursive files are analyzed together.
+- **Indexed rescans.** Nyx builds the index during the first scan. On later scans it can reuse findings when a file and the cross-file information it used are unchanged. Appending a comment to a helper can leave all its callers reusable. If the helper’s behavior changes, Nyx rechecks the callers that depend on that change. Mutually recursive files share a cache entry. On Gitea, a rescan with no edits went from 9.7 seconds to 1.2 seconds. Scans after a one-file edit took 1.2 to 1.8 seconds.
+- **CPU time.** Nyx schedules larger files first, reuses cross-file lookups, and decodes cached function bodies only when a file needs them. Static scans also spend less time parsing syntax nodes and propagating constants.
+- **Index size.** In the measured repositories the extra cached data increased the index size by 10% to 45%. `NYX_INCREMENTAL_EXPLAIN=1` logs which cross-file lookups triggered a recheck. `NYX_INCREMENTAL_VERIFY=1` checks reused results against a fresh analysis.
+
+### Browser UI
+
+- The browser UI keeps findings tied to their original project and scan, opens cross-file trace steps at the recorded line, and preserves review notes when changing status.
+- Finding details lead with the recorded code or state transition. Notes can be saved without changing status, and returning to the queue restores the active filters. Scan history shows up to eight recent scans. Scan comparisons flag edited traces in Changed findings and link to the recorded steps.
+- Triage titles name the operation behind each finding. Explorer opens on code, groups analysis tools by file and function, and lists nested files in Hotspots before their folders are opened. Select an indexed function to see which inputs reach its return value.
+- Overview restores the grade banner with a visual score breakdown, aligned repository charts, and a compact table of open findings. The grade follows the evidence in the latest scan and stays stable as findings move through triage. Findings rows show the issue, repository-relative location, and verification result at desktop and mobile widths.
+- Browser-started full, CFG, and taint scans reuse the project index. Scan metrics show reused and reanalyzed groups, and Explorer loads the selected project's indexed symbols without running graph analysis in Code view.
+
+### Fewer false positives
+
+- **Taint sources.** Writing to `req.path` or `req.headers[k]` no longer makes them a source. Caught exceptions only reach output, header, template, format and shell sinks, not SQL, file, SSRF, redirect or prototype-pollution sinks. Java `getContextPath()` is not request input. Rails `*_path` helpers, `URL.searchParams` writes and the page's own `location.origin` no longer count as redirect sources.
+- **JS/TS closures.** Variables local to one handler no longer leak into sibling closures through the file's top-level scope. `this.field` writes are not globals. Reading `obj[key]` takes the taint of `obj`, not of `key`. Params with handler-like names are only seeded when the function has no known caller.
+- **Validation.** `startsWith(root) === false` and similar negated or sentinel checks are read the right way round. Allowlists checked with `==`, comma-ok, `slices.Contains` or a ternary now validate the value they test. Multiline and alternation regexes are not treated as anchored.
+- **Path containment.** A string prefix check only proves containment when the root ends in a separator, since `/srv/data` also admits `/srv/data-x`. `Path.startsWith`, `Path::starts_with` and `is_relative_to` compare components, so any root works. The check has to hold after `..` is normalised away.
+- **SSRF and redirects.** Origin locks have to hold on every path to the sink, and now follow URL builders and more fixed-host string shapes. A same-host check on a parsed URL clears both redirect and SSRF taint. Open redirect needs a protocol-relative rejection (`//evil.com`) before it is cleared. Host denylists and `IsHostnameInternal` / `safe_for_redirect` style helpers count as guards.
+- **Authorization ownership.** These now count as owned: ids read off a row the handler already loaded or just inserted, gitea `ctx.Repo`, session user ids, the signed-in user, Redmine `Model.visible` scopes, querysets scoped to the caller, and owner checks on a fetched or parent row.
+- **Authorization frameworks.** Rust `is_admin(..)?` gates, axum and actix-web layers, Spring security annotations (including role alternatives), Rails `only:` / `except:` filter lists, CanCanCan class macros, Django view decorators and DRF class views without a `urls.py`. Route-level authorization middleware is recognized in Express, Koa, Fastify, Gin and Echo. A React frontend in the same repository no longer hides Python or Go authorization checks. Django migrations, private helpers, Mirage mock servers and JS/TS test files no longer report.
+- **Resource leaks.** Null and error branches are pruned. A handle that is returned, stored, wrapped or added to a collection counts as handed off. Releases inside `if` conditions count. Python cursors are treated like JDBC statements. Same-file close wrappers, sub-object aliases, cast views and `pipe` hand-offs are followed. Use after close only reports the handle that was closed.
+- **`cfg-unguarded-sink`.** Ruby ActiveRecord chains are checked as a whole statement, so `reorder(nil)`, Arel, `select(1)` and table-name-only SQL stay quiet. So do project methods named `eval`, Go `db.Exec(ctx, sql, ..)`, constant collections in interpolation, constant `Sequelize.literal` calls, PHP numeric casts, Ruby `shellescape` and writes to a declared file stream.
+- **Control flow.** `finally` and `ensure` run on return paths. `match`, `select`, `case` and arrow `switch` are exclusive branches. `x += 1` and `x++` read `x` before writing it. Framework abort helpers end the request. `err == nil` is a success check in `cfg-error-fallthrough`.
+- **Pattern rules.** Java `execute(..)` concat needs a SQL-shaped call. `java.reflection.method_invoke` needs a `Method` receiver. Ruby `send` over a fixed set of literals, lossless Rust narrowing casts, and `res.sendFile` / `res.download` with a literal root stay quiet. File-write sinks check the path, not the content written. The CORS, `secure: false`, location, cookie and error patterns, and EJS partials, skip their safe forms.
+- **Per language.** JS/TS `child_process` sinks need the import. Go HTTP clients, response writers and request sources are typed from their declarations. Python labels follow `from` imports and DB-API `execute` is gated on the query argument. Bound SQLAlchemy statements and bound Rust SQL parameters are not injection. JS/TS query builders, tagged SQL and config-object queries are checked for where the values come from, and `orderBy` keys must be static.
+
+### New detections
+
+- **PHP.** `echo` / `print` / `<?=` of a direct superglobal (`echo $_GET['q']`) now reports, as do ternary `echo` operands. FILE_IO builtins (`unlink`, `rename`, `mkdir`, `readfile`, `file`, `scandir` and more), dbFacile SQL helpers with the parameter array as the safe channel, and `$x = !call(..)` are modelled.
+- **C/C++.** Pointer-returning function declarators (`char *f(char *x)`) keep their parameters, a call assigned inside a condition (`if ((x = getenv(..)) == NULL)`) is lowered, functions inside `#if` groups are analysed, arity-suffixed wrapper macros keep their argument layout, and calls through local function pointers no longer resolve to unrelated globals.
+- **Java.** Statement-form `StringBuilder.append`, Spring handlers that return HTML, Netty file sinks, path-view `startsWith` chains, path taint through `File` and `String` constructors, and `Paths.get` as a static call.
+- **JS/TS.** Decorated request parameters such as NestJS `@Body()` and `@Query()` are tracked as input. Member paths longer than three segments (`event.node.req.url`), Koa `this.redirect` and prototype handlers, Astro sources, `$fetch` sinks, missing Node sinks, browser redirects as open redirects, and header setters as header injection.
+- **Python and Ruby.** `Popen` shell arrays and shell kwargs, FastAPI query parameters, default markers and Pydantic bodies as sources, Ruby optional and keyword parameters bound by name, ActiveRecord `connection.execute` chains, and bare zero-arity calls as sink arguments. Ruby argv-form `system` is not a shell.
+- **Go and Rust.** Origin locks through `strings.Trim`, `ReplaceAll` and `Sprintf`, struct fields declared as requests, missing Go sinks, Rust reads from an open `File` as a source, `toml` / `ron` decode into a `dyn` target through a `let` annotation, rusqlite handles in struct fields and `Arc<Mutex<Connection>>`, and every path spelling of the unsafe memory primitives.
+- **Mongoose.** An actor id in the update document of `findOneAndUpdate` / `updateOne` no longer suppresses the missing ownership check on the filter.
+
+### Benchmark and CVE coverage
+
+- The default corpus grew from 674 to 1,279 cases (14 disabled). Of the 1,265 enabled cases, 655 were correctly flagged and 610 correctly stayed quiet at both file and rule level. [Benchmark results](https://github.com/getnyx/nyx/actions/runs/46314990388/job/141509741024)
+- The static-only corpus has 1,572 cases (15 disabled). All 1,557 enabled cases passed at file and rule level (824 positives and 733 negatives). Three location-level misses remain. [Static-only results](https://github.com/getnyx/nyx/pull/136)
+- The corpus adds 23 pairs of vulnerable and patched revisions drawn from upstream CVE fixes. Nyx detected 19 of the 23 vulnerable revisions in the accuracy comparison. [CVE results](https://github.com/getnyx/nyx/pull/127)
+
+<details>
+<summary>CVEs covered by the new pairs</summary>
+
+CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, CVE-2025-15379, CVE-2025-53623, CVE-2025-54314, CVE-2025-58179, CVE-2025-6023, CVE-2025-62595, CVE-2025-66645, CVE-2025-71405, CVE-2025-8129, CVE-2026-112049, CVE-2026-25554, CVE-2026-28415, CVE-2026-34375, CVE-2026-41058, CVE-2026-46671, CVE-2026-8274, CVE-2026-85396, CVE-2026-85439.
+
+</details>
+
+### Fixes
+
+- The GitHub Action installs Nyx 0.9.0 by default.
+- `cargo install --no-default-features` builds the static-only CLI. Windows installs through `cargo binstall` use the executable at the root of the release archive.
+- Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
+- Symbolic analysis now gives consistent verdicts on repeated scans. A Go value with a known type can still be nil, and the two sides of a boolean branch are checked separately. These fixes prevent incorrect confidence downgrades on reachable paths. [Path analysis fix](https://github.com/getnyx/nyx/pull/132)
+- AST-pattern rules fire on both `.ts` and `.tsx` files. The two share a language slug but not a grammar, and the compiled query cache was keyed by slug only, so one of the two file types got no AST-rule hits.
+- A PHP file with a long chain of `@`, unary operator or parenthesis wrappers no longer hangs the scan. The call search visited each level of the chain once per path to it, so the time grew exponentially with its length.
+- `nyx scan <file>` no longer fails with "triage sync failed: scan root is not a directory". A single-file scan reads the triage file of the enclosing project (nearest `.nyx/triage.json`, stopping at the repository root).
+
+### Dependencies
+
+- The frontend development lockfile updates `cross-spawn` to 7.1.2 for Windows command injection fixes.
+- Removed the affected `tar` dependency from the frontend development toolchain. [CVE-2026-140252](https://github.com/advisories/GHSA-25mm-r35j-6hgm)
+- `chrono` is replaced by `jiff` 1.0 (timestamps keep the `+00:00` RFC 3339 format). `rusqlite` 0.41 (with `r2d2_sqlite` 0.36), `tokio` 1.54, and `h2` 0.4.20 for RUSTSEC-2026-0258.
+
+### Known limitations
+
+- Command-line coverage varies by language. Nyx models Python’s `sys.argv`. C and C++ `main` arguments and Ruby’s `ARGV` still lack equivalent coverage.
+- Path containment reasoning assumes POSIX separators.
+- Known false positives: `describe` / `it` closure flows in express tests, mastodon `redirect_to streaming_api_url`, redmine `order(options[:order])` on caller-supplied options, and `window.location.origin + pathname`.
+
 ## [0.8.0] - 2026-08-13
 
 The dynamic-verification release. An attack-surface map, a sandboxed dynamic verifier, a framework adapter registry that grounds both, the per-language build infrastructure that makes per-finding verification affordable at corpus scale, and the first real-corpus acceptance gates.

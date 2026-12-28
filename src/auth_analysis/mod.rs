@@ -59,12 +59,20 @@
 pub mod auth_markers;
 pub mod caller_scope;
 pub mod checks;
+mod client_authz;
 pub mod config;
 pub mod extract;
+#[cfg(test)]
+mod framework_tests;
 pub mod model;
+pub mod naming;
 pub mod persist;
+#[cfg(test)]
+mod precision_tests;
 pub mod router_facts;
 pub mod sql_semantics;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use crate::commands::scan::Diag;
 use crate::evidence::{Confidence, Evidence, SpanEvidence};
@@ -586,7 +594,7 @@ fn apply_helper_lifting(
         let summaries = build_helper_summaries(model);
         let have_same_file = !summaries.is_empty();
         let have_cross_file =
-            global_summaries.is_some_and(|gs| gs.auth_by_key().is_some()) && caller_lang.is_some();
+            global_summaries.is_some_and(|gs| gs.has_auth_summaries()) && caller_lang.is_some();
         if !have_same_file && !have_cross_file {
             return;
         }
@@ -994,6 +1002,7 @@ fn synthesise_checks_for_unit(
             args: call.args.clone(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         });
     }
     out
@@ -1051,9 +1060,10 @@ fn synthesise_cross_file_checks_for_unit(
         }
 
         let arity_hint = Some(call.args.len());
-        let key = match gs.resolve_callee_key(last, caller_lang, caller_namespace, arity_hint) {
-            crate::summary::CalleeResolution::Resolved(key) => key,
-            _ => continue,
+        let Some(key) =
+            gs.resolve_callee_key_unique(last, caller_lang, caller_namespace, arity_hint)
+        else {
+            continue;
         };
         // Auth summaries are persisted with a canonical key:
         // `disambig=None`, `container=""`, `kind=Function`.  Normalise
@@ -1091,6 +1101,7 @@ fn synthesise_cross_file_checks_for_unit(
             args: call.args.clone(),
             condition_text: None,
             is_route_level: false,
+            dominates_body: false,
         });
     }
     out
@@ -1120,7 +1131,14 @@ fn auth_finding_to_diag(finding: &checks::AuthFinding, tree: &Tree, file_path: &
         // and verify gates while remaining available for access-control audits.
         // assert_has tests pin rule-id presence, not confidence, so they stay
         // green.
-        confidence: Some(Confidence::Low),
+        // A role read from the request decides access on its own, with no
+        // further shape to infer; only the deployment (a gateway that
+        // overwrites the header) can make it safe.
+        confidence: Some(if client_authz::is_rule(&finding.rule_id) {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        }),
         evidence: Some(Evidence {
             source: None,
             sink: Some(SpanEvidence {
@@ -1159,7 +1177,7 @@ mod tests {
     use crate::auth_analysis::config::build_auth_rules;
     use crate::auth_analysis::model::{
         AnalysisUnit, AnalysisUnitKind, AuthCheck, AuthCheckKind, AuthorizationModel, CallSite,
-        OperationKind, SensitiveOperation, SinkClass,
+        OperationKind, SensitiveOperation, SinkClass, UnitRuntime,
     };
     use crate::ssa::type_facts::TypeKind;
     use crate::utils::config::Config;
@@ -1171,9 +1189,12 @@ mod tests {
             sink_class: initial,
             callee: callee.to_string(),
             subjects: Vec::new(),
+            receiver_subjects: 0,
+            payload_subjects_start: None,
             span: (0, 0),
             line: 1,
             text: callee.to_string(),
+            sql: None,
         }
     }
 
@@ -1193,6 +1214,8 @@ mod tests {
             row_field_vars: HashMap::new(),
             var_alias_chain: HashMap::new(),
             row_population_data: HashMap::new(),
+            row_derived_from: HashMap::new(),
+            row_fetch_callees: HashMap::new(),
             self_actor_vars: HashSet::new(),
             self_actor_id_vars: HashSet::new(),
             authorized_sql_vars: HashSet::new(),
@@ -1200,7 +1223,17 @@ mod tests {
             typed_bounded_vars: HashSet::new(),
             typed_bounded_dto_fields: HashMap::new(),
             self_scoped_session_bases: HashSet::new(),
+            injected_params: HashSet::new(),
             is_nextauth_options_factory: false,
+            package_names: HashSet::new(),
+            runtime: UnitRuntime::Unknown,
+            internal_helper: false,
+            request_roots: HashSet::new(),
+            request_scope_roots: HashSet::new(),
+            authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 
@@ -1309,6 +1342,8 @@ mod tests {
             row_field_vars: HashMap::new(),
             var_alias_chain: HashMap::new(),
             row_population_data: HashMap::new(),
+            row_derived_from: HashMap::new(),
+            row_fetch_callees: HashMap::new(),
             self_actor_vars: HashSet::new(),
             self_actor_id_vars: HashSet::new(),
             authorized_sql_vars: HashSet::new(),
@@ -1316,7 +1351,17 @@ mod tests {
             typed_bounded_vars: HashSet::new(),
             typed_bounded_dto_fields: HashMap::new(),
             self_scoped_session_bases: HashSet::new(),
+            injected_params: HashSet::new(),
             is_nextauth_options_factory: false,
+            package_names: HashSet::new(),
+            runtime: UnitRuntime::Unknown,
+            internal_helper: false,
+            request_roots: HashSet::new(),
+            request_scope_roots: HashSet::new(),
+            authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 
@@ -1330,6 +1375,7 @@ mod tests {
             args: Vec::new(),
             condition_text: None,
             is_route_level: true,
+            dominates_body: false,
         }
     }
 

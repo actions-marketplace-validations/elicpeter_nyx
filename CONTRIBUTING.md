@@ -2,7 +2,7 @@
 
 Thank you for your interest in improving Nyx.
 
-User-facing documentation lives at **[nyx-sec.github.io/nyx](https://nyx-sec.github.io/nyx/)**; the source for those pages is in [`docs/`](docs/).
+User-facing documentation lives at [getnyx.io/docs/nyx](https://getnyx.io/docs/nyx); the source for those pages is in [`docs/`](docs/).
 
 Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 
@@ -27,16 +27,16 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 
 ### Prerequisites
 
-- Rust 1.88+ (edition 2024)
+- Rust 1.89+ (edition 2024)
 - Git
-- Node 20+, only if you touch the browser UI under `frontend/` (the `nyx serve`
-  web app). Pure-Rust changes do not need it.
+- Node.js and npm to build and test the browser UI under `frontend/`. CI uses Node 24. Use 24.15.0 or newer in that release line. The full supported range is in `frontend/package.json`.
 
 ### Building
 
 ```bash
-git clone https://github.com/nyx-sec/nyx.git
+git clone https://github.com/getnyx/nyx.git
 cd nyx
+(cd frontend && npm ci && npm run build)  # Build the UI embedded by nyx serve
 
 cargo build            # Debug build
 cargo build --release  # Release build
@@ -45,7 +45,7 @@ cargo install --path . # Install as `nyx` binary
 
 ### Running Quality Checks
 
-The bundled script runs the same commands CI runs (fmt, Clippy, tests, and the
+The bundled script runs the local checks for each part of the project (fmt, Clippy, tests, and the
 frontend checks), so it is the fastest local reproduction:
 
 ```bash
@@ -63,7 +63,7 @@ cargo fmt                                                  # Format code
 cargo fmt -- --check                                       # Check formatting without modifying
 ```
 
-> **Match CI exactly.** CI lints and tests with `--all-targets --all-features`.
+> CI lints all targets and exercises the integration suite with all features.
 > The older `cargo test --bin nyx` / `cargo clippy --all` commands skip the
 > `tests/` integration suite and feature-gated code, so they can pass locally
 > while CI fails. Prefer `./scripts/check.sh`.
@@ -73,10 +73,19 @@ cargo fmt -- --check                                       # Check formatting wi
 ### Benchmarks
 
 ```bash
+cargo bench --bench pipeline
 cargo bench --bench scan_bench
 ```
 
-Benchmark fixtures live in `benches/fixtures/`. Criterion produces HTML reports in `target/criterion/`.
+The Performance PR check runs the `pipeline` phase benchmarks and times full static CLI scans of Express at the commit pinned in `.github/workflows/performance.yml`. It measures an unindexed scan, a first scan with an empty index, a first scan after `nyx index build`, an unchanged rescan, and a rescan after editing one source file. Index build time gets its own row. Cold and warm refer to the Nyx index. Each scan starts a new process. Phase timings include both individual stages and whole passes, so they overlap.
+
+To compare two committed Nyx revisions locally, point the driver at a checkout of the pinned Express commit.
+
+```bash
+bash .github/scripts/performance-measure.sh origin/master HEAD results /path/to/express
+```
+
+The driver archives Express at its checkout's HEAD. By default it takes three samples per scan scenario in each of two rounds and reverses which Nyx revision runs first. Set `PERF_SCAN_SAMPLES` and `PERF_ROUNDS` to shorten a local run. The separate `scan_bench` target retains the focused regression benchmarks.
 
 ---
 
@@ -93,7 +102,7 @@ src/
   main.rs                CLI entry point
   lib.rs                 Library re-exports (benchmarks, integration tests)
   cli.rs                 Clap command definitions
-  commands/              Subcommand handlers (scan, index, list, clean, config, serve)
+  commands/              Handlers for scan, index, surface, serve and other CLI commands
   ast.rs                 Entry points for both passes; tree-sitter parsing
   cfg/                   CFG construction from AST, type hierarchy
   cfg_analysis/          CFG structural detectors
@@ -118,7 +127,7 @@ src/
   pointer/               Field-sensitive points-to (Steensgaard-style)
   symex/                 Symbolic execution + witness generation
   constraint/            Path-constraint solving (optional Z3 via `smt` feature)
-  auth_analysis/         Rust auth rule (`rs.auth.missing_ownership_check`) + sink classes
+  auth_analysis/         Framework-specific authorization checks and route extraction
   suppress/              Inline `nyx:ignore` directive parsing
   labels/                Per-language label rules (one file per language)
   patterns/              Per-language AST pattern queries (one file per language)
@@ -126,7 +135,7 @@ src/
   database.rs            SQLite indexing via r2d2 pool
   rank.rs                Attack-surface ranking
   fmt.rs                 Console output formatting
-  output.rs              SARIF 2.1 builder
+  output/                JSON and SARIF reports
   walk.rs                Parallel file walker (ignore crate, respects .gitignore)
   symbol/                Symbol interning (SymbolId)
   server/                `nyx serve` HTTP layer, routes, triage sync
@@ -171,6 +180,7 @@ AST patterns are the simplest detector to add. Each pattern is a tree-sitter que
        severity: Severity::High,
        tier: PatternTier::A,
        category: PatternCategory::CommandExec,
+       confidence: Confidence::High,
    },
    ```
 
@@ -179,10 +189,10 @@ AST patterns are the simplest detector to add. Each pattern is a tree-sitter que
 4. Test it:
 
    ```bash
-   cargo test --bin nyx
+   cargo test --all-features
    ```
 
-5. Add the new rule to `docs/rules/<lang>.md`.
+5. Regenerate the rule tables with `cargo run --features docgen --bin nyx-docgen` and include the updated [rule reference](docs/rules.md).
 
 ### Tips
 
@@ -206,6 +216,7 @@ Taint rules define sources (where untrusted data enters), sinks (where dangerous
    LabelRule {
        matchers: &["dangerouslySetInnerHTML"],
        label: DataLabel::Sink(Cap::HTML_ESCAPE),
+       case_sensitive: true,
    },
    ```
 
@@ -332,7 +343,7 @@ First-time contributors are welcome. If you are unsure where to start, open an i
    docs(rules): update JavaScript rule reference
    ```
 
-5. If you add patterns or taint rules, update the corresponding `docs/rules/<lang>.md` page.
+5. Regenerate the [rule reference](docs/rules.md) after changing AST patterns. Update its hand-written descriptions when detector behavior changes.
 
 6. Include test cases for any new detection rules.
 
@@ -342,7 +353,7 @@ First-time contributors are welcome. If you are unsure where to start, open an i
 
 ## Bug Reports
 
-Please [open an issue](https://github.com/nyx-sec/nyx/issues) for:
+Please [open an issue](https://github.com/getnyx/nyx/issues) for:
 
 - Crashes or panics: include the backtrace (`RUST_BACKTRACE=1 nyx scan .`)
 - False positives: include the minimal code snippet, rule ID, and Nyx version
@@ -363,12 +374,10 @@ We welcome well-motivated feature proposals. Please describe:
 
 ## Release Process
 
-1. Update version in `Cargo.toml`.
-2. Update `CHANGELOG.md` with the new version section.
-3. Run full checks: `./scripts/check.sh` (or `cargo test --all-features && cargo clippy --all-targets --all-features -- -D warnings`).
-4. Create a git tag: `git tag v0.x.y`.
-5. Push tag: `git push origin v0.x.y`.
-6. CI builds release binaries and publishes to crates.io.
+1. Update the crate version and lockfile, date the release entry in [CHANGELOG.md](CHANGELOG.md), and check that the Action's default scanner version in [action.yml](action.yml) matches the intended release.
+2. Run `./scripts/check.sh` from a clean checkout. Build the embedded UI with `npm ci` and `npm run build` in `frontend/`, then run `cargo package --locked --allow-dirty --list` from the repository root. Verify the file list includes `src/server/assets/dist/index.html`. Cargo requires `--allow-dirty` to include the generated assets. Check that tracked source files still match the reviewed commit.
+3. Tag the reviewed commit as `vX.Y.Z`, push the tag, and publish its GitHub Release. The [release workflow](.github/workflows/release-build.yml) starts when the release is published. It can also be dispatched manually for an existing release tag.
+4. Verify the Linux, macOS and Windows archives, checksums, signatures and SBOM are attached to the release. Run `cargo publish --locked --allow-dirty` separately from the tagged source with its built UI.
 
 ---
 

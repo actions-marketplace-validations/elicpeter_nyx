@@ -75,19 +75,26 @@ fn apply_condition(env: &mut PathEnv, cond: &ConditionExpr) {
             // Unknown type name → no refinement (conservative)
         }
 
-        ConditionExpr::BoolTest { var } => {
-            // Conservative: only refine NonNull for known boolean-typed values.
+        ConditionExpr::BoolTest { var, negated } => {
+            // Conservative: only refine known boolean-typed values.
             // Truthiness is language-specific (0, "", empty containers are
             // falsy in some languages). Over-constraining would be unsound.
-            //
-            // We check the existing fact: if the value is already known
-            // boolean-typed, we can safely refine to True.
             let existing = env.get(*var);
-            if existing.types == TypeSet::singleton(&TypeKind::Bool) {
+            if existing.types.is_singleton_of(&TypeKind::Bool) {
                 let mut fact = ValueFact::top();
-                fact.bool_state = BoolState::True;
-                fact.null = Nullability::NonNull;
-                env.refine(*var, &fact);
+                if !negated {
+                    // Truthy: the value is `true`, and so not null, in
+                    // every language.
+                    fact.bool_state = BoolState::True;
+                    fact.null = Nullability::NonNull;
+                    env.refine(*var, &fact);
+                } else if !existing.types.contains(&TypeKind::Null) {
+                    // Falsy and provably not null: the value is `false`.
+                    // A value that may be null is falsy when null too, so
+                    // it gets no refinement.
+                    fact.bool_state = BoolState::False;
+                    env.refine(*var, &fact);
+                }
             }
             // Otherwise: no refinement (conservative)
         }
@@ -250,25 +257,22 @@ pub fn class_name_to_type_kind(name: &str) -> Option<TypeKind> {
         // Java I/O supertypes (enables hierarchy fallback for subtypes)
         | "InputStream" | "OutputStream" | "Reader" | "Writer" | "PrintWriter"
         | "BufferedInputStream" | "BufferedOutputStream" => Some(TypeKind::FileHandle),
-        // JNDI / Spring LDAP directory-service types.  Field- and method-typed
-        // declarations (`DirContext ctx = ...`, `LdapTemplate ldapTemplate;`)
-        // attach this fact to the receiver SSA value so type-qualified
-        // resolution rewrites `ctx.search(...)` → `LdapClient.search`.
+        // JNDI / Spring LDAP directory-service types.  A receiver declared
+        // with one of these types (`DirContext ctx = ...`,
+        // `LdapTemplate ldapTemplate;`) reaches type-qualified resolution
+        // through `cfg::java_declared_receiver_kind`, which rewrites
+        // `ctx.search(...)` → `LdapClient.search`.
         "DirContext" | "LdapContext" | "InitialDirContext" | "InitialLdapContext"
         | "LdapTemplate" => Some(TypeKind::LdapClient),
-        // JAXP XML parser instances.  Field/local declarations like
-        // `DocumentBuilder builder = factory.newDocumentBuilder();` route
-        // through this map so the receiver SSA value carries
-        // `TypeKind::XmlParser` and the type-qualified
+        // JAXP XML parser instances.  A field / formal / local declared
+        // `DocumentBuilder builder` routes through this map (via
+        // `cfg::java_declared_receiver_kind`) so the type-qualified
         // `XmlParser.parse` rule fires on `builder.parse(...)`.
         "DocumentBuilder" | "SAXParser" | "XMLReader" | "SAXBuilder" => {
             Some(TypeKind::XmlParser)
         }
         // JAXP XPath instances.  `XPath xpath = factory.newXPath();`
-        // routes through this map so the receiver carries
-        // `TypeKind::XPathClient`, enabling the type-qualified
-        // `XPathClient.evaluate` resolution and the resolver-binding
-        // suppression sidecar.
+        // routes through this map so the receiver carries `TypeKind::XPathClient`.
         "XPath" | "XPathExpression" => Some(TypeKind::XPathClient),
         // Apache FreeMarker `Template` declared receiver type.  Routes
         // `Template tpl = ...; tpl.process(model, out)` through

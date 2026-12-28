@@ -1,5 +1,5 @@
 use super::config::AuthAnalysisRules;
-use super::model::{AuthorizationModel, CallSite};
+use super::model::{AuthCheck, AuthCheckKind, AuthorizationModel, CallSite, ClosureArg, Framework};
 use crate::utils::project::{FrameworkContext, rust_file_imports_web_framework};
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,8 +15,11 @@ pub mod fastify;
 pub mod flask;
 pub mod gin;
 pub mod gitea;
+mod go_scope;
 pub mod graphene;
+mod js_scope;
 pub mod koa;
+mod py_models;
 pub mod rails;
 pub mod rocket;
 pub mod sinatra;
@@ -119,6 +122,9 @@ pub fn extract_authorization_model(
             extractor.extract(tree, bytes, path, rules, &mut model);
         }
     }
+    if lang == "python" {
+        django::apply_view_decorator_checks(tree.root_node(), bytes, rules, &mut model);
+    }
 
     // Per-language web-framework signal used to gate the param-name arm
     // of `unit_has_user_input_evidence`.  Combines the project-root
@@ -131,6 +137,13 @@ pub fn extract_authorization_model(
     // Three-valued: `Some(true)` keeps step 3 firing, `Some(false)`
     // suppresses it, `None` means no detection ran ─ behavior unchanged.
     model.lang_web_framework_signal = compute_web_framework_signal(lang, framework_ctx, bytes);
+    // Schema migrations run from a management command, never from a
+    // request, so they have no HTTP boundary whatever the project uses.
+    if is_migration_path(lang, path) {
+        model.lang_web_framework_signal = Some(false);
+    }
+
+    inject_route_level_middleware(&mut model, rules);
 
     // **Dedup units by span across extractors.**  Multiple extractors
     // (e.g. Flask + Django on a Python file) each call
@@ -147,8 +160,283 @@ pub fn extract_authorization_model(
     // and folding operation lists conservatively.  Route registrations
     // are remapped to the surviving unit index.
     deduplicate_units_by_span(&mut model);
+    if lang == "python" {
+        mark_internal_python_helpers(&mut model);
+    }
+    if lang == "go" {
+        mark_admin_wrapped_closures(&mut model, tree.root_node(), bytes, rules);
+    }
 
     model
+}
+
+/// Function literals handed to an admin-only wrapper run only for an admin,
+/// so their byte ranges join the caller's `admin_gated_spans`.  A wrapper is
+/// either named as an admin guard (`RequireAdmin(func(w, r) { .. })`) or is
+/// Go middleware written in the same file, `func withAdmin(next
+/// http.HandlerFunc) http.HandlerFunc`, whose body uses `next` only to call
+/// it behind an admin check of the caller's role.  A caller that declares a
+/// local of the wrapper's name calls that local instead.
+fn mark_admin_wrapped_closures(
+    model: &mut AuthorizationModel,
+    root: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    rules: &AuthAnalysisRules,
+) {
+    if model.units.iter().all(|u| u.closure_args.is_empty()) {
+        return;
+    }
+    // Named guards first, so a same-file wrapper that hands its parameter to
+    // one inside a function literal is admin-only below.
+    mark_gated_closures(model, root, bytes, |c| rules.is_admin_guard(&c.callee, &[]));
+    let functions = go_scope::top_level_functions(root, bytes);
+    // Same-file wrapper name to the argument positions whose function it
+    // calls only behind the admin check.
+    let mut wrappers: HashMap<String, Vec<usize>> = HashMap::new();
+    for unit in &model.units {
+        if unit.admin_gated_spans.is_empty() {
+            continue;
+        }
+        let Some(name) = unit.name.as_deref() else {
+            continue;
+        };
+        let Some((decl, params)) = functions.get(name) else {
+            continue;
+        };
+        let Some(body) = decl.child_by_field_name("body") else {
+            continue;
+        };
+        if decl.start_byte() < unit.span.0 || decl.end_byte() > unit.span.1 {
+            continue;
+        }
+        let gated = |s: (usize, usize)| {
+            unit.admin_gated_spans
+                .iter()
+                .any(|&(start, end)| s.0 >= start && s.1 <= end)
+        };
+        for (idx, param) in params.iter().enumerate() {
+            if param.is_empty() || param == "_" {
+                continue;
+            }
+            if go_scope::param_only_called_where(body, param, bytes, gated) {
+                wrappers.entry(name.to_string()).or_default().push(idx);
+            }
+        }
+    }
+    if wrappers.is_empty() {
+        return;
+    }
+    mark_gated_closures(model, root, bytes, |c| {
+        wrappers
+            .get(&c.callee)
+            .is_some_and(|indexes| indexes.contains(&c.index))
+    });
+}
+
+/// Add to each unit's `admin_gated_spans` the function literals it passes to
+/// a wrapper `is_gate` accepts, unless the unit shadows the wrapper's name.
+fn mark_gated_closures(
+    model: &mut AuthorizationModel,
+    root: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    is_gate: impl Fn(&ClosureArg) -> bool,
+) {
+    for unit in &mut model.units {
+        let spans: Vec<(usize, usize)> = unit
+            .closure_args
+            .iter()
+            .filter(|c| {
+                is_gate(c) && !go_scope::name_shadowed_around(root, c.span, &c.callee, bytes)
+            })
+            .map(|c| c.span)
+            .collect();
+        unit.admin_gated_spans.extend(spans);
+    }
+}
+
+/// Set `AnalysisUnit::internal_helper` on module-private Python functions that
+/// other functions of the file call, when no route handler reaches them
+/// through those calls (directly or through further callers).
+fn mark_internal_python_helpers(model: &mut AuthorizationModel) {
+    use crate::auth_analysis::model::AnalysisUnitKind;
+    use std::collections::HashSet;
+
+    let leaf = |name: &str| name.rsplit(['.', ':']).next().unwrap_or(name).to_string();
+    let mut callers_of: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, unit) in model.units.iter().enumerate() {
+        let mut seen: HashSet<String> = HashSet::new();
+        for call in &unit.call_sites {
+            let callee = leaf(&call.name);
+            if seen.insert(callee.clone()) {
+                callers_of.entry(callee).or_default().push(idx);
+            }
+        }
+    }
+    let mut marks = Vec::new();
+    for (idx, unit) in model.units.iter().enumerate() {
+        let Some(name) = unit.name.as_deref() else {
+            continue;
+        };
+        if !name.starts_with('_')
+            || name.starts_with("__")
+            || unit.kind == AnalysisUnitKind::RouteHandler
+        {
+            continue;
+        }
+        let Some(direct) = callers_of.get(name) else {
+            continue;
+        };
+        let mut visited: HashSet<usize> = HashSet::from([idx]);
+        let mut stack: Vec<usize> = direct.iter().copied().filter(|c| *c != idx).collect();
+        let mut has_caller = !stack.is_empty();
+        let mut route_reaches = false;
+        while let Some(caller) = stack.pop() {
+            if !visited.insert(caller) {
+                continue;
+            }
+            let caller_unit = &model.units[caller];
+            // A function view wired in a separate `urls.py` is not a
+            // `RouteHandler` unit, but its `request` parameter marks it as
+            // a web entry.
+            if caller_unit.kind == AnalysisUnitKind::RouteHandler
+                || caller_unit.params.iter().any(|p| is_request_param(p))
+            {
+                route_reaches = true;
+                break;
+            }
+            if let Some(next) = caller_unit.name.as_deref().and_then(|n| callers_of.get(n)) {
+                stack.extend(next.iter().copied().filter(|c| !visited.contains(c)));
+            }
+            has_caller = true;
+        }
+        if has_caller && !route_reaches {
+            marks.push(idx);
+        }
+    }
+    for idx in marks {
+        model.units[idx].internal_helper = true;
+    }
+}
+
+/// A Python parameter that names the incoming web request.
+fn is_request_param(param: &str) -> bool {
+    let name = param.split([':', '=']).next().unwrap_or(param).trim();
+    matches!(name, "request" | "req" | "_request")
+}
+
+/// Django/Alembic (`migrations/`, `alembic/versions/`) and Rails
+/// (`db/migrate/`) migration modules.  Only the file's own directory and its
+/// parent are inspected, so an unrelated ancestor of the scan root named
+/// `migrations` never matches.
+fn is_migration_path(lang: &str, path: &Path) -> bool {
+    if !matches!(lang, "python" | "ruby") {
+        return false;
+    }
+    let name_of = |p: Option<&Path>| {
+        p.and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let dir = path.parent();
+    let parent = name_of(dir);
+    let grand = name_of(dir.and_then(|d| d.parent()));
+    match parent.as_str() {
+        "migrations" | "alembic" => true,
+        "versions" => matches!(grand.as_str(), "migrations" | "alembic"),
+        "migrate" => grand == "db",
+        _ => false,
+    }
+}
+
+/// Copy the authorization-bearing middleware of Express, Koa, Fastify, Gin,
+/// Echo, axum and actix-web routes onto the handler unit as route-level
+/// checks, the way the Flask, Django, Spring and Rails extractors already do
+/// for decorators and filters.  `router.get('/docs/:id', checkOwnership,
+/// handler)` authorizes the whole handler, but the call is opaque to the
+/// per-subject coverage walk.
+///
+/// A handler registered on several routes keeps only the checks every
+/// registration carries: one bare registration leaves it reachable without
+/// the check.  Login-only middleware is left out because it never suppresses
+/// an ownership finding.
+fn inject_route_level_middleware(model: &mut AuthorizationModel, rules: &AuthAnalysisRules) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Registrations are grouped by the handler's source span, not its unit
+    // index: every `attach_route_handler` call after the first builds a fresh
+    // unit for the same function, and those copies are merged later.
+    #[derive(Default)]
+    struct Handler {
+        units: BTreeSet<usize>,
+        registrations: Vec<Vec<AuthCheck>>,
+    }
+    let mut per_handler: BTreeMap<(usize, usize), Handler> = BTreeMap::new();
+    for route in &model.routes {
+        if !matches!(
+            route.framework,
+            Framework::Express
+                | Framework::Koa
+                | Framework::Fastify
+                | Framework::Gin
+                | Framework::Echo
+                | Framework::Axum
+                | Framework::ActixWeb
+        ) {
+            continue;
+        }
+        let Some(unit) = model.units.get(route.unit_idx) else {
+            continue;
+        };
+        let checks: Vec<AuthCheck> = route
+            .middleware_calls
+            .iter()
+            .filter_map(|call| common::auth_check_from_call_site(call, route.line, rules))
+            .filter(|check| {
+                !matches!(
+                    check.kind,
+                    AuthCheckKind::LoginGuard
+                        | AuthCheckKind::TokenExpiry
+                        | AuthCheckKind::TokenRecipient
+                )
+            })
+            .collect();
+        let handler = per_handler.entry(unit.span).or_default();
+        handler.units.insert(route.unit_idx);
+        handler.registrations.push(checks);
+    }
+
+    for handler in per_handler.into_values() {
+        let Some(first) = handler.registrations.first() else {
+            continue;
+        };
+        let shared: Vec<AuthCheck> = first
+            .iter()
+            .filter(|check| {
+                handler
+                    .registrations
+                    .iter()
+                    .all(|reg| reg.iter().any(|other| other.callee == check.callee))
+            })
+            .cloned()
+            .collect();
+        for unit_idx in handler.units {
+            let Some(unit) = model.units.get_mut(unit_idx) else {
+                continue;
+            };
+            for check in &shared {
+                let mut check = check.clone();
+                check.is_route_level = true;
+                let already = unit
+                    .auth_checks
+                    .iter()
+                    .any(|existing| existing.callee == check.callee && existing.span == check.span);
+                if !already {
+                    unit.auth_checks.push(check);
+                }
+            }
+        }
+    }
 }
 
 /// Compute the per-file web-framework signal used to gate the
@@ -240,12 +528,11 @@ fn deduplicate_units_by_span(model: &mut AuthorizationModel) {
     // the old-idx → new-idx remap.
     let mut new_idx_for_old: HashMap<usize, usize> = HashMap::new();
     let mut surviving: Vec<AnalysisUnit> = Vec::with_capacity(winner_by_span.len());
-    for old_idx in 0..model.units.len() {
-        let span = model.units[old_idx].span;
-        let winner = *winner_by_span.get(&span).unwrap_or(&old_idx);
+    for (old_idx, unit) in model.units.iter().enumerate() {
+        let winner = *winner_by_span.get(&unit.span).unwrap_or(&old_idx);
         if winner == old_idx {
             new_idx_for_old.insert(old_idx, surviving.len());
-            surviving.push(model.units[old_idx].clone());
+            surviving.push(unit.clone());
         }
     }
 

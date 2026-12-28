@@ -44,6 +44,7 @@ use crate::surface::{
     reachability,
 };
 use crate::utils::config::Config;
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use tree_sitter::Parser;
 
@@ -84,11 +85,82 @@ pub fn build_surface_map(inputs: &SurfaceBuildInputs<'_>) -> SurfaceMap {
     build_surface_map_with_coverage(inputs).0
 }
 
+/// One stored probe result: `(path, content hash, payload)`.
+pub type SurfaceProbeRow = (String, Vec<u8>, Vec<u8>);
+
+/// Per-file probe results from an earlier scan, reused for files whose
+/// content hash is unchanged.  A probe depends only on the file's path and
+/// bytes, so a matching hash means the stored result is current.
+pub struct SurfaceProbeCache<'a> {
+    stored: std::collections::HashMap<String, (Vec<u8>, Vec<u8>)>,
+    hashes: &'a std::collections::HashMap<PathBuf, Vec<u8>>,
+    fresh: std::sync::Mutex<Vec<SurfaceProbeRow>>,
+}
+
+impl<'a> SurfaceProbeCache<'a> {
+    /// `stored` maps a path to `(content hash, payload)` as written by
+    /// [`Self::into_fresh`]; `hashes` holds this scan's content hashes.
+    pub fn new(
+        stored: std::collections::HashMap<String, (Vec<u8>, Vec<u8>)>,
+        hashes: &'a std::collections::HashMap<PathBuf, Vec<u8>>,
+    ) -> Self {
+        SurfaceProbeCache {
+            stored,
+            hashes,
+            fresh: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Probe results computed this scan, as `(path, hash, payload)` rows.
+    pub fn into_fresh(self) -> Vec<SurfaceProbeRow> {
+        self.fresh.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn probe(&self, parsers: &mut Parsers, path: &Path, scan_root: Option<&Path>) -> FileOutcome {
+        let key = path.to_string_lossy();
+        let hash = self.hashes.get(path);
+        if let Some(h) = hash
+            && let Some((stored_hash, payload)) = self.stored.get(key.as_ref())
+            && stored_hash == h
+            && let Ok(outcome) = serde_json::from_slice::<FileOutcome>(payload)
+        {
+            return outcome;
+        }
+        let outcome = probe_file(parsers, path, scan_root);
+        if let Some(h) = hash
+            && !matches!(outcome, FileOutcome::Unreadable)
+            && let Ok(payload) = serde_json::to_vec(&outcome)
+        {
+            self.fresh.lock().unwrap_or_else(|e| e.into_inner()).push((
+                key.into_owned(),
+                h.clone(),
+                payload,
+            ));
+        }
+        outcome
+    }
+}
+
+/// [`build_surface_map`] that reuses per-file probe results from `cache`.
+pub fn build_surface_map_cached(
+    inputs: &SurfaceBuildInputs<'_>,
+    cache: &SurfaceProbeCache<'_>,
+) -> SurfaceMap {
+    build_surface_map_inner(inputs, Some(cache)).0
+}
+
 /// Build a [`SurfaceMap`] and report [`SurfaceCoverage`].  The `nyx
 /// surface` CLI uses this variant so parse / unsupported skips become a
 /// visible number instead of being silently swallowed.
 pub fn build_surface_map_with_coverage(
     inputs: &SurfaceBuildInputs<'_>,
+) -> (SurfaceMap, SurfaceCoverage) {
+    build_surface_map_inner(inputs, None)
+}
+
+fn build_surface_map_inner(
+    inputs: &SurfaceBuildInputs<'_>,
+    cache: Option<&SurfaceProbeCache<'_>>,
 ) -> (SurfaceMap, SurfaceCoverage) {
     let mut map = SurfaceMap::new();
     let _ = inputs.config;
@@ -97,165 +169,28 @@ pub fn build_surface_map_with_coverage(
         ..Default::default()
     };
 
-    let mut parsers = Parsers::new();
-    for path in inputs.files {
-        let Ok(bytes) = std::fs::read(path) else {
-            cov.files_unreadable += 1;
-            continue;
-        };
-        let kind = classify_file(path);
-        if kind == FileKind::Other {
-            cov.files_unsupported += 1;
-            continue;
-        }
-        cov.files_supported += 1;
-        // `Some(nodes)` on a clean parse (possibly empty), `None` when the
-        // tree-sitter parse failed — lets coverage distinguish the two.
-        let parsed: Option<Vec<SurfaceNode>> = match kind {
-            FileKind::Python => parsers
-                .python
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        python_flask::detect_flask_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(python_fastapi::detect_fastapi_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all.extend(python_django::detect_django_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            FileKind::JavaScript => parsers
-                .javascript
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        js_express::detect_express_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(js_koa::detect_koa_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            FileKind::TypeScript => parsers
-                .typescript
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        js_express::detect_express_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(js_koa::detect_koa_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all.extend(ts_next::detect_next_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            FileKind::Java => parsers
-                .java
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        java_spring::detect_spring_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(java_servlet::detect_servlet_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all.extend(java_quarkus::detect_quarkus_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            FileKind::Go => parsers
-                .go
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        go_http::detect_go_http_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(go_gin::detect_gin_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            FileKind::Php => parsers
-                .php
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        php_laravel::detect_laravel_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(php_slim::detect_slim_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            FileKind::Ruby => parsers
-                .ruby
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        ruby_sinatra::detect_sinatra_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(ruby_rails::detect_rails_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            FileKind::Rust => parsers
-                .rust
-                .as_mut()
-                .and_then(|p| p.parse(&bytes, None))
-                .map(|tree| {
-                    let mut all =
-                        rust_actix::detect_actix_routes(&tree, &bytes, path, inputs.scan_root);
-                    all.extend(rust_axum::detect_axum_routes(
-                        &tree,
-                        &bytes,
-                        path,
-                        inputs.scan_root,
-                    ));
-                    all
-                }),
-            // Unreachable: `Other` is filtered out before this match, but
-            // the arm keeps the match exhaustive.
-            FileKind::Other => None,
-        };
-        match parsed {
-            Some(nodes) => {
+    // Per-file probes are independent, so run them on the rayon pool.  The
+    // indexed collect keeps results in `inputs.files` order, and the merge
+    // below is serial, so the map is built exactly as the old serial loop
+    // built it.
+    let outcomes: Vec<FileOutcome> = inputs
+        .files
+        .par_iter()
+        .map_init(Parsers::new, |parsers, path| match cache {
+            Some(c) => c.probe(parsers, path, inputs.scan_root),
+            None => probe_file(parsers, path, inputs.scan_root),
+        })
+        .collect();
+    for outcome in outcomes {
+        match outcome {
+            FileOutcome::Unreadable => cov.files_unreadable += 1,
+            FileOutcome::Unsupported => cov.files_unsupported += 1,
+            FileOutcome::ParseFailed => {
+                cov.files_supported += 1;
+                cov.files_parse_failed += 1;
+            }
+            FileOutcome::Parsed(nodes) => {
+                cov.files_supported += 1;
                 cov.files_parsed += 1;
                 if nodes
                     .iter()
@@ -263,11 +198,8 @@ pub fn build_surface_map_with_coverage(
                 {
                     cov.files_with_entry_points += 1;
                 }
-                for n in nodes {
-                    map.nodes.push(n);
-                }
+                map.nodes.extend(nodes);
             }
-            None => cov.files_parse_failed += 1,
         }
     }
 
@@ -460,6 +392,128 @@ fn upgrade_auth_required_from_summaries(map: &mut SurfaceMap, summaries: &Global
         if let SurfaceNode::EntryPoint(ep) = &mut map.nodes[idx] {
             ep.auth_required = true;
         }
+    }
+}
+
+/// Result of probing one file.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum FileOutcome {
+    Unreadable,
+    Unsupported,
+    ParseFailed,
+    Parsed(Vec<SurfaceNode>),
+}
+
+fn probe_file(parsers: &mut Parsers, path: &Path, scan_root: Option<&Path>) -> FileOutcome {
+    let kind = classify_file(path);
+    if kind == FileKind::Other {
+        // Only readability is observable for unsupported files; skip the
+        // read itself.
+        return if std::fs::File::open(path).is_ok() {
+            FileOutcome::Unsupported
+        } else {
+            FileOutcome::Unreadable
+        };
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return FileOutcome::Unreadable;
+    };
+
+    let parsed: Option<Vec<SurfaceNode>> = match kind {
+        FileKind::Python => parsers
+            .python
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = python_flask::detect_flask_routes(&tree, &bytes, path, scan_root);
+                all.extend(python_fastapi::detect_fastapi_routes(
+                    &tree, &bytes, path, scan_root,
+                ));
+                all.extend(python_django::detect_django_routes(
+                    &tree, &bytes, path, scan_root,
+                ));
+                all
+            }),
+        FileKind::JavaScript => parsers
+            .javascript
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = js_express::detect_express_routes(&tree, &bytes, path, scan_root);
+                all.extend(js_koa::detect_koa_routes(&tree, &bytes, path, scan_root));
+                all
+            }),
+        FileKind::TypeScript => parsers
+            .typescript
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = js_express::detect_express_routes(&tree, &bytes, path, scan_root);
+                all.extend(js_koa::detect_koa_routes(&tree, &bytes, path, scan_root));
+                all.extend(ts_next::detect_next_routes(&tree, &bytes, path, scan_root));
+                all
+            }),
+        FileKind::Java => parsers
+            .java
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = java_spring::detect_spring_routes(&tree, &bytes, path, scan_root);
+                all.extend(java_servlet::detect_servlet_routes(
+                    &tree, &bytes, path, scan_root,
+                ));
+                all.extend(java_quarkus::detect_quarkus_routes(
+                    &tree, &bytes, path, scan_root,
+                ));
+                all
+            }),
+        FileKind::Go => parsers
+            .go
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = go_http::detect_go_http_routes(&tree, &bytes, path, scan_root);
+                all.extend(go_gin::detect_gin_routes(&tree, &bytes, path, scan_root));
+                all
+            }),
+        FileKind::Php => parsers
+            .php
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = php_laravel::detect_laravel_routes(&tree, &bytes, path, scan_root);
+                all.extend(php_slim::detect_slim_routes(&tree, &bytes, path, scan_root));
+                all
+            }),
+        FileKind::Ruby => parsers
+            .ruby
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = ruby_sinatra::detect_sinatra_routes(&tree, &bytes, path, scan_root);
+                all.extend(ruby_rails::detect_rails_routes(
+                    &tree, &bytes, path, scan_root,
+                ));
+                all
+            }),
+        FileKind::Rust => parsers
+            .rust
+            .as_mut()
+            .and_then(|p| p.parse(&bytes, None))
+            .map(|tree| {
+                let mut all = rust_actix::detect_actix_routes(&tree, &bytes, path, scan_root);
+                all.extend(rust_axum::detect_axum_routes(
+                    &tree, &bytes, path, scan_root,
+                ));
+                all
+            }),
+        // Unreachable: `Other` is filtered out before this match, but
+        // the arm keeps the match exhaustive.
+        FileKind::Other => None,
+    };
+    match parsed {
+        Some(nodes) => FileOutcome::Parsed(nodes),
+        None => FileOutcome::ParseFailed,
     }
 }
 

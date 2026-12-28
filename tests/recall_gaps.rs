@@ -836,10 +836,29 @@ fn orm_builders() {
         );
     }
 
+    let injected = "sqli_nest_injected_repository.ts";
+    let sql_lines: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|f| {
+            f.path.ends_with(injected)
+                && f.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|f| f.line)
+        .collect();
+    if cfg!(feature = "dynamic") {
+        assert!(sql_lines.is_empty());
+    } else {
+        assert_eq!(sql_lines, std::collections::BTreeSet::from([10]));
+    }
+
     let negatives = [
         "sqli_typeorm_safe_parameterized.ts",
         "sqli_no_orm_import_safe.ts",
         "sqli_knex_type_only_safe.ts",
+        // The drizzle `sql` tag binds plain substitutions as parameters.
+        "sqli_drizzle_tagged_template_param_safe.ts",
     ];
     for file in negatives {
         let leak = findings.iter().any(|f| {
@@ -877,10 +896,16 @@ fn orm_builders() {
 ///   - `fetch(target)` where `target: URL` carries SSA-level
 ///     TypeKind::Url and the constructor-propagated taint.
 ///
+/// Positive:
+///   - `new URL(req.body.path, "https://api.cal.com")`: the path is
+///     resolved as a reference, so an absolute or protocol-relative value
+///     replaces the base's host and the literal base locks nothing.
+///
 /// Negative:
-///   - `new URL(req.body.path, "https://api.cal.com")` — the literal
-///     base anchors an origin-locked StringFact prefix that
-///     `is_string_safe_for_ssrf` honours, so the SSRF stays silent.
+///   - ``new URL(`/v2/${req.body.path}`, "https://api.cal.com")``: the
+///     fixed `/v2/` head keeps the base host, so the literal base anchors an
+///     origin-locked StringFact prefix that `is_string_safe_for_ssrf`
+///     honours and the SSRF stays silent.
 #[test]
 fn ssrf_url_builders() {
     let findings = scan_fixture("ssrf_url_builders");
@@ -893,6 +918,9 @@ fn ssrf_url_builders() {
         ("ssrf_fetch_url_typed_arg.ts", 13usize),
         ("ssrf_fetch_object_shorthand.ts", 13usize),
         ("ssrf_fetch_object_shorthand.ts", 19usize),
+        // A literal base does not pin the host of an attacker-controlled
+        // reference: the path can be `https://evil/` or `//evil/`.
+        ("ssrf_new_url_with_base.ts", 11usize),
     ];
     for (file, sink_line) in positives {
         assert_finding_with_cap(
@@ -907,8 +935,9 @@ fn ssrf_url_builders() {
         );
     }
 
-    // Negative: origin-locked `new URL(path, "https://api.cal.com")` must
-    // not fire SSRF — the abstract-string prefix-lock suppresses it.
+    // Negative: origin-locked `new URL("/v2/" + path, "https://api.cal.com")`
+    // must not fire SSRF: the fixed head makes the path a reference that
+    // keeps the base host, and the abstract-string prefix-lock suppresses it.
     let negative = "ssrf_url_origin_locked.ts";
     let leak = findings.iter().any(|f| {
         f.path.ends_with(negative)
@@ -952,6 +981,10 @@ fn ssrf_cross_language() {
     let positives = [
         // Python — tainted full URL flowing into requests.get / request.
         "ssrf_py_positive.py",
+        // `urljoin(base, path)` / `URI.join(base, path)` resolve the path
+        // as a reference, so an attacker path can replace the base's host.
+        "ssrf_py_urljoin_attacker_path.py",
+        "ssrf_rb_uri_join_attacker_path.rb",
         "ssrf_py_search_params.py",
         // Java — HttpClient.send + OkHttpClient.newCall (Phase 14 sink).
         "SsrfJavaPositive.java",
@@ -1203,6 +1236,33 @@ fn nextjs_entrypoints() {
     }
 }
 
+#[test]
+fn hono_html_responses_use_only_the_html_payload() {
+    let findings = scan_fixture("hono_context_responses");
+    let html_flows = findings
+        .iter()
+        .filter(|finding| {
+            finding
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        })
+        .count();
+    assert_eq!(html_flows, 2, "unexpected Hono findings: {findings:?}");
+    for sink_line in [5, 25] {
+        assert_finding_with_cap(
+            &findings,
+            ExpectedFinding {
+                rule_id: "taint-unsanitised-flow",
+                file_suffix: "response.ts",
+                sink_line,
+                source_line: None,
+            },
+            Cap::HTML_ESCAPE.bits(),
+        );
+    }
+}
+
 /// Phase 13 recall-gap (cross-language path traversal).  Five
 /// languages, one positive + one sanitized fixture each, exercising the
 /// new `Path.read_text` (Python), `Files.readAllBytes` (Java),
@@ -1436,6 +1496,15 @@ fn python_fastapi_route_per_formal_seeding() {
     let positives = [
         ("fastapi_path_capture.py", 18usize),
         ("fastapi_annotated_query.py", 17usize),
+        // Plain annotations and default markers on a route are request-bound.
+        ("fastapi_plain_query.py", 13usize),
+        ("fastapi_query_default.py", 10usize),
+        ("fastapi_optional_query.py", 13usize),
+        ("fastapi_optional_query.py", 18usize),
+        ("fastapi_mixed_capture_and_query.py", 12usize),
+        // A same-file Pydantic model is the request body, and so are its fields.
+        ("fastapi_pydantic_body.py", 20usize),
+        ("fastapi_pydantic_body.py", 21usize),
     ];
     for (file, sink_line) in positives {
         let hit = findings.iter().any(|f| {
@@ -1455,10 +1524,19 @@ fn python_fastapi_route_per_formal_seeding() {
                 .join("\n"),
         );
     }
+    // Injected handles, `Annotated` dependency aliases and numeric query
+    // parameters are not attacker-controlled strings.
     let depends_taint: Vec<&_> = findings
         .iter()
         .filter(|f| {
-            f.path.ends_with("fastapi_depends_denylist.py")
+            [
+                "fastapi_depends_denylist.py",
+                "fastapi_annotated_alias_di.py",
+                "fastapi_injected_types.py",
+                "fastapi_int_query.py",
+            ]
+            .iter()
+            .any(|n| f.path.ends_with(n))
                 && f.id.starts_with("taint-unsanitised-flow")
         })
         .collect();
@@ -1692,4 +1770,129 @@ fn baseline_loads() {
         map.len(),
         distinct
     );
+}
+
+#[test]
+fn nest_query_uses_the_provider_registered_for_the_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "package.json",
+        r#"{"name":"record-catalog","dependencies":{"@nestjs/platform-express":"^11"}}"#,
+    );
+    let routes = r#"
+import { Controller, Get, Query, Inject as Bind } from '@nestjs/common';
+import { Archive as Catalog } from './store';
+@Controller() export class Pages {
+    constructor(private catalog: Catalog) {}
+    @Get() search(@Query('order') value = '') { return this.catalog.search(value); }
+}"#;
+    let store = r#"import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import type { Repository } from 'typeorm';
+class Record {}
+@Injectable() export class Archive {
+    constructor(@InjectRepository(Record) private records: Repository<Record>) {}
+    search(key: string) {
+        return this.records.query("select title from records order by " + key);
+    }
+}
+const local = {query: () => []} as unknown as Repository<Record>;"#;
+    write("unrelated.ts", store);
+    let substituted = "Archive, {provide: Archive, useValue: {search: () => []}}";
+    let restored = "{provide: Archive, useValue: {search: () => []}}, Archive";
+    let other = "Archive, {provide: 'archive-label', useValue: 'open'}";
+    for (registered, import, before_query, active) in [
+        ("Archive", "import", "", true),
+        (substituted, "import", "", false),
+        (restored, "import", "", true),
+        (other, "import", "", true),
+        ("Archive", "import type", "", false),
+        ("Archive", "implicit without metadata", "", false),
+        ("Archive", "explicit without metadata", "", true),
+        ("Archive", "referenced decorator alias", "", false),
+        (
+            "Archive",
+            "import",
+            "const self = this; self.records = local;",
+            false,
+        ),
+        ("Archive", "import", "(this).records = local;", false),
+        (
+            "Archive",
+            "import",
+            "function configure(this: any) { this.records = local; } configure.call({});",
+            true,
+        ),
+    ] {
+        let metadata = !import.ends_with("without metadata");
+        write(
+            "tsconfig.json",
+            &format!(
+                r#"{{"compilerOptions":{{"experimentalDecorators":true,"emitDecoratorMetadata":{metadata}}}}}"#
+            ),
+        );
+        if import == "referenced decorator alias" {
+            write(
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./app.json"}]}"#,
+            );
+            write(
+                "app.json",
+                r#"{"compilerOptions":{"experimentalDecorators":true,"emitDecoratorMetadata":true,"paths":{"@nestjs/typeorm":["./mock"]}},"include":["*.ts"]}"#,
+            );
+            write(
+                "mock.ts",
+                "export const InjectRepository = (_: unknown) => () => {};",
+            );
+        }
+        let routes = match import {
+            "import type" => routes.replace("import { Archive", "import type { Archive"),
+            "explicit without metadata" => {
+                routes.replace("constructor(private", "constructor(@Bind(Catalog) private")
+            }
+            _ => routes.to_owned(),
+        };
+        write("routes.ts", &routes);
+        write(
+            "store.ts",
+            &store.replace(
+                "return this.records",
+                &format!("{before_query} return this.records"),
+            ),
+        );
+        write(
+            "main.ts",
+            &format!(
+                r#"
+import {{Module}} from '@nestjs/common';
+import {{NestFactory}} from '@nestjs/core';
+import {{Archive}} from './store';
+import {{Pages}} from './routes';
+@Module({{controllers: [Pages], providers: [{registered}]}}) class Root {{}}
+NestFactory.create(Root);"#
+            ),
+        );
+        let findings =
+            common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+        let sql_sources: std::collections::BTreeSet<_> = findings
+            .iter()
+            .filter(|f| {
+                f.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+                    && f.id.starts_with("taint-unsanitised-flow")
+            })
+            .map(|f| (f.path.rsplit('/').next().unwrap(), f.line))
+            .collect();
+        let expected = if active && !cfg!(feature = "dynamic") {
+            std::collections::BTreeSet::from([("record-catalog::store.ts", 8)])
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        assert_eq!(
+            sql_sources, expected,
+            "provider registration {registered}, binding {import}, write {before_query}"
+        );
+    }
 }

@@ -70,8 +70,7 @@ fn find_ssa<'a>(
     name: &str,
     container: &str,
 ) -> Option<&'a SsaFuncSummary> {
-    gs.snapshot_ssa()
-        .iter()
+    gs.ssa_entries()
         .find(|(k, _)| k.name == name && k.container == container)
         .map(|(_, s)| s)
 }
@@ -241,6 +240,7 @@ fn audit_a24_typed_call_receivers_sqlite_round_trip() {
         "Caller".to_string(),
         None,
         nyx_scanner::symbol::FuncKind::Function,
+        None,
         summary,
     );
 
@@ -249,8 +249,8 @@ fn audit_a24_typed_call_receivers_sqlite_round_trip() {
 
     let loaded = idx.load_all_ssa_summaries().unwrap();
     assert_eq!(loaded.len(), 1, "exactly one row should survive round-trip");
-    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, summary)
-    let (_, name, _, _, _ns, container, _, _, sum) = &loaded[0];
+    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, summary)
+    let (_, name, _, _, _ns, container, _, _, _, sum) = &loaded[0];
     assert_eq!(name, "doWork");
     assert_eq!(container, "Caller");
     assert_eq!(
@@ -285,6 +285,7 @@ fn audit_a24_empty_typed_call_receivers_round_trips_as_empty() {
         String::new(),
         None,
         nyx_scanner::symbol::FuncKind::Function,
+        None,
         summary,
     );
 
@@ -292,8 +293,8 @@ fn audit_a24_empty_typed_call_receivers_round_trips_as_empty() {
         .unwrap();
 
     let loaded = idx.load_all_ssa_summaries().unwrap();
-    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, summary)
-    let (_, _, _, _, _, _, _, _, sum) = &loaded[0];
+    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, summary)
+    let (_, _, _, _, _, _, _, _, _, sum) = &loaded[0];
     assert!(
         sum.typed_call_receivers.is_empty(),
         "default summary's typed_call_receivers must be empty after round-trip"
@@ -444,10 +445,20 @@ fn audit_n3_zero_match_falls_through_to_today() {
         ..Default::default()
     };
 
+    #[cfg(feature = "dynamic")]
     // Single `process` on `Worker`.  Caller's typed_call_receivers
     // says "Other", there is no such container, so the typed lookup
     // misses and we fall through to today's name-only resolution.
     let worker = make("process", "Worker", "src/worker.rs", 1);
+
+    #[cfg(not(feature = "dynamic"))]
+    // Single `process` on `Worker`.  Caller's typed_call_receivers
+    // says "Other", there is no such container, so the typed lookup
+    // misses and we fall through to today's name-only resolution.
+    // Rust method keys count the `self` formal: a one-argument method call
+    // targets a key of arity 2.
+    let worker = make("process", "Worker", "src/worker.rs", 2);
+
     let caller = FuncSummary {
         name: "drive".into(),
         file_path: "src/main.rs".into(),
@@ -590,8 +601,20 @@ fn audit_r4_arity_filter_still_applies_after_devirt() {
         ..Default::default()
     };
 
+    #[cfg(feature = "dynamic")]
     let one = make("encode", "Codec", "src/codec.rs", 1);
+
+    #[cfg(not(feature = "dynamic"))]
+    // Rust method keys count the `self` formal, so the one- and
+    // two-argument methods have arity 2 and 3.
+    let one = make("encode", "Codec", "src/codec.rs", 2);
+
+    #[cfg(feature = "dynamic")]
     let two = make("encode", "Codec", "src/codec.rs", 2);
+
+    #[cfg(not(feature = "dynamic"))]
+    let two = make("encode", "Codec", "src/codec.rs", 3);
+
     let caller = FuncSummary {
         name: "drive".into(),
         file_path: "src/main.rs".into(),
@@ -638,7 +661,11 @@ fn audit_r4_arity_filter_still_applies_after_devirt() {
         1,
         "R-4: arity filter must narrow to the 2-arg overload; got {targets:?}"
     );
+    #[cfg(feature = "dynamic")]
     assert_eq!(targets[0].arity, Some(2));
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_eq!(targets[0].arity, Some(3));
 }
 
 /// R-6: Anonymous / closure caller without a stable FuncKey must not

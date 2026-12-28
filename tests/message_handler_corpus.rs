@@ -694,7 +694,7 @@ fn detect_collision_fixture_with_receiver(
     receiver_ty: &str,
 ) -> Option<FrameworkBinding> {
     let bytes = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        std::path::Path::new(env!("NYX_TEST_DATA_ROOT"))
             .join("tests/fixtures/fp_guards/broker_adapter_collisions")
             .join(fixture),
     )
@@ -1155,6 +1155,12 @@ mod e2e_phase_20 {
         let mut extra_env = Vec::new();
         for (name, value) in stub_harness.endpoints() {
             extra_env.push((name.to_owned(), value));
+        }
+        if fixture_dir == "pubsub_python" {
+            // Give the test input and its control separate in-process queues.
+            // The gRPC emulator has dedicated publish, delivery, and ack tests.
+            extra_env.push(("NYX_PUBSUB_ENDPOINT".into(), "loopback://pubsub".into()));
+            extra_env.push(("PUBSUB_EMULATOR_HOST".into(), String::new()));
         }
         let opts = SandboxOptions {
             backend: nyx_scanner::dynamic::sandbox::SandboxBackend::Process,

@@ -1,9 +1,8 @@
-use crate::cfg::{Cfg, EdgeKind, NodeInfo, StmtKind};
+use crate::cfg::{Cfg, StmtKind};
 use crate::labels::DataLabel;
 use petgraph::algo::dominators::{Dominators, simple_fast};
 use petgraph::graph::NodeIndex;
-use petgraph::prelude::*;
-use petgraph::visit::Bfs;
+use petgraph::visit::{Bfs, Reversed};
 use std::collections::HashSet;
 
 /// Compute forward dominators from entry.
@@ -11,12 +10,39 @@ pub fn compute_dominators(cfg: &Cfg, entry: NodeIndex) -> Dominators<NodeIndex> 
     simple_fast(cfg, entry)
 }
 
-/// Compute post-dominators by reversing all edges and computing dominators from exit.
-/// Returns None if no Exit node exists.
+/// Compute post-dominators: dominators from the Exit node over the graph with
+/// every edge reversed.  Returns None if no Exit node exists.
+///
+/// `Reversed` walks incoming edges in place, so this is O(N + E) with no copy
+/// of the graph and node indices stay the CFG's own.
 pub fn compute_post_dominators(cfg: &Cfg) -> Option<Dominators<NodeIndex>> {
     let exit = find_exit_node(cfg)?;
-    let reversed = build_reversed_graph(cfg);
-    Some(simple_fast(&reversed, exit))
+    Some(simple_fast(Reversed(cfg), exit))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Post-dominators where every path that leaves the function counts as
+/// reaching Exit, including the paths that end in a call the CFG builder cut
+/// as never returning (`exit(1)`, `os.Exit(1)`), which have no edge to Exit.
+///
+/// Without those edges a node whose every path ends in such a call has no
+/// post-dominator at all, so an if statement in a function that always
+/// ends in `exit` has no join.  Node indices are the CFG's own.  Falls back
+/// to [`compute_post_dominators`] when the CFG has no dead end.
+pub fn compute_post_dominators_with_dead_ends(cfg: &Cfg) -> Option<Dominators<NodeIndex>> {
+    let exit = find_exit_node(cfg)?;
+    let dead_ends: Vec<NodeIndex> = cfg
+        .node_indices()
+        .filter(|&n| n != exit && cfg.neighbors(n).next().is_none())
+        .collect();
+    if dead_ends.is_empty() {
+        return Some(simple_fast(Reversed(cfg), exit));
+    }
+    let mut g = cfg.map(|_, _| (), |_, _| ());
+    for n in dead_ends {
+        g.add_edge(n, exit, ());
+    }
+    Some(simple_fast(Reversed(&g), exit))
 }
 
 /// Reachable node set via BFS from entry.
@@ -66,38 +92,6 @@ pub fn dominates(doms: &Dominators<NodeIndex>, dominator: NodeIndex, target: Nod
         current = idom;
     }
     false
-}
-
-/// Build a reversed copy of the graph (swap edge directions).
-fn build_reversed_graph(cfg: &Cfg) -> Graph<NodeInfo, EdgeKind> {
-    let mut rev = Graph::<NodeInfo, EdgeKind>::with_capacity(cfg.node_count(), cfg.edge_count());
-
-    // Clone nodes (preserving indices)
-    let mut index_map = Vec::with_capacity(cfg.node_count());
-    for idx in cfg.node_indices() {
-        let new_idx = rev.add_node(cfg[idx].clone());
-        index_map.push((idx, new_idx));
-    }
-
-    // Add edges in reverse direction
-    for edge in cfg.edge_references() {
-        let src = edge.source();
-        let tgt = edge.target();
-        // Find the new indices
-        let new_src = index_map
-            .iter()
-            .find(|(old, _)| *old == tgt)
-            .map(|(_, new)| *new)
-            .unwrap();
-        let new_tgt = index_map
-            .iter()
-            .find(|(old, _)| *old == src)
-            .map(|(_, new)| *new)
-            .unwrap();
-        rev.add_edge(new_src, new_tgt, *edge.weight());
-    }
-
-    rev
 }
 
 /// Compute shortest distance (in hops) from `from` to `to`.

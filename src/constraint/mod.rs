@@ -23,8 +23,9 @@
 //!   detection walks at most 4 hops. Longer chains are missed (conservative).
 //! - **No cast/conversion modeling.** `parseInt`, `int()`, `parseFloat`
 //!   etc. yield Top for the result's ValueFact.
-//! - **BoolTest is conservative.** Does not infer NonNull from truthiness
-//!   unless value is known boolean-typed.
+//! - **BoolTest is conservative.** Refines only known boolean-typed values:
+//!   a truthy test gives `true` and non-null, a falsy test gives `false`
+//!   only when the value cannot be null.
 //! - **Variable resolution approximation.** Reaching definitions resolved
 //!   via value_defs scan; may be imprecise in complex CFG shapes without
 //!   full dominator tree walk.
@@ -55,5 +56,5 @@ pub use solver::{is_satisfiable, refine_env};
 /// The legacy `NYX_CONSTRAINT` env var is consulted only when no runtime has
 /// been installed (library use / legacy tests).
 pub fn is_enabled() -> bool {
-    crate::utils::analysis_options::current().constraint_solving
+    crate::utils::analysis_options::constraint_solving()
 }

@@ -44,44 +44,9 @@ fn byte_offset_to_line(bytes: &[u8], offset: usize) -> usize {
 //  Cap → human-readable names
 
 fn cap_names(c: Cap) -> Vec<String> {
-    let mut names = Vec::new();
-    if c.contains(Cap::ENV_VAR) {
-        names.push("ENV_VAR".into());
-    }
-    if c.contains(Cap::HTML_ESCAPE) {
-        names.push("HTML_ESCAPE".into());
-    }
-    if c.contains(Cap::SHELL_ESCAPE) {
-        names.push("SHELL_ESCAPE".into());
-    }
-    if c.contains(Cap::URL_ENCODE) {
-        names.push("URL_ENCODE".into());
-    }
-    if c.contains(Cap::JSON_PARSE) {
-        names.push("JSON_PARSE".into());
-    }
-    if c.contains(Cap::FILE_IO) {
-        names.push("FILE_IO".into());
-    }
-    if c.contains(Cap::FMT_STRING) {
-        names.push("FMT_STRING".into());
-    }
-    if c.contains(Cap::SQL_QUERY) {
-        names.push("SQL_QUERY".into());
-    }
-    if c.contains(Cap::DESERIALIZE) {
-        names.push("DESERIALIZE".into());
-    }
-    if c.contains(Cap::SSRF) {
-        names.push("SSRF".into());
-    }
-    if c.contains(Cap::CODE_EXEC) {
-        names.push("CODE_EXEC".into());
-    }
-    if c.contains(Cap::CRYPTO) {
-        names.push("CRYPTO".into());
-    }
-    names
+    // Every named flag, in declaration order, so a cap added to `Cap` shows
+    // up here without a second list to keep in step.
+    c.iter_names().map(|(name, _)| name.to_owned()).collect()
 }
 
 fn label_str(l: &DataLabel) -> String {
@@ -1173,12 +1138,15 @@ fn type_kind_tag(k: &TypeKind) -> String {
         TypeKind::HttpResponse => "HttpResponse".into(),
         TypeKind::DatabaseConnection => "DatabaseConnection".into(),
         TypeKind::FileHandle => "FileHandle".into(),
+        TypeKind::JavaIoFile => "JavaIoFile".into(),
+        TypeKind::PathlibPath => "PathlibPath".into(),
         TypeKind::Url => "Url".into(),
         TypeKind::HttpClient => "HttpClient".into(),
         TypeKind::LocalCollection => "LocalCollection".into(),
         TypeKind::RequestBuilder => "RequestBuilder".into(),
         TypeKind::JpaCriteriaQuery => "JpaCriteriaQuery".into(),
         TypeKind::LdapClient => "LdapClient".into(),
+        TypeKind::Ldap3Connection => "Ldap3Connection".into(),
         TypeKind::XPathClient => "XPathClient".into(),
         TypeKind::XmlParser => "XmlParser".into(),
         TypeKind::Template => "Template".into(),
@@ -1197,7 +1165,9 @@ fn type_kind_tag(k: &TypeKind) -> String {
         TypeKind::SqlxDb => "SqlxDb".into(),
         TypeKind::HibernateSession => "HibernateSession".into(),
         TypeKind::ProcessBuilder => "ProcessBuilder".into(),
+        TypeKind::StringBuilder => "StringBuilder".into(),
         TypeKind::Runtime => "Runtime".into(),
+        TypeKind::JdbcTemplate => "JdbcTemplate".into(),
     }
 }
 
@@ -1538,6 +1508,7 @@ pub fn analyse_function_taint(
     let interner = SymbolInterner::default();
     let empty_interop = vec![];
 
+    #[cfg(feature = "dynamic")]
     let transfer = SsaTaintTransfer {
         lang,
         namespace: "",
@@ -1572,12 +1543,56 @@ pub fn analyse_function_taint(
         },
         static_map: None,
         auto_seed_handler_params: matches!(lang, Lang::JavaScript | Lang::TypeScript),
-        cross_file_bodies: global_summaries.and_then(|gs| gs.bodies_by_key()),
+        cross_file_bodies: global_summaries,
         pointer_facts: None,
         cross_package_imports: None,
         entry_kind: None,
         param_route_capture: None,
         recording_summary: false,
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    let transfer = SsaTaintTransfer {
+        lang,
+        namespace: "",
+        interner: &interner,
+        local_summaries: summaries,
+        global_summaries,
+        interop_edges: &empty_interop,
+        owner_body_id: crate::cfg::BodyId(0),
+        parent_body_id: None,
+        global_seed: None,
+        param_seed: None,
+        receiver_seed: None,
+        const_values: Some(&opt.const_values),
+        type_facts: Some(&opt.type_facts),
+        xml_parser_config: Some(&opt.xml_parser_config),
+        xpath_config: Some(&opt.xpath_config),
+        ssa_summaries: None,
+        extra_labels: None,
+        callee_bodies: None,
+        inline_cache: None,
+        base_aliases: Some(&opt.alias_result),
+        context_depth: 0,
+        callback_bindings: None,
+        points_to: Some(&opt.points_to),
+        dynamic_pts: None,
+        import_bindings: None,
+        promisify_aliases: None,
+        module_aliases: if opt.module_aliases.is_empty() {
+            None
+        } else {
+            Some(&opt.module_aliases)
+        },
+        static_map: None,
+        auto_seed_handler_params: matches!(lang, Lang::JavaScript | Lang::TypeScript),
+        cross_file_bodies: global_summaries,
+        pointer_facts: None,
+        cross_package_imports: None,
+        entry_kind: None,
+        param_route_capture: None,
+        recording_summary: false,
+        field_seed: None,
     };
 
     crate::taint::ssa_transfer::run_ssa_taint_full_with_exits(ssa, cfg, &transfer)
@@ -1730,7 +1745,9 @@ fn format_condition_expr(cond: &ConditionExpr) -> String {
                 format!("typeof v{} !== \"{}\"", var.0, type_name)
             }
         }
-        ConditionExpr::BoolTest { var } => format!("v{}", var.0),
+        ConditionExpr::BoolTest { var, negated } => {
+            format!("{}v{}", if *negated { "!" } else { "" }, var.0)
+        }
         ConditionExpr::Unknown => "?".to_string(),
     }
 }
@@ -1754,14 +1771,50 @@ mod tests {
     use crate::utils::config::Config;
 
     #[test]
+    fn cap_names_covers_every_cap() {
+        let names = cap_names(Cap::all());
+        assert_eq!(names.len(), Cap::all().bits().count_ones() as usize);
+        for name in [
+            "UNAUTHORIZED_ID",
+            "DATA_EXFIL",
+            "HEADER_INJECTION",
+            "OPEN_REDIRECT",
+            "PROTOTYPE_POLLUTION",
+            "NOSQL_QUERY",
+            "LOG_INJECTION",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
+        }
+        assert_eq!(
+            label_str(&DataLabel::Sink(Cap::SSRF | Cap::OPEN_REDIRECT)),
+            "Sink(SSRF|OPEN_REDIRECT)"
+        );
+        assert!(cap_names(Cap::empty()).is_empty());
+    }
+
+    #[test]
     fn taint_debug_uses_exit_states_for_single_block_flows() {
+        let _policy = crate::utils::analysis_options::attacker_environment_fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.js");
+        #[cfg(feature = "dynamic")]
         std::fs::write(
             &path,
             r#"
 function demo() {
   const cmd = process.env.CRON_JOB_CMD;
+  eval(cmd);
+}
+"#,
+        )
+        .unwrap();
+
+        #[cfg(not(feature = "dynamic"))]
+        std::fs::write(
+            &path,
+            r#"
+function demo() {
+  const cmd = req.query.CRON_JOB_CMD;
   eval(cmd);
 }
 "#,
@@ -1810,13 +1863,27 @@ function demo() {
 
     #[test]
     fn taint_view_without_global_summaries_marks_no_cross_file_context() {
+        let _policy = crate::utils::analysis_options::attacker_environment_fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("local.js");
+        #[cfg(feature = "dynamic")]
         std::fs::write(
             &path,
             r#"
 function sink() {
   const x = process.env.SECRET;
+  eval(x);
+}
+"#,
+        )
+        .unwrap();
+
+        #[cfg(not(feature = "dynamic"))]
+        std::fs::write(
+            &path,
+            r#"
+function sink() {
+  const x = req.query.SECRET;
   eval(x);
 }
 "#,
@@ -1889,17 +1956,21 @@ function consume() {
             None,
             crate::symbol::FuncKind::Function,
         );
+        #[cfg(feature = "dynamic")]
         global.insert_ssa(
             key,
             crate::summary::ssa_summary::SsaFuncSummary {
+                selector: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: crate::labels::Cap::all(),
                 param_to_sink_param: vec![],
                 param_container_to_return: vec![],
                 param_to_container_store: vec![],
+                reference_writes: Default::default(),
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1923,8 +1994,49 @@ function consume() {
             },
         );
 
+        #[cfg(not(feature = "dynamic"))]
+        global.insert_ssa(
+            key,
+            crate::summary::ssa_summary::SsaFuncSummary {
+                selector: None,
+                param_to_return: vec![],
+                param_to_sink: vec![],
+                source_caps: crate::labels::Cap::all(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                reference_writes: Default::default(),
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
         let cross_file = !global.is_empty();
-        let ssa_avail = !global.snapshot_ssa().is_empty();
+        let ssa_avail = global.ssa_len() > 0;
 
         let (events, _entry_states, exit_states) = analyse_function_taint(
             &ssa,
@@ -2077,6 +2189,7 @@ async function recentAuditLogs() {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let facts = analyse_body(&body, BodyId(0));

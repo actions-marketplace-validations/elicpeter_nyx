@@ -7,7 +7,7 @@
 //!   `abstract_state`.
 //! * [`BindingKey`] / [`seed_lookup`] for cross-body taint seeding.
 //! * Observability globals and overrides for worklist iterations and
-//!   origin truncation (`MAX_ORIGINS`, `WORKLIST_SAFETY_CAP`, etc.).
+//!   origin truncation (`MAX_ORIGINS`, `DEFAULT_WORKLIST_LIMIT`, etc.).
 //! * The merge-join helpers used by [`Lattice::join`] / [`Lattice::leq`].
 
 use crate::abstract_interp::{self, AbstractState};
@@ -32,13 +32,6 @@ use std::sync::Arc;
 // `engine_notes_tests.rs` can force a tiny cap to trigger truncation
 // on small fixtures.
 
-/// Default safety cap on taint worklist iterations.  Deliberately large so
-/// well-formed programs never hit it; the cap exists to bound adversarial
-/// inputs that would otherwise loop forever.  Observable and override-able
-/// via [`set_worklist_cap_override`] / [`max_worklist_iterations`] for
-/// tests; production behaviour unchanged.
-pub(super) const WORKLIST_SAFETY_CAP: usize = 100_000;
-
 static WORKLIST_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 /// Records the MAX iteration count observed across every
@@ -54,7 +47,7 @@ pub(super) static MAX_WORKLIST_ITERATIONS: std::sync::atomic::AtomicUsize =
 pub(super) static WORKLIST_CAP_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Test-only override for [`WORKLIST_SAFETY_CAP`].  `cap = 0` restores the
+/// Test-only override for the configured worklist budget.  `cap = 0` restores the
 /// default.  Intended exclusively for the engine-notes regression tests
 /// that need to force a worklist cap-hit on tiny fixtures.
 #[doc(hidden)]
@@ -64,7 +57,11 @@ pub fn set_worklist_cap_override(cap: usize) {
 
 pub(super) fn effective_worklist_cap() -> usize {
     let o = WORKLIST_CAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-    if o == 0 { WORKLIST_SAFETY_CAP } else { o }
+    if o == 0 {
+        crate::utils::analysis_options::worklist_limit()
+    } else {
+        o
+    }
 }
 
 /// Observability hook: records the max iteration count used by any
@@ -119,7 +116,7 @@ pub(super) fn effective_max_origins() -> usize {
     if o != 0 {
         return o;
     }
-    crate::utils::analysis_options::current().max_origins as usize
+    crate::utils::analysis_options::max_origins() as usize
 }
 
 /// Observability: total origins dropped by the engine since the most
@@ -178,6 +175,13 @@ thread_local! {
     /// `TaintSuppressionCtx::build`.
     static ALL_VALIDATED_SPANS: RefCell<std::collections::HashSet<(usize, usize)>> =
         RefCell::new(std::collections::HashSet::new());
+
+    /// File-level map of sink CFG-node spans the SSA engine reached with no
+    /// attacker-capable taint but with operator-config taint
+    /// (`Cap::OPERATOR_CONFIG`, an environment read) in a payload position.
+    /// See [`OperatorSinkFact`].  Same lifecycle as `ALL_VALIDATED_SPANS`.
+    static OPERATOR_SINK_FACTS: RefCell<std::collections::HashMap<(usize, usize), OperatorSinkFact>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 /// Record an engine note for the body currently being analysed.  Safe to
@@ -239,11 +243,54 @@ pub(crate) fn record_all_validated_span(span: (usize, usize)) {
     });
 }
 
-/// Reset the file-level all-validated sink-span set.  Called at the
-/// start of `analyse_file` alongside `reset_path_safe_suppressed_spans`
-/// so each file scan starts clean.
+/// Reset the file-level all-validated sink-span set and the operator-only
+/// sink spans.  Called at the start of `analyse_file` alongside
+/// `reset_path_safe_suppressed_spans` so each file scan starts clean.
 pub fn reset_all_validated_spans() {
     ALL_VALIDATED_SPANS.with(|c| c.borrow_mut().clear());
+    OPERATOR_SINK_FACTS.with(|c| c.borrow_mut().clear());
+}
+
+/// What the SSA engine saw at a sink that operator-config taint reached and
+/// no attacker taint did.
+#[derive(Clone, Debug)]
+pub struct OperatorSinkFact {
+    /// Sink caps evaluated at the span.
+    pub caps: crate::labels::Cap,
+    /// True when, in every evaluation, each payload input traced back to a
+    /// constant or a proven operator-config read.  False as soon as one
+    /// evaluation met any other value.
+    pub operator_only: bool,
+    /// True when, in some evaluation, the operator-config value reached the
+    /// payload without passing a sanitizer for the sink's caps: the case in
+    /// which an environment read produced a taint finding before.
+    pub unsanitized: bool,
+}
+
+/// Record one evaluation of a sink reached only by operator-config taint
+/// (see `OPERATOR_SINK_FACTS`).  Repeated evaluations of the same span union
+/// their caps, and the span stays operator-only only when every evaluation
+/// proved it.  Cleared by [`reset_all_validated_spans`].
+pub(crate) fn record_operator_sink_fact(span: (usize, usize), fact: OperatorSinkFact) {
+    OPERATOR_SINK_FACTS.with(|c| {
+        let mut map = c.borrow_mut();
+        match map.get_mut(&span) {
+            Some(prev) => {
+                prev.caps |= fact.caps;
+                prev.operator_only &= fact.operator_only;
+                prev.unsanitized |= fact.unsanitized;
+            }
+            None => {
+                map.insert(span, fact);
+            }
+        }
+    });
+}
+
+/// Copy of the file-level operator-config sink facts.  Read, not drained:
+/// both the structural dedup and AST-pattern suppression consult it.
+pub fn operator_sink_facts() -> std::collections::HashMap<(usize, usize), OperatorSinkFact> {
+    OPERATOR_SINK_FACTS.with(|c| c.borrow().clone())
 }
 
 /// Take the file-level all-validated sink-span set, leaving it empty.
@@ -350,10 +397,18 @@ pub struct SsaTaintState {
     /// Per-SSA-value taint, sorted by SsaValue for O(n) merge-join.
     pub values: SmallVec<[(SsaValue, VarTaint); 16]>,
     /// Variables validated on ALL paths (intersection on join). Keyed by SymbolId.
+    ///
+    /// A bit speaks for the latest SSA value of that name: a definition that
+    /// does not read the old value clears it before the op runs (see
+    /// `kill_redefined_symbol_facts`), so `x = req.query.other` after a guard
+    /// on `x` starts unvalidated.
     pub validated_must: SmallBitSet,
     /// Variables validated on ANY path (union on join). Keyed by SymbolId.
     pub validated_may: SmallBitSet,
     /// Per-variable predicate summary (sorted by SymbolId, intersection on join).
+    /// Dropped for a name whenever it is redefined, and the bits state a fact
+    /// about the value (null, error present, empty) whichever operator the
+    /// condition used.
     pub predicates: SmallVec<[(SymbolId, PredicateSummary); 4]>,
     /// Per-heap-object taint: container contents taint tracked through
     /// abstract heap identity. Separate from `values` so container taint
@@ -408,6 +463,8 @@ pub struct SsaTaintState {
     /// `validated_must` / `validated_may` flags so validation flows
     /// through abstract field / element identity.
     pub field_taint: SmallVec<[(FieldTaintKey, FieldCell); 4]>,
+    /// Exact local ConfigParser options. Only allocated for modeled calls.
+    pub(super) config_options: Option<Arc<super::python_config::ConfigOptions>>,
 }
 
 impl SsaTaintState {
@@ -429,6 +486,7 @@ impl SsaTaintState {
                 None
             },
             field_taint: SmallVec::new(),
+            config_options: None,
         }
     }
 
@@ -536,6 +594,8 @@ impl Lattice for SsaTaintState {
             _ => None,
         };
         let field_taint = merge_join_field_taint(&self.field_taint, &other.field_taint);
+        let config_options =
+            super::python_config::join(self.config_options.as_ref(), other.config_options.as_ref());
         SsaTaintState {
             values,
             validated_must,
@@ -545,6 +605,7 @@ impl Lattice for SsaTaintState {
             path_env,
             abstract_state,
             field_taint,
+            config_options,
         }
     }
 
@@ -562,6 +623,12 @@ impl Lattice for SsaTaintState {
             return false;
         }
         if !field_taint_leq(&self.field_taint, &other.field_taint) {
+            return false;
+        }
+        if !super::python_config::leq(
+            self.config_options.as_deref(),
+            other.config_options.as_deref(),
+        ) {
             return false;
         }
         // path_env: None (Top) ≥ everything; Some(a) ≤ None only if a is Top-equivalent
@@ -803,6 +870,16 @@ pub(crate) fn push_origin_bounded(
     target: &mut SmallVec<[TaintOrigin; 2]>,
     new: TaintOrigin,
 ) -> bool {
+    push_origin_bounded_with_cap(target, new, effective_max_origins())
+}
+
+/// [`push_origin_bounded`] with the cap already resolved, so loops that
+/// push many origins read it once instead of once per push.
+fn push_origin_bounded_with_cap(
+    target: &mut SmallVec<[TaintOrigin; 2]>,
+    new: TaintOrigin,
+    cap: usize,
+) -> bool {
     // Identity check: same node counts as the same origin.  We keep
     // node-only dedup to match [`ssa_vars_leq`], which compares origin
     // sets by node membership, widening dedup here without tightening
@@ -811,7 +888,6 @@ pub(crate) fn push_origin_bounded(
         return true;
     }
 
-    let cap = effective_max_origins();
     let new_key = origin_sort_key(&new);
 
     if target.len() < cap {
@@ -860,17 +936,35 @@ pub(super) fn merge_origins(
     a: &SmallVec<[TaintOrigin; 2]>,
     b: &SmallVec<[TaintOrigin; 2]>,
 ) -> SmallVec<[TaintOrigin; 2]> {
+    let cap = effective_max_origins();
+
+    // Steady-state fast path: a converged worklist join mostly merges a
+    // set with one of its own subsets.  When `a` is already a strictly
+    // sorted, node-unique list within the cap and every node of `b` is in
+    // `a`, folding both through `push_origin_bounded` would rebuild `a`
+    // unchanged with no drops, so hand `a` back directly.
+    if a.len() <= cap
+        && b.iter().all(|o| a.iter().any(|x| x.node == o.node))
+        && a.windows(2)
+            .all(|w| origin_sort_key(&w[0]) < origin_sort_key(&w[1]))
+        && a.iter()
+            .enumerate()
+            .all(|(i, x)| a[..i].iter().all(|y| y.node != x.node))
+    {
+        return a.clone();
+    }
+
     // Seed the result with `a`, but re-sort defensively in case the
     // caller constructed `a` through non-bounded paths.  Historically
     // every write goes through `push_origin_bounded` (or `merge_origins`
     // itself), so this resort is a no-op on the steady state but costs
-    // nothing at cap sizes ≤ 32.
+    // nothing at cap sizes <= 32.
     let mut merged: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
     for o in a.iter().copied() {
-        push_origin_bounded(&mut merged, o);
+        push_origin_bounded_with_cap(&mut merged, o, cap);
     }
     for o in b.iter().copied() {
-        push_origin_bounded(&mut merged, o);
+        push_origin_bounded_with_cap(&mut merged, o, cap);
     }
     merged
 }
@@ -889,17 +983,8 @@ fn ssa_vars_leq(a: &[(SsaValue, VarTaint)], b: &[(SsaValue, VarTaint)]) -> bool 
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
-                if a[i].1.caps & b[j].1.caps != a[i].1.caps {
+                if !var_taint_leq(&a[i].1, &b[j].1) {
                     return false;
-                }
-                // uses_summary is monotone: a.uses_summary ≤ b.uses_summary
-                if a[i].1.uses_summary && !b[j].1.uses_summary {
-                    return false;
-                }
-                for orig in &a[i].1.origins {
-                    if !b[j].1.origins.iter().any(|o| o.node == orig.node) {
-                        return false;
-                    }
                 }
                 i += 1;
                 j += 1;
@@ -907,6 +992,14 @@ fn ssa_vars_leq(a: &[(SsaValue, VarTaint)], b: &[(SsaValue, VarTaint)]) -> bool 
         }
     }
     true
+}
+
+pub(super) fn var_taint_leq(a: &VarTaint, b: &VarTaint) -> bool {
+    b.caps.contains(a.caps)
+        && (!a.uses_summary || b.uses_summary)
+        && a.origins
+            .iter()
+            .all(|origin| b.origins.iter().any(|other| other.node == origin.node))
 }
 
 /// Merge-join predicate summaries with intersection semantics.

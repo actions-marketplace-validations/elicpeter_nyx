@@ -1,3 +1,5 @@
+pub mod project;
+
 use crate::cli::OutputFormat;
 use crate::errors::NyxResult;
 use crate::labels::Cap;
@@ -82,6 +84,8 @@ pub enum CapName {
     Ssti,
     Xxe,
     PrototypePollution,
+    LogInjection,
+    TrustBoundary,
     All,
 }
 
@@ -110,6 +114,8 @@ impl CapName {
             Self::Ssti => Cap::SSTI,
             Self::Xxe => Cap::XXE,
             Self::PrototypePollution => Cap::PROTOTYPE_POLLUTION,
+            Self::LogInjection => Cap::LOG_INJECTION,
+            Self::TrustBoundary => Cap::TRUST_BOUNDARY,
             Self::All => Cap::all(),
         }
     }
@@ -139,6 +145,8 @@ impl fmt::Display for CapName {
             Self::Ssti => write!(f, "ssti"),
             Self::Xxe => write!(f, "xxe"),
             Self::PrototypePollution => write!(f, "prototype_pollution"),
+            Self::LogInjection => write!(f, "log_injection"),
+            Self::TrustBoundary => write!(f, "trust_boundary"),
             Self::All => write!(f, "all"),
         }
     }
@@ -169,13 +177,15 @@ impl FromStr for CapName {
             "ssti" | "template_injection" => Ok(Self::Ssti),
             "xxe" => Ok(Self::Xxe),
             "prototype_pollution" | "proto_pollution" => Ok(Self::PrototypePollution),
+            "log_injection" => Ok(Self::LogInjection),
+            "trust_boundary" | "trustbound" => Ok(Self::TrustBoundary),
             "all" => Ok(Self::All),
             _ => Err(format!(
                 "invalid cap name: {s:?} (expected env_var, html_escape, shell_escape, \
                  url_encode, json_parse, file_io, fmt_string, sql_query, deserialize, \
                  ssrf, code_exec, crypto, unauthorized_id, data_exfil, ldap_injection, \
                  xpath_injection, header_injection, open_redirect, ssti, xxe, \
-                 prototype_pollution, all)"
+                 prototype_pollution, trust_boundary, log_injection, all)"
             )),
         }
     }
@@ -388,9 +398,22 @@ impl Default for DatabaseConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ModelGapReport {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) written: std::sync::Arc<std::sync::OnceLock<same_file::Handle>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct OutputConfig {
+    /// CLI-only destination. A project configuration cannot request file writes.
+    #[serde(skip)]
+    pub model_gaps: Option<ModelGapReport>,
+    /// Include portable fingerprints in CLI JSON.
+    #[serde(skip)]
+    pub fingerprints: bool,
+
     /// The default output format.
     pub default_format: OutputFormat,
 
@@ -486,6 +509,8 @@ fn default_show_chain_constituents() -> bool {
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
+            model_gaps: None,
+            fingerprints: false,
             default_format: OutputFormat::Console,
             quiet: false,
             max_results: None,
@@ -583,11 +608,50 @@ pub struct ConfigLabelRule {
     pub case_sensitive: bool,
 }
 
+/// Describe which explicit argument positions can contribute to the return value
+/// of an otherwise unmodeled call.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionModel {
+    pub function: String,
+    pub returns_from: Vec<usize>,
+}
+
+pub(super) fn validate_models(lang: &str, models: &[FunctionModel]) -> Result<(), String> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    if crate::symbol::Lang::from_slug(lang).is_none_or(|value| value.as_str() != lang) {
+        return Err(format!("expected a supported language slug, got {lang:?}"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for model in models {
+        let name = model.function.as_str();
+        if !crate::labels::is_qualified_call_name(name) || !names.insert(name) {
+            return Err(format!("expected a unique function name, got {name:?}"));
+        }
+        let mut positions = std::collections::HashSet::new();
+        if model.returns_from.is_empty()
+            || !model
+                .returns_from
+                .iter()
+                .all(|position| positions.insert(position))
+        {
+            return Err(format!(
+                "{name:?} needs a nonempty list of distinct positions in returns_from"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Per-language analysis configuration from config file.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct LanguageAnalysisConfig {
     pub rules: Vec<ConfigLabelRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<FunctionModel>,
     pub terminators: Vec<String>,
     pub event_handlers: Vec<String>,
     pub auth: AuthAnalysisConfig,
@@ -920,6 +984,8 @@ fn builtin_profile(name: &str) -> Option<ScanProfile> {
 #[serde(default)]
 #[derive(Default)]
 pub struct Config {
+    #[serde(skip_serializing_if = "project::Policy::is_empty")]
+    pub policy: project::Policy,
     pub scanner: ScannerConfig,
     pub database: DatabaseConfig,
     pub output: OutputConfig,
@@ -951,14 +1017,112 @@ pub struct Config {
     /// pre-resolver behaviour" rather than as a hard error.
     #[serde(skip)]
     pub module_graph: Option<std::sync::Arc<crate::resolve::ModuleGraph>>,
+    /// Request contracts tied to the selected JavaScript route files.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Unexported Go signing keys with a complete package-use snapshot.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub go_private_keys: Option<std::sync::Arc<crate::cfg::GoPrivateKeys>>,
+    /// Flask parser and response settings on applications that register a blueprint.
+    #[cfg(not(feature = "dynamic"))]
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub flask_registrations: Option<std::sync::Arc<crate::cfg::FlaskRegistrations>>,
+    /// Package declarations visible across the selected Go source files.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub go_mongo_packages: Option<std::sync::Arc<crate::cfg::MongoPackages>>,
+    /// C++ default arguments from declarations visible to each caller.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cpp_variadic_defaults: Option<std::sync::Arc<crate::cfg::CppVariadicDefaults>>,
+    /// C++ reference parameters declared in selected project headers.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cpp_reference_headers: Option<std::sync::Arc<crate::cfg::CppReferenceHeaders>>,
+    /// Preprocessor declarations in headers selected by the current scan.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub callback_macro_headers: Option<std::sync::Arc<crate::cfg::CallbackMacroHeaders>>,
+    /// External crate names visible to Rust AST rules.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub rust_crate_scopes: Option<std::sync::Arc<crate::ast::RustCrateScopes>>,
+    /// Rust files textually included into another scope. None means include targets are unknown.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub rust_include_paths: Option<std::sync::Arc<std::collections::BTreeSet<std::path::PathBuf>>>,
+    /// Literal Java classpath resources discovered in the current scan.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub java_resources: Option<std::sync::Arc<crate::utils::java_resources::JavaResources>>,
 }
 
 impl Config {
+    /// Key for the per-file results the analysis index caches (function
+    /// and SSA summaries, SSA bodies, auth facts, AST issue rows).  It
+    /// covers every input besides the file's own bytes that changes those
+    /// results: the engine build, custom label rules, engine options,
+    /// detector options, the detected frameworks and the scanner switches
+    /// that gate analyses or severities.  The index drops its cache when the
+    /// key changes, so editing `nyx.conf` or adding a framework to a
+    /// manifest does not leave unchanged files on stale summaries.
+    pub fn analysis_cache_key(&self) -> String {
+        let mut frameworks: Vec<String> = self
+            .framework_ctx
+            .iter()
+            .flat_map(|fw| fw.frameworks.iter().map(|f| format!("{f:?}")))
+            .collect();
+        frameworks.sort();
+        frameworks.dedup();
+        let mut inspected: Vec<&str> = self
+            .framework_ctx
+            .iter()
+            .flat_map(|fw| fw.inspected_langs.iter().copied())
+            .collect();
+        inspected.sort_unstable();
+        // `serde_json::Value` objects are key-sorted maps, so the encoding
+        // does not depend on `HashMap` iteration order.
+        let inputs = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "source": env!("NYX_SOURCE_ID"),
+            "rules": &self.analysis,
+            "engine": crate::utils::analysis_options::current(),
+            "detectors": &self.detectors,
+            "mode": self.scanner.mode,
+            "min_severity": self.scanner.min_severity,
+            "include_nonprod": self.scanner.include_nonprod,
+            "state": self.scanner.enable_state_analysis,
+            "auth": self.scanner.enable_auth_analysis,
+            "auth_as_taint": self.scanner.enable_auth_as_taint,
+            "frameworks": frameworks,
+            "inspected_langs": inspected,
+            "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "go_private_keys": self.go_private_keys.as_deref().map(|keys| keys.fingerprint()),
+            "cpp_variadic_defaults": self.cpp_variadic_defaults.as_deref().map(|p| p.fingerprint()),
+            "cpp_reference_headers": self.cpp_reference_headers.as_deref().map(|p| p.fingerprint()),
+            "callback_macro_headers": self.callback_macro_headers.as_deref().map(|p| p.fingerprint()),
+            "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
+            "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
+            "rust_crate_scopes": self.rust_crate_scopes.as_deref().map(|s| s.fingerprint()),
+            "rust_include_paths": self.rust_include_paths.as_deref().map(|paths| paths.iter()
+                .map(|p| p.as_os_str().as_encoded_bytes()).collect::<Vec<_>>()),
+            "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
+        });
+        let mut hash = blake3::Hasher::new();
+        hash.update(inputs.to_string().as_bytes());
+        #[cfg(not(feature = "dynamic"))]
+        if let Some(registrations) = self.flask_registrations.as_deref() {
+            hash.update(&registrations.fingerprint().to_le_bytes());
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
     /// Load config and return `(config, optional_note)`.
     ///
-    /// The note is a formatted status message about which config file was
-    /// loaded (or that defaults are in use).  The caller decides whether to
-    /// print it based on output format / quiet mode.
+    /// The note identifies the user configuration file, when present.
     pub fn load(config_dir: &Path) -> NyxResult<(Self, Option<String>)> {
         let mut config = Config::default();
 
@@ -975,23 +1139,12 @@ impl Config {
             config = merge_configs(config, user_config);
 
             Some(format!(
-                "{}: Loaded user config from: {}\n",
-                style("note").green().bold(),
-                style(user_config_path.display())
-                    .underlined()
-                    .white()
-                    .bold()
+                "{} {}\n",
+                style("Config:").cyan().bold().for_stderr(),
+                user_config_path.display()
             ))
         } else {
-            Some(format!(
-                "{}: Using {} configuration.\n      Create file in '{}' to customize.\n",
-                style("note").green().bold(),
-                style("default").bold(),
-                style(user_config_path.display())
-                    .underlined()
-                    .white()
-                    .bold()
-            ))
+            None
         };
 
         config
@@ -1137,6 +1290,49 @@ impl Config {
             });
         }
 
+        if let Err(message) = self.policy.validate() {
+            errors.push(ConfigError {
+                section: "policy".into(),
+                field: "validation".into(),
+                message,
+                kind: ConfigErrorKind::InvalidValue,
+            });
+        }
+        let cap = crate::utils::analysis_options::DEFAULT_WORKLIST_LIMIT;
+        if !(1..=cap).contains(&self.analysis.engine.max_worklist_iterations) {
+            errors.push(ConfigError {
+                section: "analysis.engine".into(),
+                field: "max_worklist_iterations".into(),
+                message: format!("must be between 1 and {cap}"),
+                kind: ConfigErrorKind::OutOfRange,
+            });
+        }
+        if self
+            .scanner
+            .max_file_size_mb
+            .into_iter()
+            .chain(self.profiles.values().filter_map(|p| p.max_file_size_mb))
+            .any(|n| n > u64::MAX / 1_048_576)
+        {
+            errors.push(ConfigError {
+                section: "scanner".into(),
+                field: "max_file_size_mb".into(),
+                message: "size in bytes would overflow".into(),
+                kind: ConfigErrorKind::OutOfRange,
+            });
+        }
+
+        for (language, rules) in &self.analysis.languages {
+            if let Err(message) = validate_models(language, &rules.models) {
+                errors.push(ConfigError {
+                    section: format!("analysis.languages.{language}"),
+                    field: "models".into(),
+                    kind: ConfigErrorKind::InvalidValue,
+                    message,
+                });
+            }
+        }
+
         // --- profiles ---
         for name in self.profiles.keys() {
             if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1171,6 +1367,7 @@ fn create_example_config(config_dir: &Path) -> NyxResult<()> {
 /// Merge user config into default config, preserving defaults where the user didn't
 /// supply new exclusions and overriding everything else.
 pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
+    default.policy = user.policy;
     // --- ScannerConfig ---
     default.scanner.mode = user.scanner.mode;
     default.scanner.min_severity = user.scanner.min_severity;
@@ -1227,6 +1424,7 @@ pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     default.output.max_low_per_file = user.output.max_low_per_file;
     default.output.max_low_per_rule = user.output.max_low_per_rule;
     default.output.rollup_examples = user.output.rollup_examples;
+    default.output.show_chain_constituents = user.output.show_chain_constituents;
 
     // --- PerformanceConfig ---
     default.performance.max_depth = user.performance.max_depth;
@@ -1269,8 +1467,11 @@ pub(crate) fn merge_configs(mut default: Config, user: Config) -> Config {
     // serde-merged with defaults (via #[serde(default)] per field), so any
     // omitted field retains the release default.
     default.analysis.engine = user.analysis.engine;
+    default.analysis.disabled_rules = user.analysis.disabled_rules;
     for (lang, user_lang_cfg) in user.analysis.languages {
         let entry = default.analysis.languages.entry(lang).or_default();
+
+        entry.models = user_lang_cfg.models;
 
         // Union-merge rules with dedup
         for rule in user_lang_cfg.rules {
@@ -1397,11 +1598,57 @@ fn merge_configs_dedupes_and_keeps_order() {
 }
 
 #[test]
+fn analysis_cache_key_tracks_settings_that_change_per_file_results() {
+    let base = Config::default();
+    let key = base.analysis_cache_key();
+    assert_eq!(key, Config::default().analysis_cache_key(), "deterministic");
+
+    // Output-only settings do not touch the cached analysis.
+    let mut output_only = Config::default();
+    output_only.output.max_results = Some(3);
+    output_only.performance.worker_threads = Some(1);
+    assert_eq!(output_only.analysis_cache_key(), key);
+
+    let mut custom_sink = Config::default();
+    custom_sink.analysis.languages.insert(
+        "python".into(),
+        LanguageAnalysisConfig {
+            rules: vec![ConfigLabelRule {
+                matchers: vec!["my_exec".into()],
+                kind: RuleKind::Sink,
+                cap: CapName::ShellEscape,
+                case_sensitive: false,
+            }],
+            ..Default::default()
+        },
+    );
+    assert_ne!(custom_sink.analysis_cache_key(), key);
+
+    let flask = Config {
+        framework_ctx: Some(crate::utils::project::FrameworkContext {
+            frameworks: vec![crate::utils::project::DetectedFramework::Flask],
+            inspected_langs: ["python"].into_iter().collect(),
+        }),
+        ..Config::default()
+    };
+    assert_ne!(flask.analysis_cache_key(), key);
+
+    let mut ast_mode = Config::default();
+    ast_mode.scanner.mode = AnalysisMode::Ast;
+    assert_ne!(ast_mode.analysis_cache_key(), key);
+
+    let mut keep_severity = Config::default();
+    keep_severity.scanner.include_nonprod = true;
+    assert_ne!(keep_severity.analysis_cache_key(), key);
+}
+
+#[test]
 fn merge_analysis_rules_unions_and_dedupes() {
     let mut default_cfg = Config::default();
     default_cfg.analysis.languages.insert(
         "javascript".into(),
         LanguageAnalysisConfig {
+            models: Vec::new(),
             rules: vec![ConfigLabelRule {
                 matchers: vec!["escapeHtml".into()],
                 kind: RuleKind::Sanitizer,
@@ -1418,6 +1665,7 @@ fn merge_analysis_rules_unions_and_dedupes() {
     user_cfg.analysis.languages.insert(
         "javascript".into(),
         LanguageAnalysisConfig {
+            models: Vec::new(),
             rules: vec![
                 ConfigLabelRule {
                     matchers: vec!["escapeHtml".into()],

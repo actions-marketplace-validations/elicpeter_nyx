@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::const_prop::{ConstLattice, ConstValues};
 use super::ir::*;
-use crate::cfg::{BinOp, Cfg};
+use crate::cfg::{BinOp, Cfg, PythonValue};
 use crate::symbol::Lang;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -56,6 +56,15 @@ fn file_imports_match(pred: impl Fn(&str) -> bool) -> bool {
         };
         map.values().any(|spec| pred(spec.as_str()))
     })
+}
+
+/// Dotted path the active file-imports view binds `name` to. Only Python
+/// files publish this shape (`from M import n [as a]` maps to `M.n`,
+/// `import M as a` and `import M` to `M`); label classification uses it to
+/// also try the module-qualified spelling of a bare imported callee. `None`
+/// when no view is published or `name` is not a recorded binding.
+pub(crate) fn file_import_path(name: &str) -> Option<String> {
+    FILE_IMPORTS_TLS.with(|cell| cell.borrow().as_ref().and_then(|m| m.get(name).cloned()))
 }
 
 /// Strip a leading `node:` prefix from a module specifier so gates can
@@ -279,6 +288,13 @@ pub enum TypeKind {
     /// list contents reaching the command builder are caught at the
     /// `command(...)` call site.
     ProcessBuilder,
+    /// A `java.lang.StringBuilder` / `StringBuffer` instance, produced by
+    /// `new StringBuilder(...)` or a declared receiver of that type.  Its
+    /// `append` / `insert` calls mutate the receiver, so the taint engine
+    /// writes the argument taint into the builder only for receivers of
+    /// this kind; an unrelated user type with an `append` method keeps the
+    /// default call propagation.
+    StringBuilder,
     /// A `java.lang.Runtime` instance produced by the static factory
     /// `Runtime.getRuntime()`.  The dominant OWASP Benchmark
     /// command-injection shape splits the receiver across statements:
@@ -294,6 +310,19 @@ pub enum TypeKind {
     /// either the command (arg 0) or the environment array (arg 1), so the
     /// default all-args sink scan must cover every position.
     Runtime,
+    /// A Spring `JdbcTemplate` / `NamedParameterJdbcTemplate` (or their
+    /// `JdbcOperations` interfaces).  Only reached through a declared
+    /// field, parameter or local type, since Spring injects the template
+    /// rather than building it in the method.  The `JdbcTemplate.*` SQL
+    /// rules in `labels/java.rs` take the statement at arg 0 and treat the
+    /// rest as bind values, row mappers or result classes.
+    JdbcTemplate,
+    /// ldap3.Connection uses a distinct search argument order.
+    Ldap3Connection,
+    /// `java.io.File` carries a path used by receiver-only operations such as `exists()`.
+    JavaIoFile,
+    /// A concrete `pathlib` path carries the filename for its filesystem methods.
+    PathlibPath,
 }
 
 /// structural carrier for a recognised DTO type.  Maps
@@ -324,6 +353,10 @@ impl DtoFields {
 }
 
 impl TypeKind {
+    pub(crate) fn is_ldap_connection(&self) -> bool {
+        matches!(self, Self::LdapClient | Self::Ldap3Connection)
+    }
+
     /// Returns the label prefix for constructing type-qualified callee names.
     /// E.g., `HttpClient` → `"HttpClient"` so `client.send()` resolves to `"HttpClient.send"`.
     pub fn label_prefix(&self) -> Option<&'static str> {
@@ -332,10 +365,12 @@ impl TypeKind {
             Self::HttpResponse => Some("HttpResponse"),
             Self::DatabaseConnection => Some("DatabaseConnection"),
             Self::FileHandle => Some("FileHandle"),
+            Self::JavaIoFile => Some("java.io.File"),
+            Self::PathlibPath => Some("PathlibPath"),
             Self::Url => Some("URL"),
             Self::RequestBuilder => Some("RequestBuilder"),
             Self::JpaCriteriaQuery => Some("JpaCriteriaQuery"),
-            Self::LdapClient => Some("LdapClient"),
+            Self::LdapClient | Self::Ldap3Connection => Some("LdapClient"),
             Self::XPathClient => Some("XPathClient"),
             Self::XmlParser => Some("XmlParser"),
             Self::Template => Some("Template"),
@@ -349,10 +384,15 @@ impl TypeKind {
             Self::DjangoQuerySet => Some("DjangoQuerySet"),
             Self::ActiveRecordRelation => Some("ActiveRecordRelation"),
             Self::GormDb => Some("GormDb"),
-            Self::SqlxDb => Some("SqlxDb"),
+            // The package-qualified prefix cannot name a source-level Go receiver.
+            // A package-qualified type is one receiver. The method separator
+            // follows that type, so generic receiver suffixes such as
+            // `db.QueryContext` cannot match inside the package/type name.
+            Self::SqlxDb => Some("github.com/jmoiron/sqlx#DB"),
             Self::HibernateSession => Some("HibernateSession"),
             Self::ProcessBuilder => Some("ProcessBuilder"),
             Self::Runtime => Some("Runtime"),
+            Self::JdbcTemplate => Some("JdbcTemplate"),
             _ => None,
         }
     }
@@ -427,6 +467,51 @@ pub struct TypeFactResult {
     pub facts: HashMap<SsaValue, TypeFact>,
 }
 
+impl crate::cfg::LiteralArmValue {
+    /// Sink classes a value spelled only by program literals cannot inject
+    /// into, whichever literal it is.
+    pub(crate) const SPELLING_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+        .union(crate::labels::Cap::SHELL_ESCAPE)
+        .union(crate::labels::Cap::CODE_EXEC)
+        .union(crate::labels::Cap::HTML_ESCAPE)
+        .union(crate::labels::Cap::FMT_STRING)
+        .union(crate::labels::Cap::LDAP_INJECTION)
+        .union(crate::labels::Cap::XPATH_INJECTION)
+        .union(crate::labels::Cap::HEADER_INJECTION)
+        .union(crate::labels::Cap::SSTI);
+
+    /// A call-based arm projection is value preserving only on a known
+    /// string. A source with no declared type can also be a custom receiver.
+    pub(crate) fn supported_at(
+        self,
+        inst: &SsaInst,
+        ssa: &SsaBody,
+        cfg: &Cfg,
+        types: Option<&TypeFactResult>,
+    ) -> bool {
+        match self {
+            Self::Scalar => true,
+            Self::StringReceiver => {
+                // The AST proved that the arm has no call arguments. The
+                // implicit SSA argument group can include unrelated names.
+                let subject = match &inst.op {
+                    SsaOp::Call { receiver, .. } => *receiver,
+                    SsaOp::Assign(uses) if uses.len() == 1 => Some(uses[0]),
+                    _ => None,
+                };
+                subject.is_some_and(|v| {
+                    let ty = TypeKind::String;
+                    let source = &cfg[ssa.def_of(v).cfg_node];
+                    // An inferred String also describes unknown source returns.
+                    // Only a declared receiver establishes standard method semantics.
+                    source.decl_type.as_ref() == Some(&ty)
+                        && types.is_some_and(|facts| facts.is_type(v, &ty))
+                })
+            }
+        }
+    }
+}
+
 impl TypeFactResult {
     /// Check if an SSA value is known to be an integer type.
     /// Useful for suppressing SQL injection findings on integer-typed values.
@@ -446,6 +531,17 @@ impl TypeFactResult {
         self.facts.get(&v).is_some_and(|f| f.kind == *kind)
     }
 }
+
+/// Sink capabilities a number or a boolean cannot drive: it carries no
+/// metacharacter, CRLF, scheme or secret (see [`is_type_safe_for_sink`]).
+pub const SCALAR_SAFE_SINK_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+    .union(crate::labels::Cap::FILE_IO)
+    .union(crate::labels::Cap::SHELL_ESCAPE)
+    .union(crate::labels::Cap::HTML_ESCAPE)
+    .union(crate::labels::Cap::SSRF)
+    .union(crate::labels::Cap::DATA_EXFIL)
+    .union(crate::labels::Cap::HEADER_INJECTION)
+    .union(crate::labels::Cap::OPEN_REDIRECT);
 
 /// Check whether the given sink-operand SSA values are all type-safe for
 /// the sink's capability set.  Returns `false` when `sink_caps` carries
@@ -468,21 +564,14 @@ impl TypeFactResult {
 ///   either.
 /// * [`TypeKind::Bool`]: suppresses every type-suppressible bit ,
 ///   `true`/`false` cannot carry a payload of any kind.
+///
+/// The suppressible bits are [`SCALAR_SAFE_SINK_CAPS`].
 pub fn is_type_safe_for_sink(
     values: &[SsaValue],
     sink_caps: crate::labels::Cap,
     type_facts: &TypeFactResult,
 ) -> bool {
-    use crate::labels::Cap;
-    let type_suppressible = Cap::SQL_QUERY
-        | Cap::FILE_IO
-        | Cap::SHELL_ESCAPE
-        | Cap::HTML_ESCAPE
-        | Cap::SSRF
-        | Cap::DATA_EXFIL
-        | Cap::HEADER_INJECTION
-        | Cap::OPEN_REDIRECT;
-    if !sink_caps.intersects(type_suppressible) {
+    if !sink_caps.intersects(SCALAR_SAFE_SINK_CAPS) {
         return false;
     }
     if values.is_empty() {
@@ -635,6 +724,38 @@ pub(crate) fn is_url_identity_field(field_name: &str) -> bool {
     )
 }
 
+/// Classes whose instance is the string or path value of its constructor
+/// arguments rather than an opaque wrapper object: `java.io.File` is the
+/// path, and `String` / `StringBuilder` / `StringBuffer` are the text.  The
+/// constructor cap narrowing in the SSA call transfer keeps string-shaped
+/// caps (FILE_IO, ...) on these, so `new File(base, name)` still carries the
+/// traversal into `new FileInputStream(f)`.  Stream classes such as
+/// `FileInputStream` are not values and are not listed.
+pub(crate) fn constructor_is_value_wrapper(lang: Lang, class: &str) -> bool {
+    let leaf = class.rsplit("::").next().unwrap_or(class);
+    let leaf = leaf.split('<').next().unwrap_or(leaf);
+    let leaf = leaf.rsplit('.').next().unwrap_or(leaf).trim();
+    match lang {
+        Lang::Java => matches!(leaf, "File" | "String" | "StringBuilder" | "StringBuffer"),
+        Lang::JavaScript | Lang::TypeScript => leaf == "String",
+        _ => false,
+    }
+}
+
+/// `io.StringIO` / `io.BytesIO`, spelled through the module or imported by
+/// name (`from io import StringIO`).  A bare name bound to a project class,
+/// or a class defined in the file, is not an in-memory buffer.
+fn is_python_memory_buffer(callee: &str) -> bool {
+    let (head, rest) = callee.split_once('.').unwrap_or((callee, ""));
+    let qualified = match file_import_path(head) {
+        Some(module) if rest.is_empty() => module,
+        Some(module) => format!("{module}.{rest}"),
+        None if !rest.is_empty() => callee.to_owned(),
+        None => return false,
+    };
+    matches!(qualified.as_str(), "io.StringIO" | "io.BytesIO")
+}
+
 /// Infer a type from a constructor, factory, or allocator call.
 ///
 /// Maps known constructor/factory/allocator patterns to security-relevant
@@ -662,19 +783,28 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             "OkHttpClient" | "WebClient" | "RestTemplate" => Some(TypeKind::HttpClient),
             "getConnection" => Some(TypeKind::DatabaseConnection),
             "MongoClient" => Some(TypeKind::DatabaseConnection),
-            // JDBC `conn.createStatement()` / `conn.prepareCall()` produce a
-            // `Statement` / `CallableStatement` whose `.execute(sql)` is a
-            // first-class SQL sink.  Mapped to `DatabaseConnection` so the
-            // type-qualified label `DatabaseConnection.execute` (in
-            // `labels/java.rs`) fires for `s.execute(query)` calls without
-            // widening the bare `execute` matcher.  Surfaced by
-            // GHSA-h8cj-hpmg-636v (Appsmith FilterDataServiceCE.dropTable).
-            "createStatement" | "prepareCall" => Some(TypeKind::DatabaseConnection),
+            // JDBC `conn.createStatement()` / `conn.prepareStatement(sql)` /
+            // `conn.prepareCall(sql)` produce a `Statement` /
+            // `PreparedStatement` / `CallableStatement` whose `.execute*`
+            // calls are first-class SQL sinks.  Mapped to
+            // `DatabaseConnection` so the type-qualified label
+            // `DatabaseConnection.execute` (in `labels/java.rs`) fires for
+            // `s.execute(query)` calls without widening the bare `execute`
+            // matcher.  A prepared statement carries the taint of the SQL
+            // text it was prepared from, so `conn.prepareStatement("..'" + p
+            // + "'")` followed by `ps.execute()` is reported; bind values set
+            // with `ps.setString(..)` never reach the SQL text, and a literal
+            // template carries no taint.  Surfaced by GHSA-h8cj-hpmg-636v
+            // (Appsmith FilterDataServiceCE.dropTable) and the OWASP
+            // Benchmark prepareStatement SQLi cases.
+            "createStatement" | "prepareStatement" | "prepareCall" => {
+                Some(TypeKind::DatabaseConnection)
+            }
             "FileInputStream" | "FileOutputStream" | "FileReader" | "FileWriter"
             | "BufferedReader" | "BufferedWriter" => Some(TypeKind::FileHandle),
             // Phase 13 — `java.nio.file.Paths.get(...)` returns a `Path`,
             // and `java.io.File(...)` is the legacy stdlib path handle.
-            // Tagging the receiver as `FileHandle` lets the type-qualified
+            // Tagging the Path receiver as `FileHandle` lets the type-qualified
             // resolver rewrite chained ops like `.normalize()` /
             // `.toAbsolutePath()` on the returned value via the new
             // `FileHandle.*` matchers.  `get` matched on its own would
@@ -683,6 +813,7 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             "get" if callee == "Paths.get" || callee.ends_with(".Paths.get") => {
                 Some(TypeKind::FileHandle)
             }
+            "File" if callee == "java.io.File" => Some(TypeKind::JavaIoFile),
             "File" => Some(TypeKind::FileHandle),
             "getWriter" | "getOutputStream" => Some(TypeKind::HttpResponse),
             // JPA / Hibernate Criteria API factory methods.  These are
@@ -717,13 +848,20 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             // sink when the receiver carries a hardening fact.
             "newDocumentBuilder" | "newSAXParser" | "getXMLReader" | "newXMLReader"
             | "createXMLReader" => Some(TypeKind::XmlParser),
+            // The parser factories themselves: StAX parses straight off the
+            // `XMLInputFactory`, and `dbf.newDocumentBuilder().parse(x)`
+            // reads as `dbf.parse`, so the factory is the receiver the
+            // config sidecar and the `XmlParser.*` sinks see.  dom4j's
+            // `new SAXReader()` is the parser.
+            "newInstance" | "newFactory" | "newDefaultFactory"
+                if callee.contains("DocumentBuilderFactory")
+                    || callee.contains("SAXParserFactory")
+                    || callee.contains("XMLInputFactory") =>
+            {
+                Some(TypeKind::XmlParser)
+            }
+            "SAXReader" => Some(TypeKind::XmlParser),
             // `XPathFactory.newXPath()` returns a JAXP `XPath` instance.
-            // Mapping it to `XPathClient` lets the type-qualified resolver
-            // pick up `xpath.evaluate(...)` against the existing
-            // `XPathClient.evaluate` rule and lets the
-            // [`crate::ssa::xpath_config::XPathConfigResult`] sidecar
-            // suppress XPATH_INJECTION when the receiver was bound to an
-            // `XPathVariableResolver`.
             "newXPath" => Some(TypeKind::XPathClient),
             // Apache FreeMarker `new Template(name, reader, cfg)` /
             // `cfg.getTemplate(name)`.  The `Template` instance's
@@ -748,6 +886,9 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             // Type-qualified resolution rewrites `pb.command(...)` →
             // `ProcessBuilder.command` against the flat SHELL_ESCAPE rule.
             "ProcessBuilder" => Some(TypeKind::ProcessBuilder),
+            // `new StringBuilder(...)` / `new StringBuffer(...)`: the
+            // receiver of statement-form `append` / `insert` mutation.
+            "StringBuilder" | "StringBuffer" => Some(TypeKind::StringBuilder),
             // `Runtime.getRuntime()` — the static factory returns the
             // singleton `java.lang.Runtime`.  Gating on `callee.contains
             // ("Runtime")` keeps an unrelated `foo.getRuntime()` method from
@@ -823,6 +964,10 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             } else if suffix == "open" && !callee.contains('.') {
                 // Bare `open()` is file I/O in Python
                 Some(TypeKind::FileHandle)
+            } else if is_python_memory_buffer(callee) {
+                // In-memory text and byte buffers: `write` appends to the
+                // value `getvalue()` returns, like a Java `StringBuilder`.
+                Some(TypeKind::StringBuilder)
             } else if callee == "Path"
                 || callee == "pathlib.Path"
                 || callee == "PurePath"
@@ -842,15 +987,6 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
                 // p.read_text()` that the chained `Path(name).read_text()`
                 // matcher already handles via paren-strip.
                 Some(TypeKind::FileHandle)
-            } else if callee == "ldap.initialize"
-                || callee == "ldap3.Connection"
-                || callee.ends_with(".initialize") && callee.contains("ldap")
-            {
-                // python-ldap: `conn = ldap.initialize(url)` returns an
-                // LDAPObject whose `search_s` / `search_ext_s` methods are
-                // LDAP-injection sinks.  ldap3: `Connection(server, ...)`
-                // returns a Connection with a `search()` method.
-                Some(TypeKind::LdapClient)
             } else if callee == "sessionmaker"
                 || callee == "scoped_session"
                 || callee == "sqlalchemy.orm.sessionmaker"
@@ -895,9 +1031,11 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             }
         }
         Lang::Go => {
-            if callee.contains("http.") && matches!(suffix, "NewRequest" | "Get" | "Post") {
-                Some(TypeKind::HttpClient)
-            } else if callee.contains("sql.") && suffix == "Open" {
+            // `http.Get` / `http.Post` return a `*http.Response` and
+            // `http.NewRequest` a `*http.Request`; neither is a client.  A
+            // client value is typed from its declaration
+            // (`cfg::extract_decl_type_go`, `c *http.Client` formals).
+            if callee.contains("sql.") && suffix == "Open" {
                 Some(TypeKind::DatabaseConnection)
             } else if callee.contains("os.") && matches!(suffix, "Open" | "Create" | "OpenFile") {
                 Some(TypeKind::FileHandle)
@@ -927,13 +1065,6 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
                 // `*gorm.DB`.  Tagging it as `GormDb` lets the type-qualified
                 // resolver rewrite `db.Raw(...)` → `GormDb.Raw` etc.
                 Some(TypeKind::GormDb)
-            } else if callee.starts_with("sqlx.")
-                && matches!(suffix, "Connect" | "MustConnect" | "Open" | "MustOpen")
-            {
-                // Phase 15 — sqlx: `sqlx.Connect("postgres", dsn)` returns
-                // `*sqlx.DB`; tagging it as `SqlxDb` lets `db.NamedExec(...)`
-                // / `db.NamedQuery(...)` rewrite to `SqlxDb.<method>`.
-                Some(TypeKind::SqlxDb)
             } else {
                 None
             }
@@ -1050,6 +1181,20 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
                 // `DatabaseConnection.exec` (a SQL_QUERY sink) without widening
                 // the bare `exec` matcher (which is Kernel#exec — a shell sink).
                 // Motivated by CVE-2026-42087 (OpenC3 COSMOS QuestDB SQLi).
+                Some(TypeKind::DatabaseConnection)
+            } else if matches!(suffix, "connection" | "lease_connection")
+                && callee
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+            {
+                // ActiveRecord adapter handle: `ActiveRecord::Base.connection`,
+                // `Model.connection`, `Model.lease_connection`.  Its
+                // `execute(sql)` runs the string as written, so a local bound to
+                // it (`c = ActiveRecord::Base.connection; c.execute(q)`)
+                // resolves to the type-qualified `DatabaseConnection.execute`
+                // sink.  Only class-qualified receivers qualify: a bare
+                // `connection` helper has no known type.
                 Some(TypeKind::DatabaseConnection)
             } else if after_colons.starts_with("File.") && matches!(suffix, "open" | "new") {
                 Some(TypeKind::FileHandle)
@@ -1182,6 +1327,69 @@ pub(crate) fn url_builder_arg_indices(
     }
 }
 
+/// True when the `(base, path)` builder appends its path arguments as path
+/// segments instead of resolving them as a URL reference.  Go `url.JoinPath`
+/// does: no element can change the host, so the base origin stays pinned.
+/// The other builders resolve a reference, where an absolute or
+/// protocol-relative path replaces the host.
+pub(crate) fn url_builder_appends_path(lang: Lang) -> bool {
+    lang == Lang::Go
+}
+
+/// Callee texts at least this long are memoised by
+/// [`normalized_callee_head`].
+const CALLEE_MEMO_MIN_LEN: usize = 192;
+/// Per-thread byte budget for memoised callee texts (keys plus values).
+const CALLEE_MEMO_MAX_BYTES: usize = 4 << 20;
+
+#[derive(Default)]
+struct CalleeMemo {
+    map: rustc_hash::FxHashMap<Box<str>, Box<str>>,
+    bytes: usize,
+}
+
+thread_local! {
+    static CALLEE_MEMO: std::cell::RefCell<CalleeMemo> = std::cell::RefCell::new(CalleeMemo::default());
+}
+
+/// Chained-call normalization of `callee`, cut at the first remaining `(`.
+///
+/// Callee texts of chained JS calls can embed whole callback bodies
+/// (`wrap(function(){...}).then`), and every call instruction asks several
+/// predicates (`is_int_producing_callee`, `is_safe_string_producing_callee`,
+/// the constructor matchers) about the same text, each of which re-scans it
+/// in full.  The result is a pure function of the text, so long texts are
+/// memoised per thread; short texts, the common case, skip the table.
+fn normalized_callee_head(callee: &str) -> String {
+    fn compute(callee: &str) -> String {
+        let mut cur = crate::labels::normalize_chained_call_for_classify(callee);
+        if let Some(p) = cur.find('(') {
+            cur.truncate(p);
+        }
+        cur
+    }
+    if callee.len() < CALLEE_MEMO_MIN_LEN {
+        return compute(callee);
+    }
+    CALLEE_MEMO.with(|m| {
+        let Ok(mut memo) = m.try_borrow_mut() else {
+            return compute(callee);
+        };
+        if let Some(hit) = memo.map.get(callee) {
+            return hit.to_string();
+        }
+        let value = compute(callee);
+        let cost = callee.len() + value.len();
+        if memo.bytes + cost > CALLEE_MEMO_MAX_BYTES {
+            memo.map.clear();
+            memo.bytes = 0;
+        }
+        memo.bytes += cost;
+        memo.map.insert(callee.into(), value.as_str().into());
+        value
+    })
+}
+
 /// Check if a callee is a known integer/numeric-producing function.
 ///
 /// Conservative list: only includes functions whose return type is unambiguously
@@ -1202,15 +1410,20 @@ pub(crate) fn url_builder_arg_indices(
 /// For `Connection::open("app.db").unwrap` the pipeline is:
 /// normalize → `Connection::open.unwrap` → peel → `Connection::open`.
 pub fn peel_identity_suffix(callee: &str) -> String {
-    let mut cur = crate::labels::normalize_chained_call_for_classify(callee);
-    // Also strip any trailing paren group (e.g. `Connection::open("app.db")`
-    // with no subsequent segment) so the base text ends at the constructor.
-    if let Some(p) = cur.find('(') {
-        cur.truncate(p);
-    }
+    peel_suffix_with(callee, is_identity_method)
+}
+
+/// [`peel_identity_suffix`] with a caller-chosen set of peelable trailing
+/// methods, for consumers that see through more adapters than the type facts
+/// do (`map_err`, `context`).
+pub fn peel_suffix_with(callee: &str, peelable: impl Fn(&str) -> bool) -> String {
+    // Normalize, then strip any trailing paren group (e.g.
+    // `Connection::open("app.db")` with no subsequent segment) so the base
+    // text ends at the constructor.
+    let mut cur = normalized_callee_head(callee);
     while let Some(dot_idx) = cur.rfind('.') {
         let tail = &cur[dot_idx + 1..];
-        if !is_identity_method(tail) {
+        if !peelable(tail) {
             break;
         }
         cur.truncate(dot_idx);
@@ -1249,6 +1462,7 @@ fn is_rust_local_collection_constructor(base: &str) -> bool {
         "RoaringBitmap",
         "RoaringTreemap",
     ];
+    #[cfg(feature = "dynamic")]
     const VERBS: &[&str] = &[
         "new",
         "with_capacity",
@@ -1259,11 +1473,35 @@ fn is_rust_local_collection_constructor(base: &str) -> bool {
         "new_in",
         "default",
     ];
-    TYPES.iter().any(|ty| {
-        VERBS
-            .iter()
-            .any(|verb| base.ends_with(&format!("{ty}::{verb}")))
-    })
+
+    #[cfg(not(feature = "dynamic"))]
+    let Some((owner, verb)) = base.rsplit_once("::") else {
+        return false;
+    };
+
+    #[cfg(feature = "dynamic")]
+    {
+        TYPES.iter().any(|ty| {
+            VERBS
+                .iter()
+                .any(|verb| base.ends_with(&format!("{ty}::{verb}")))
+        })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        matches!(
+            verb,
+            "new"
+                | "with_capacity"
+                | "with_capacity_and_hasher"
+                | "with_hasher"
+                | "from"
+                | "from_iter"
+                | "new_in"
+                | "default"
+        ) && TYPES.iter().any(|ty| owner.ends_with(ty))
+    }
 }
 
 /// Does the peeled Rust callee correspond to a known HTTP request-builder
@@ -1278,40 +1516,81 @@ fn is_rust_local_collection_constructor(base: &str) -> bool {
 /// reqwest's `Client::new` keeps its existing `HttpClient` mapping ,
 /// it produces the client, not a builder.
 fn is_rust_request_builder_constructor(base: &str) -> bool {
+    #[cfg(feature = "dynamic")]
     // surf free verbs that return Request (acts as a builder).
     const SURF_VERBS: &[&str] = &[
         "post", "get", "put", "delete", "patch", "head", "connect", "trace",
     ];
+
+    #[cfg(feature = "dynamic")]
     if SURF_VERBS
         .iter()
         .any(|v| base.ends_with(&format!("surf::{v}")))
     {
         return true;
     }
+
+    #[cfg(feature = "dynamic")]
     // ureq free verbs that return Request.
     const UREQ_VERBS: &[&str] = &["post", "get", "put", "delete", "patch", "head"];
+
+    #[cfg(feature = "dynamic")]
     if UREQ_VERBS
         .iter()
         .any(|v| base.ends_with(&format!("ureq::{v}")))
     {
         return true;
     }
+
+    #[cfg(feature = "dynamic")]
     // hyper request builder.
     if base.ends_with("Request::builder") || base.ends_with("hyper::Request::builder") {
         return true;
     }
+
+    #[cfg(feature = "dynamic")]
     // reqwest Client verb-on-instance.  `Client::post(url)` /
     // `Client::get(url)` chained-form returns a RequestBuilder.  We match
     // the constructor-style segment used by chain text after CFG receiver
     // collapse (`reqwest::Client::new.post`, `Client::post`, etc.).
     const REQWEST_CLIENT_VERBS: &[&str] =
         &["post", "get", "put", "delete", "patch", "head", "request"];
-    if REQWEST_CLIENT_VERBS.iter().any(|v| {
-        base.ends_with(&format!("Client::new.{v}")) || base.ends_with(&format!("Client::{v}"))
-    }) {
-        return true;
+
+    #[cfg(feature = "dynamic")]
+    {
+        REQWEST_CLIENT_VERBS.iter().any(|v| {
+            base.ends_with(&format!("Client::new.{v}")) || base.ends_with(&format!("Client::{v}"))
+        })
     }
-    false
+
+    #[cfg(not(feature = "dynamic"))]
+    if let Some((owner, verb)) = base.rsplit_once("::") {
+        match verb {
+            "builder" if owner.ends_with("Request") => return true,
+            "post" | "get" | "put" | "delete" | "patch" | "head"
+                if owner.ends_with("surf")
+                    || owner.ends_with("ureq")
+                    || owner.ends_with("Client") =>
+            {
+                return true;
+            }
+            "connect" | "trace" if owner.ends_with("surf") => return true,
+            "request" if owner.ends_with("Client") => return true,
+            _ => {}
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        // Chained reqwest calls can retain the constructor as the receiver.
+        base.rsplit_once('.').is_some_and(|(owner, verb)| {
+            owner.ends_with("Client::new")
+                && matches!(
+                    verb,
+                    "post" | "get" | "put" | "delete" | "patch" | "head" | "request"
+                )
+        })
+    }
 }
 
 pub fn is_identity_method(callee: &str) -> bool {
@@ -1470,7 +1749,17 @@ fn parse_turbofish_arg(callee: &str) -> Option<&str> {
     Some(after.trim())
 }
 
-pub fn is_int_producing_callee(callee: &str) -> bool {
+/// True when `callee` is a call whose result is numeric in `lang`.
+///
+/// `lang` gates the one ambiguous suffix, bare `parse`.  Rust `str::parse` is
+/// numeric in most real code, so it keeps the `Int` default there (and on the
+/// lang-less `None` path).  Everywhere else a `.parse` method is a parser
+/// that returns an object or markup built from its input (`JSON.parse`,
+/// `url.parse`, `qs.parse`, `yaml.parse`, `marked.parse`, `Jsoup.parse`), so
+/// tagging it `Int` would hide every sink fed by the parsed value.  The one
+/// numeric exception outside Rust is JS `Date.parse`, which returns
+/// milliseconds since the epoch.
+pub fn is_int_producing_callee(lang: Option<Lang>, callee: &str) -> bool {
     // Rust `s.parse::<T>()` turbofish: an explicit `FromStr` target is ground
     // truth, so trust it over the conservative bare-`parse` → `Int` default.
     // A recognised numeric `T` → `Int`; a recognised non-numeric `T`
@@ -1494,6 +1783,15 @@ pub fn is_int_producing_callee(callee: &str) -> bool {
     // `s.parse::`.  Trimming recovers the method suffix (`parse`) instead of
     // an empty segment.
     let trimmed = base.trim_end_matches([':', '.']);
+    #[cfg(not(feature = "dynamic"))]
+    // The head is cut at the first `(`.  When that `(` sits inside a literal
+    // receiver (Ruby `{ size: File.size(io) }.merge(s)`, `[f.size(x)].first`),
+    // the cut text ends inside the literal and its last segment names a call
+    // nested in the receiver, not the method this call invokes.
+    if head_ends_inside_literal(trimmed) {
+        return false;
+    }
+
     let suffix = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
     // Zero-argument numeric-length accessors (`s.length()`, `list.size()`,
     // `vec.len()`, `xs.count()`) produce an integer in every grammar we scan.
@@ -1509,6 +1807,22 @@ pub fn is_int_producing_callee(callee: &str) -> bool {
     if crate::cfg::is_numeric_length_property(suffix) {
         return true;
     }
+    if suffix == "parse" {
+        // Rust: `.parse::<N>()` / `let n: u32 = s.parse()?` is conservative
+        // (most `str::parse` targets are numeric).  The callee text alone
+        // cannot tell `s.parse()` into a `u32` from one into a `PathBuf`;
+        // the turbofish branch above and the `let p: PathBuf` annotation in
+        // `analyze_types` override this default when the target is spelled
+        // out (`type_facts_suppress_int_typed_shell_arg` pins the u16 port
+        // case).
+        return match lang {
+            None | Some(Lang::Rust) => true,
+            Some(Lang::JavaScript | Lang::TypeScript) => {
+                trimmed == "Date.parse" || trimmed.ends_with(".Date.parse")
+            }
+            Some(_) => false,
+        };
+    }
     matches!(
         suffix,
         "parseInt" | "parseFloat" | "Number"        // JS/TS
@@ -1516,21 +1830,23 @@ pub fn is_int_producing_callee(callee: &str) -> bool {
         | "parseLong" | "parseDouble" | "parseShort" // Java
         | "Atoi" | "ParseInt" | "ParseFloat"         // Go
         | "intval" | "floatval"                       // PHP
-        | "to_i" | "to_f"                             // Ruby
-        | "parse" // Rust: `.parse::<N>()` / `let n: u32 = s.parse()?` ,
-                  // conservative (most `str::parse` targets are numeric).
-                  //
-                  // KNOWN LIMITATION: the callee text alone cannot
-                  // distinguish `parse::<u32>()` from `parse::<PathBuf>()`
-                  // / `let p: PathBuf = s.parse()?`.  Tagging every `parse`
-                  // as `Int` keeps the tested precision behaviour
-                  // (`type_facts_suppress_int_typed_shell_arg`: a u16 port
-                  // into a shell arg is suppressed) at the cost of a rare
-                  // false negative on `let p: PathBuf = s.parse()?;
-                  // fs::read(p)`.  Distinguishing the two soundly requires
-                  // reading the let-binding type annotation into the type
-                  // lattice (tracked as a deep-fix; NOT inferable here).
+        | "to_i" | "to_f" // Ruby
     )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when `head` holds an unclosed `{` or `[`, so a cut at the first `(`
+/// landed inside a hash, block or array literal.
+fn head_ends_inside_literal(head: &str) -> bool {
+    let mut depth = 0i32;
+    for b in head.bytes() {
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
 }
 
 /// True when `callee` produces a string value that is provably free of
@@ -1564,6 +1880,11 @@ pub fn is_int_producing_callee(callee: &str) -> bool {
 ///   spaces, and shell metacharacters; the dot-separated FQCN is safe
 ///   for header / shell / SQL / file / HTML / SSRF sinks.
 ///
+/// * Go `strconv.Itoa` / `FormatInt` / `FormatUint` / `FormatBool` /
+///   `FormatFloat`, statically typed numeric / boolean formatters whose
+///   output is digits, a sign, `.`, an exponent, `true` / `false`, `NaN`
+///   or `Inf`.  Matched on the bare `strconv` package qualifier only.
+///
 /// Receiver shape match: also accepts the chained form
 /// `<expr>.getClass().getName()` whose collapsed callee text contains
 /// `.getClass()` followed by the class-name accessor.
@@ -1574,6 +1895,14 @@ pub fn is_safe_string_producing_callee(callee: &str) -> bool {
     // input.
     let after_colons = base.rsplit("::").next().unwrap_or(&base);
     if let Some((prefix, method)) = after_colons.rsplit_once('.') {
+        if prefix == "strconv"
+            && matches!(
+                method,
+                "Itoa" | "FormatInt" | "FormatUint" | "FormatBool" | "FormatFloat"
+            )
+        {
+            return true;
+        }
         let class_name = prefix.rsplit(['.', ' ']).next().unwrap_or(prefix);
         match (class_name, method) {
             (
@@ -1609,12 +1938,8 @@ pub fn is_safe_string_producing_callee(callee: &str) -> bool {
         .rsplit(['.', ':'])
         .next()
         .unwrap_or(after_colons);
-    if matches!(suffix, "getName" | "getSimpleName" | "getCanonicalName")
+    matches!(suffix, "getName" | "getSimpleName" | "getCanonicalName")
         && (after_colons.contains(".getClass.") || after_colons.contains(".getClass()"))
-    {
-        return true;
-    }
-    false
 }
 
 /// Polarity hint for a generic input-validator callee.
@@ -1684,6 +2009,327 @@ pub fn classify_input_validator_callee(callee: &str) -> Option<InputValidatorPol
 /// Uses constant propagation results to seed types from known constants,
 /// then propagates through copies and phi nodes. Constructor/factory calls
 /// are mapped to security-relevant types when `lang` is provided.
+/// True when a numeric / safe-string producing Call op stands for a larger
+/// expression with another variable operand beside the call: the op's value
+/// is then that expression (typically a string concatenation), not the
+/// producer's number.  Operands wrapped by a producer of their own, and
+/// operands already typed numeric, keep the expression numeric.
+fn operand_beside_numeric_call(
+    cfg: &Cfg,
+    inst: &SsaInst,
+    body: &SsaBody,
+    facts: &HashMap<SsaValue, TypeFact>,
+    lang: Option<Lang>,
+) -> bool {
+    let SsaOp::Call { args, receiver, .. } = &inst.op else {
+        return false;
+    };
+    let Some(tree) = cfg
+        .node_weight(inst.cfg_node)
+        .and_then(|ni| ni.call.nested_calls.as_deref())
+    else {
+        return false;
+    };
+    let producer = |c: &str| is_int_producing_callee(lang, c) || is_safe_string_producing_callee(c);
+    args.iter().flatten().chain(receiver.iter()).any(|v| {
+        let numeric = facts
+            .get(v)
+            .is_some_and(|f| matches!(f.kind, TypeKind::Int | TypeKind::Bool));
+        !numeric
+            && body
+                .value_defs
+                .get(v.0 as usize)
+                .and_then(|d| d.var_name.as_deref())
+                .is_some_and(|n| tree.occurs_beside_anchor(n, producer))
+    })
+}
+
+/// A Go multi-result binding can emit one SSA instruction for each name at
+/// the same CFG node. The SQLx constructor proof belongs to its first result.
+fn instruction_decl_type(inst: &SsaInst, cfg: &Cfg) -> Option<TypeKind> {
+    let node = cfg.node_weight(inst.cfg_node)?;
+    if node.decl_type == Some(TypeKind::SqlxDb) && inst.var_name != node.taint.defines {
+        return None;
+    }
+    node.decl_type.clone()
+}
+
+/// Declared type of a Go binding that does not lower to a call:
+/// `var sb strings.Builder` (a `Nop`), `c := http.Client{}` (a `Const`),
+/// `c := &http.Client{Timeout: t}` (an `Assign` over the field values).
+/// The CFG node's `decl_type` ([`crate::cfg::NodeInfo::decl_type`]) is the
+/// ground truth for these; the operands of a composite literal say nothing
+/// about the type of the value it builds.  Calls consult `decl_type` in their
+/// own arm, after the constructor table.
+fn go_binding_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option<TypeKind> {
+    if lang != Some(Lang::Go)
+        || inst.var_name.is_none()
+        || !matches!(inst.op, SsaOp::Const(_) | SsaOp::Nop | SsaOp::Assign(_))
+    {
+        return None;
+    }
+    instruction_decl_type(inst, cfg)
+}
+
+/// Whether `inst` binds a Rust `let x: T = ...` whose annotation `T`, or a
+/// `let x = y as T` whose cast target `T`, is a primitive integer, float or
+/// `bool` (`let n: u32 = raw.parse().unwrap_or(5)`).  The compiler checks
+/// the annotation and the cast, so the bound value has that type
+/// whatever its initialiser is, and its `Display` text is digits, a sign, a
+/// decimal point, `inf`, `NaN`, `true` or `false`.  Phis are left out: one
+/// anchored at the declaration's node merges the earlier bindings of the
+/// name, not the declared value.
+pub(crate) fn rust_declared_scalar_binding(inst: &SsaInst, cfg: &Cfg) -> Option<TypeKind> {
+    if inst.var_name.is_none() || matches!(inst.op, SsaOp::Phi(_)) {
+        return None;
+    }
+    let node = cfg.node_weight(inst.cfg_node)?;
+    match node.decl_type {
+        Some(TypeKind::Int) | Some(TypeKind::Bool) if node.taint.defines == inst.var_name => {
+            node.decl_type.clone()
+        }
+        _ => None,
+    }
+}
+
+/// Sink classes a Rust value of a declared primitive number or `bool` type
+/// cannot drive.  SSRF stays out: a decimal number is a valid IPv4 host
+/// (`http://2130706433/`).
+pub(crate) const RUST_DECLARED_SCALAR_SAFE_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+    .union(crate::labels::Cap::SHELL_ESCAPE)
+    .union(crate::labels::Cap::FILE_IO)
+    .union(crate::labels::Cap::HTML_ESCAPE);
+
+/// Whether `v` holds only the printed form of Rust values with a declared
+/// primitive number or `bool` type ([`rust_declared_scalar_binding`]): such
+/// a binding, or a value composed of operands that all qualify and literals
+/// ([`crate::cfg::CallMeta::rust_composes_uses`]: `format!("LIMIT {}", n)`,
+/// `(page - 1) * size`).
+pub(crate) fn rust_value_prints_declared_scalars(v: SsaValue, ssa: &SsaBody, cfg: &Cfg) -> bool {
+    prints_declared_scalars(v, ssa, cfg, 0, &mut 64)
+}
+
+fn prints_declared_scalars(
+    v: SsaValue,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let Some(inst) = inst_defining(v, ssa) else {
+        return false;
+    };
+    if let SsaOp::Phi(ops) = &inst.op {
+        // The value an `if` or `match` arm picks: every arm must qualify.
+        return depth < 4
+            && !ops.is_empty()
+            && ops.len() <= MAX_JOINED_ARMS
+            && ops
+                .iter()
+                .all(|(_, a)| prints_declared_scalars(*a, ssa, cfg, depth + 1, remaining));
+    }
+    if rust_declared_scalar_binding(inst, cfg).is_some() {
+        return true;
+    }
+    let Some(node) = cfg.node_weight(inst.cfg_node) else {
+        return false;
+    };
+    if depth >= 4 || !node.call.rust_composes_uses || node.taint.defines != inst.var_name {
+        return false;
+    }
+    let operands: Vec<SsaValue> = match &inst.op {
+        SsaOp::Assign(uses) => uses.iter().copied().collect(),
+        SsaOp::Call {
+            args,
+            receiver: None,
+            ..
+        } => args.iter().flatten().copied().collect(),
+        _ => return false,
+    };
+    // The macro's own name is recorded as a use of the node; it is the
+    // callee, not an operand.
+    let callee = node.call.callee.as_deref();
+    !operands.is_empty()
+        && operands.iter().all(|a| {
+            inst_defining(*a, ssa).is_some_and(|d| match &d.op {
+                SsaOp::Const(_) => true,
+                SsaOp::Param { .. } => callee.is_some() && d.var_name.as_deref() == callee,
+                _ => prints_declared_scalars(*a, ssa, cfg, depth + 1, remaining),
+            })
+        })
+}
+
+/// Most operands a phi may join for the Rust value facts to look through
+/// it: one per arm of the largest value `match` the lowering splits.
+const MAX_JOINED_ARMS: usize = 64;
+
+/// Whether the Rust value `v` cannot begin with `-`: it is bound by an
+/// immutable `let` whose value is a literal, a `format!` with a literal head
+/// or a canonicalised path ([`crate::cfg::CallMeta::rust_dash_free_binding`]),
+/// by an immutable copy of such a value
+/// ([`crate::cfg::CallMeta::rust_copy_binding`]), or by a phi whose every
+/// operand qualifies (the arms of such a `let x = match ..`).  A slice, a
+/// mutable binding or any other definition is not proven.
+fn rust_value_cannot_start_with_dash(
+    v: SsaValue,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if depth > 4 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let Some(inst) = inst_defining(v, ssa) else {
+        return false;
+    };
+    if let SsaOp::Phi(ops) = &inst.op {
+        return !ops.is_empty()
+            && ops.len() <= MAX_JOINED_ARMS
+            && ops.iter().all(|(_, a)| {
+                rust_value_cannot_start_with_dash(*a, ssa, cfg, depth + 1, remaining)
+            });
+    }
+    let Some(node) = cfg.node_weight(inst.cfg_node) else {
+        return false;
+    };
+    if inst.var_name.is_none() || node.taint.defines != inst.var_name {
+        return false;
+    }
+    if node.call.rust_dash_free_binding {
+        return true;
+    }
+    match &inst.op {
+        SsaOp::Assign(uses) if node.call.rust_copy_binding && uses.len() == 1 => {
+            rust_value_cannot_start_with_dash(uses[0], ssa, cfg, depth + 1, remaining)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the operand `v` of the Rust spawn `sink`, which takes caller
+/// data only as argv words ([`crate::cfg::CallMeta::argv_only_spawn`]),
+/// cannot begin with `-`.  The value must be bound to such text
+/// ([`rust_value_cannot_start_with_dash`]), and so must each name the spawn
+/// reads in its place.  Copy propagation folds a statement that reads one
+/// name and carries no label (`let q = &p[5..];`) into that name, so the
+/// operand `p` can stand for a slice of it: every name derived from `v`'s
+/// name that way and read by the spawn must be bound only to dash-free
+/// values or to copies of them.
+pub(crate) fn rust_argv_word_cannot_start_with_dash(
+    v: SsaValue,
+    sink: &crate::cfg::NodeInfo,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+) -> bool {
+    // This conservative alias proof walks the CFG. Keep a fixed bound on
+    // work per sink and retain the finding in larger bodies.
+    if cfg.node_count() > 256 || !rust_value_cannot_start_with_dash(v, ssa, cfg, 0, &mut 64) {
+        return false;
+    }
+    let Some(root) = inst_defining(v, ssa).and_then(|i| i.var_name.as_deref()) else {
+        return false;
+    };
+    let mut derived: Vec<&str> = vec![root];
+    let mut i = 0;
+    while i < derived.len() {
+        if derived.len() > 16 {
+            return false;
+        }
+        let src = derived[i];
+        for n in cfg.node_weights() {
+            if let (Some(d), [u]) = (n.taint.defines.as_deref(), n.taint.uses.as_slice())
+                && u == src
+                && n.taint.labels.is_empty()
+                && !std::ptr::eq(n, sink)
+                && !derived.contains(&d)
+            {
+                derived.push(d);
+            }
+        }
+        i += 1;
+    }
+    let mut read = sink
+        .taint
+        .uses
+        .iter()
+        .filter(|u| derived.contains(&u.as_str()))
+        .peekable();
+    let mut remaining = 64;
+    read.peek().is_some() && read.all(|u| name_bound_dash_free(u, sink, cfg, 0, &mut remaining))
+}
+
+/// Whether each statement of the body other than `sink` that binds `name`
+/// binds it to a value that cannot begin with `-` or to a copy of a name
+/// that qualifies, and at least one does.
+fn name_bound_dash_free(
+    name: &str,
+    sink: &crate::cfg::NodeInfo,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if depth > 4 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let mut defs = cfg
+        .node_weights()
+        .filter(|n| {
+            !std::ptr::eq(*n, sink)
+                && (n.taint.defines.as_deref() == Some(name)
+                    || n.taint.extra_defines.iter().any(|d| d == name))
+        })
+        .peekable();
+    defs.peek().is_some()
+        && defs.all(|n| {
+            n.taint.defines.as_deref() == Some(name)
+                && (n.call.rust_dash_free_binding
+                    || (n.call.rust_copy_binding
+                        && matches!(n.taint.uses.as_slice(), [src]
+                            if name_bound_dash_free(src, sink, cfg, depth + 1, remaining))))
+        })
+}
+
+/// The instruction that defines `v`.
+fn inst_defining(v: SsaValue, ssa: &SsaBody) -> Option<&SsaInst> {
+    let block = ssa.block(ssa.def_of(v).block);
+    if block.phis.len() + block.body.len() > 256 {
+        return None;
+    }
+    block
+        .phis
+        .iter()
+        .chain(block.body.iter())
+        .find(|inst| inst.value == v)
+}
+
+/// Declared type of a Rust `let` that lowers to an `Assign`: an annotation
+/// (`let s: String = t;`) or a cast (`let c = n as u8 as char`).  The
+/// operands say nothing about that type, so it is not copied from them.
+fn rust_assign_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option<TypeKind> {
+    if lang != Some(Lang::Rust) || inst.var_name.is_none() || !matches!(inst.op, SsaOp::Assign(_)) {
+        return None;
+    }
+    let node = cfg.node_weight(inst.cfg_node)?;
+    if node.taint.defines != inst.var_name {
+        return None;
+    }
+    node.decl_type.clone()
+}
+
+fn is_pathlib_binding(inst: &SsaInst, cfg: &Cfg) -> bool {
+    inst.var_name.is_some()
+        && cfg.node_weight(inst.cfg_node).is_some_and(|node| {
+            node.decl_type == Some(TypeKind::PathlibPath) && node.taint.defines == inst.var_name
+        })
+}
+
 pub fn analyze_types(
     body: &SsaBody,
     cfg: &Cfg,
@@ -1722,6 +2368,26 @@ pub fn analyze_types_with_param_types(
                 facts.insert(inst.value, TypeFact::from_kind(TypeKind::Int));
                 continue;
             }
+            if let Some(dt) = go_binding_decl_type(inst, cfg, lang) {
+                facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            // Rust `let active: bool = flag == "1";` lowers to an `Assign`,
+            // which the call arm below never types from the annotation.
+            if lang == Some(Lang::Rust)
+                && let Some(dt) = rust_declared_scalar_binding(inst, cfg)
+            {
+                facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            if let Some(dt) = rust_assign_decl_type(inst, cfg, lang) {
+                facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            if is_pathlib_binding(inst, cfg) {
+                facts.insert(inst.value, TypeFact::from_kind(TypeKind::PathlibPath));
+                continue;
+            }
             let fact = match &inst.op {
                 SsaOp::Const(_) => {
                     // Use constant propagation result if available
@@ -1733,7 +2399,19 @@ pub fn analyze_types_with_param_types(
                         _ => TypeFact::unknown(),
                     }
                 }
-                SsaOp::Source => TypeFact::from_kind(TypeKind::String),
+                // A Rust framework-bound formal (`Path(id): Path<i64>`) is
+                // defined by a source node that carries the extractor's
+                // proven type.
+                SsaOp::Source => TypeFact::from_kind(
+                    cfg.node_weight(inst.cfg_node)
+                        .filter(|n| {
+                            lang == Some(Lang::Rust)
+                                && n.call.callee.is_none()
+                                && n.taint.defines == inst.var_name
+                        })
+                        .and_then(|n| n.decl_type.clone())
+                        .unwrap_or(TypeKind::String),
+                ),
                 SsaOp::Param { index } => {
                     // Seed from the function's BodyMeta.param_types when
                     // a TypeKind was recovered at CFG construction time.
@@ -1787,7 +2465,13 @@ pub fn analyze_types_with_param_types(
                                 .and_then(|oc| constructor_type(l, oc))
                         })
                     });
-                    if null_proto {
+                    let ldap_type = cfg
+                        .node_weight(inst.cfg_node)
+                        .and_then(|node| node.python_value.as_ref())
+                        .and_then(PythonValue::ldap_constructor_type);
+                    if let Some(ty) = ldap_type {
+                        TypeFact::from_kind(ty)
+                    } else if null_proto {
                         TypeFact::from_kind(TypeKind::NullPrototypeObject)
                     } else if let Some(ty) = constructor_ty {
                         TypeFact::from_kind(ty)
@@ -1795,10 +2479,7 @@ pub fn analyze_types_with_param_types(
                         lang.and_then(|l| arg_aware_call_type(l, callee, args, consts))
                     {
                         TypeFact::from_kind(ty)
-                    } else if let Some(dt) = cfg
-                        .node_weight(inst.cfg_node)
-                        .and_then(|ni| ni.decl_type.clone())
-                    {
+                    } else if let Some(dt) = instruction_decl_type(inst, cfg) {
                         // A declared `let x: T = …` binding annotation is
                         // ground truth for the bound value's type — strictly
                         // more authoritative than the bare-`parse` → `Int`
@@ -1810,7 +2491,16 @@ pub fn analyze_types_with_param_types(
                         // constructors (`Client::new()` → `HttpClient`) still
                         // win the type-qualified resolution.
                         TypeFact::from_kind(dt)
-                    } else if is_int_producing_callee(callee_for_int) {
+                    } else if (is_int_producing_callee(lang, callee_for_int)
+                        || is_safe_string_producing_callee(callee))
+                        && operand_beside_numeric_call(cfg, inst, body, &facts, lang)
+                    {
+                        // `"... id=" + Integer.parseInt(id) + " AND name='" + name`:
+                        // the op stands for the whole concatenation, whose
+                        // value is a string carrying `name`, not the number
+                        // the anchor call returns.
+                        TypeFact::unknown()
+                    } else if is_int_producing_callee(lang, callee_for_int) {
                         TypeFact::from_kind(TypeKind::Int)
                     } else if is_safe_string_producing_callee(callee) {
                         // Numeric/boolean to-string converters and class-name
@@ -2058,10 +2748,16 @@ pub fn analyze_types_with_param_types(
                 // Preserve the Int fact pinned by the numeric-length-access
                 // detector in the first pass, copy propagation would replace
                 // it with the receiver's (usually Unknown) type and defeat the
-                // whole point of the accessor rule.
+                // whole point of the accessor rule.  A Go or Rust declared
+                // binding type is kept for the same reason.
                 if cfg
                     .node_weight(inst.cfg_node)
                     .is_some_and(|ni| ni.is_numeric_length_access)
+                    || is_pathlib_binding(inst, cfg)
+                    || go_binding_decl_type(inst, cfg, lang).is_some()
+                    || (lang == Some(Lang::Rust)
+                        && rust_declared_scalar_binding(inst, cfg).is_some())
+                    || rust_assign_decl_type(inst, cfg, lang).is_some()
                 {
                     continue;
                 }
@@ -2118,6 +2814,17 @@ pub fn analyze_types_with_param_types(
                                 .cloned()
                                 .unwrap_or_else(TypeFact::unknown),
                         };
+                        let new_fact = if new_fact.kind.is_ldap_connection()
+                            && lang == Some(Lang::Python)
+                            && cfg
+                                .node_weight(inst.cfg_node)
+                                .and_then(|node| node.python_value.as_ref())
+                                != Some(&PythonValue::Name)
+                        {
+                            TypeFact::unknown()
+                        } else {
+                            new_fact
+                        };
                         let old = facts.get(&inst.value);
                         if old != Some(&new_fact) {
                             facts.insert(inst.value, new_fact);
@@ -2134,8 +2841,20 @@ pub fn analyze_types_with_param_types(
                             .get(&uses[1])
                             .cloned()
                             .unwrap_or_else(TypeFact::unknown);
-                        if matches!(lhs.kind, TypeKind::Int) && matches!(rhs.kind, TypeKind::Int) {
-                            let new_fact = TypeFact::from_kind(TypeKind::Int);
+                        let new_kind = if lang == Some(Lang::Python)
+                            && cfg.node_weight(inst.cfg_node).and_then(|node| node.bin_op)
+                                == Some(BinOp::Div)
+                            && (lhs.kind == TypeKind::PathlibPath
+                                || rhs.kind == TypeKind::PathlibPath)
+                        {
+                            Some(TypeKind::PathlibPath)
+                        } else if lhs.kind == TypeKind::Int && rhs.kind == TypeKind::Int {
+                            Some(TypeKind::Int)
+                        } else {
+                            None
+                        };
+                        if let Some(new_kind) = new_kind {
+                            let new_fact = TypeFact::from_kind(new_kind);
                             if facts.get(&inst.value) != Some(&new_fact) {
                                 facts.insert(inst.value, new_fact);
                                 changed = true;
@@ -2240,6 +2959,36 @@ impl TypeHierarchy {
 /// path does not surface the twin false positive on the other.
 pub fn go_writer_is_non_response(kind: &TypeKind) -> bool {
     GoInterfaceTable::definitely_not(kind, "http.ResponseWriter")
+}
+
+/// Go response-writing sinks whose positional arg 0 is the `io.Writer`
+/// written to (`fmt.Fprintf(w, ...)`, `io.WriteString(w, s)`).  The writer,
+/// not the payload, decides whether the call renders into a response, so
+/// these are the callees the writer gates above apply to.
+pub fn is_go_writer_sink_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        "fmt.Fprintf" | "fmt.Fprint" | "fmt.Fprintln" | "io.WriteString"
+    )
+}
+
+/// Go writer expressions that are never an `http.ResponseWriter`: the
+/// stdlib stdout / stderr / discard streams and gin's package-level
+/// `DefaultWriter` / `DefaultErrorWriter` (`io.Writer` aliases for
+/// `os.Stdout` / `os.Stderr`), qualified or bare.  A text match because the
+/// package-level vars have no local definition to carry a type fact.
+pub fn is_go_non_response_writer(text: &str) -> bool {
+    matches!(
+        text,
+        "os.Stderr"
+            | "os.Stdout"
+            | "io.Discard"
+            | "ioutil.Discard"
+            | "DefaultErrorWriter"
+            | "DefaultWriter"
+            | "gin.DefaultErrorWriter"
+            | "gin.DefaultWriter"
+    )
 }
 
 // ── Go Interface Satisfaction (bounded, conservative) ────────────────────
@@ -2402,6 +3151,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let consts: ConstValues = [
@@ -2520,6 +3270,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let consts = ConstValues::default();
@@ -2840,6 +3591,7 @@ mod tests {
 
             synthetic_externals: Default::default(),
             slot_scoped_assigns: Default::default(),
+            call_writebacks: Default::default(),
         };
 
         let consts = ConstValues::default();
@@ -2997,6 +3749,17 @@ mod tests {
         );
         // A plain method named `new` on an unrelated receiver is not a DB conn.
         assert_eq!(constructor_type(Lang::Ruby, "Widget.new"), None);
+        // ActiveRecord adapter handles, class-qualified only.
+        assert_eq!(
+            constructor_type(Lang::Ruby, "ActiveRecord::Base.connection"),
+            Some(TypeKind::DatabaseConnection)
+        );
+        assert_eq!(
+            constructor_type(Lang::Ruby, "User.lease_connection"),
+            Some(TypeKind::DatabaseConnection)
+        );
+        assert_eq!(constructor_type(Lang::Ruby, "connection"), None);
+        assert_eq!(constructor_type(Lang::Ruby, "client.connection"), None);
     }
 
     #[test]
@@ -3232,6 +3995,50 @@ mod tests {
     }
 
     #[test]
+    fn constructor_type_java_jdbc_statements() {
+        for callee in [
+            "conn.createStatement",
+            "conn.prepareStatement",
+            "this.connection.prepareStatement",
+            "conn.prepareCall",
+        ] {
+            assert_eq!(
+                constructor_type(Lang::Java, callee),
+                Some(TypeKind::DatabaseConnection),
+                "{callee}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_wrapper_constructors() {
+        for class in [
+            "File",
+            "java.io.File",
+            "String",
+            "StringBuilder",
+            "java.lang.StringBuffer",
+        ] {
+            assert!(constructor_is_value_wrapper(Lang::Java, class), "{class}");
+        }
+        // Stream and reader objects wrap a handle, not the path text, and
+        // unknown classes keep the SDK-wrapper narrowing.
+        for class in [
+            "FileInputStream",
+            "BufferedReader",
+            "Scanner",
+            "Stripe",
+            "ArrayList<String>",
+        ] {
+            assert!(!constructor_is_value_wrapper(Lang::Java, class), "{class}");
+        }
+        assert!(constructor_is_value_wrapper(Lang::JavaScript, "String"));
+        assert!(!constructor_is_value_wrapper(Lang::JavaScript, "Stripe"));
+        assert!(!constructor_is_value_wrapper(Lang::Python, "File"));
+        assert!(!constructor_is_value_wrapper(Lang::Go, "String"));
+    }
+
+    #[test]
     fn constructor_type_go_url() {
         assert_eq!(constructor_type(Lang::Go, "url.Parse"), Some(TypeKind::Url));
     }
@@ -3447,9 +4254,19 @@ mod tests {
             Some(TypeKind::HttpClient)
         );
         assert_eq!(
-            constructor_type(Lang::Go, "http.Get"),
-            Some(TypeKind::HttpClient)
+            constructor_type(Lang::Go, "sql.Open"),
+            Some(TypeKind::DatabaseConnection)
         );
+    }
+
+    #[test]
+    fn go_http_response_and_request_constructors_are_not_clients() {
+        // `http.Get` / `http.Post` return a `*http.Response`, `http.NewRequest`
+        // a `*http.Request`.  Typing either as a client would turn
+        // `resp.Header.Get(k)` into the `HttpClient.Get` SSRF sink.
+        for callee in ["http.Get", "http.Post", "http.NewRequest"] {
+            assert_eq!(constructor_type(Lang::Go, callee), None, "{callee}");
+        }
     }
 
     // ── DTO field-level taint ─────────────────────────────────────────────
@@ -3728,6 +4545,24 @@ mod tests {
         assert!(is_safe_string_producing_callee("loaded.getClass().getName"));
     }
 
+    #[test]
+    fn go_strconv_formatters_are_safe_string_producers() {
+        for callee in [
+            "strconv.Itoa",
+            "strconv.FormatInt",
+            "strconv.FormatUint",
+            "strconv.FormatBool",
+            "strconv.FormatFloat",
+        ] {
+            assert!(is_safe_string_producing_callee(callee), "{callee}");
+        }
+        // `Quote` keeps arbitrary input text, and a non-stdlib package that
+        // happens to export `Itoa` is not the stdlib formatter.
+        assert!(!is_safe_string_producing_callee("strconv.Quote"));
+        assert!(!is_safe_string_producing_callee("util.strconv.Itoa"));
+        assert!(!is_safe_string_producing_callee("conv.Itoa"));
+    }
+
     /// Bare Rust `.parse()` is generic over `FromStr` and the callee text
     /// alone cannot name the target, so it is tagged `Int` by default
     /// (precision: a u16 port into a shell arg is suppressed — pinned by
@@ -3741,34 +4576,109 @@ mod tests {
     #[test]
     fn rust_parse_is_int_producing_and_turbofish_forms_are_robust() {
         // Bare parse and its identity-peeled / receiver-qualified forms — Int.
-        assert!(is_int_producing_callee("parse"));
-        assert!(is_int_producing_callee("s.parse"));
-        assert!(is_int_producing_callee("parse().unwrap()"));
-        // Numeric turbofish forms — Int.
-        assert!(is_int_producing_callee("s.parse::<u32>()"));
-        assert!(is_int_producing_callee("s.parse::<i64>()"));
+        assert!(is_int_producing_callee(Some(Lang::Rust), "parse"));
+        assert!(is_int_producing_callee(Some(Lang::Rust), "s.parse"));
         assert!(is_int_producing_callee(
+            Some(Lang::Rust),
+            "parse().unwrap()"
+        ));
+        // Numeric turbofish forms — Int.
+        assert!(is_int_producing_callee(
+            Some(Lang::Rust),
+            "s.parse::<u32>()"
+        ));
+        assert!(is_int_producing_callee(
+            Some(Lang::Rust),
+            "s.parse::<i64>()"
+        ));
+        assert!(is_int_producing_callee(
+            Some(Lang::Rust),
             "contents.trim().parse::<u32>().expect(\"invalid pid\")"
         ));
         // Non-numeric turbofish forms — NOT Int (recall: the parsed value can
         // carry path / host metacharacters).
-        assert!(!is_int_producing_callee("s.parse::<PathBuf>()"));
-        assert!(!is_int_producing_callee("addr.parse::<IpAddr>().unwrap()"));
-        assert!(!is_int_producing_callee("u.parse::<Url>()"));
+        assert!(!is_int_producing_callee(
+            Some(Lang::Rust),
+            "s.parse::<PathBuf>()"
+        ));
+        assert!(!is_int_producing_callee(
+            Some(Lang::Rust),
+            "addr.parse::<IpAddr>().unwrap()"
+        ));
+        assert!(!is_int_producing_callee(
+            Some(Lang::Rust),
+            "u.parse::<Url>()"
+        ));
         // Unrecognised explicit turbofish target — conservatively NOT Int.
-        assert!(!is_int_producing_callee("x.parse::<MyNewtype>()"));
+        assert!(!is_int_producing_callee(
+            Some(Lang::Rust),
+            "x.parse::<MyNewtype>()"
+        ));
         // Boundary: a method that merely ends in `parse` must not match the
         // turbofish needle (`reparse::<u32>` is not `parse::<u32>`).
-        assert!(!is_int_producing_callee("v.reparse::<Foo>()"));
+        assert!(!is_int_producing_callee(
+            Some(Lang::Rust),
+            "v.reparse::<Foo>()"
+        ));
+        // The lang-less path keeps the Rust default.
+        assert!(is_int_producing_callee(None, "s.parse"));
         // Other languages' numeric converters remain unconditional.
-        assert!(is_int_producing_callee("parseInt"));
-        assert!(is_int_producing_callee("Number"));
-        assert!(is_int_producing_callee("Atoi"));
-        assert!(is_int_producing_callee("strconv.ParseInt"));
-        assert!(is_int_producing_callee("x.to_i"));
+        assert!(is_int_producing_callee(Some(Lang::JavaScript), "parseInt"));
+        assert!(is_int_producing_callee(Some(Lang::JavaScript), "Number"));
+        assert!(is_int_producing_callee(Some(Lang::Go), "Atoi"));
+        assert!(is_int_producing_callee(Some(Lang::Go), "strconv.ParseInt"));
+        assert!(is_int_producing_callee(Some(Lang::Ruby), "x.to_i"));
         // Negative: a non-numeric-producing method must not be Int.
-        assert!(!is_int_producing_callee("toUpperCase"));
-        assert!(!is_int_producing_callee("trim"));
+        assert!(!is_int_producing_callee(
+            Some(Lang::JavaScript),
+            "toUpperCase"
+        ));
+        assert!(!is_int_producing_callee(Some(Lang::Rust), "trim"));
+    }
+
+    /// Outside Rust a `.parse` method is a parser that returns an object or
+    /// markup built from its input, not a number.  Tagging it `Int` hid every
+    /// sink fed by `JSON.parse` / `url.parse` / `yaml.parse` / `marked.parse`
+    /// / fastjson `JSON.parse` / `Jsoup.parse`.  JS `Date.parse` is the one
+    /// numeric exception (milliseconds since the epoch).
+    #[test]
+    fn bare_parse_is_int_only_for_rust_and_js_date_parse() {
+        for (lang, callee) in [
+            (Lang::JavaScript, "JSON.parse"),
+            (Lang::JavaScript, "url.parse"),
+            (Lang::JavaScript, "qs.parse"),
+            (Lang::TypeScript, "yaml.parse"),
+            (Lang::TypeScript, "marked.parse"),
+            (Lang::Python, "parser.parse"),
+            (Lang::Java, "JSON.parse"),
+            (Lang::Java, "Jsoup.parse"),
+            (Lang::Java, "LocalDate.parse"),
+            (Lang::Php, "Yaml::parse"),
+            (Lang::Ruby, "JSON.parse"),
+            (Lang::Cpp, "json::parse"),
+            (Lang::Go, "tmpl.parse"),
+        ] {
+            assert!(
+                !is_int_producing_callee(Some(lang), callee),
+                "{lang:?} `{callee}` must not be Int"
+            );
+        }
+        assert!(is_int_producing_callee(
+            Some(Lang::JavaScript),
+            "Date.parse"
+        ));
+        assert!(is_int_producing_callee(
+            Some(Lang::TypeScript),
+            "globalThis.Date.parse"
+        ));
+        assert!(!is_int_producing_callee(Some(Lang::Java), "Date.parse"));
+        // Rust keeps the bare-`parse` default (dropping it regressed the
+        // u16-port-into-shell precision case).
+        assert!(is_int_producing_callee(Some(Lang::Rust), "s.parse"));
+        assert!(is_int_producing_callee(
+            Some(Lang::Rust),
+            "port_str.parse().unwrap()"
+        ));
     }
 
     /// `rust_annotation_type_kind` maps `let x: T` / `parse::<T>` annotation
@@ -3826,5 +4736,16 @@ mod tests {
         // No turbofish, or a non-boundary `parse` token.
         assert_eq!(parse_turbofish_arg("s.parse()"), None);
         assert_eq!(parse_turbofish_arg("reparse::<Foo>()"), None);
+    }
+
+    #[test]
+    fn java_string_builder_constructors_are_typed() {
+        for callee in ["StringBuilder", "StringBuffer", "java.lang.StringBuilder"] {
+            assert_eq!(
+                constructor_type(Lang::Java, callee),
+                Some(TypeKind::StringBuilder),
+                "{callee}"
+            );
+        }
     }
 }

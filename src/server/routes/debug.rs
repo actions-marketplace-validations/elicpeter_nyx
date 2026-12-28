@@ -138,9 +138,7 @@ async fn get_taint(
     // Try to load global summaries from DB for cross-file context
     let global = load_global_summaries(&state);
     let cross_file_context = global.as_ref().is_some_and(|g| !g.is_empty());
-    let ssa_summaries_available = global
-        .as_ref()
-        .is_some_and(|g| !g.snapshot_ssa().is_empty());
+    let ssa_summaries_available = global.as_ref().is_some_and(|g| g.ssa_len() > 0);
 
     let (events, _entry_states, exit_states) = debug::analyse_function_taint(
         &ssa,
@@ -338,8 +336,18 @@ fn load_global_summaries_from_pool(
     let ssa_rows = indexer.load_all_ssa_summaries().ok()?;
 
     let mut global = crate::summary::merge_summaries(func_summaries, Some(&root_str));
-    for (_file_path, name, lang_str, arity, namespace, container, disambig, kind, summary) in
-        ssa_rows
+    for (
+        _file_path,
+        name,
+        lang_str,
+        arity,
+        namespace,
+        container,
+        disambig,
+        kind,
+        variadic_min_arity,
+        summary,
+    ) in ssa_rows
     {
         let lang = crate::symbol::Lang::from_slug(&lang_str).unwrap_or(crate::symbol::Lang::Rust);
         let key = crate::symbol::FuncKey::from_parts(
@@ -358,7 +366,8 @@ fn load_global_summaries_from_pool(
             },
             disambig,
             kind,
-        );
+        )
+        .with_variadic_min_arity(variadic_min_arity);
         global.insert_ssa(key, summary);
     }
 
@@ -413,6 +422,7 @@ mod tests {
                 }],
             )
             .unwrap();
+        #[cfg(feature = "dynamic")]
         indexer
             .replace_ssa_summaries_for_file(
                 &file_path,
@@ -425,15 +435,19 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::all(),
                         param_to_sink_param: vec![],
                         param_container_to_return: vec![],
                         param_to_container_store: vec![],
+                        reference_writes: Default::default(),
                         return_type: None,
                         return_abstract: None,
+                        java_constant_return_owner: None,
                         source_to_callback: vec![],
 
                         receiver_to_return: None,
@@ -459,6 +473,60 @@ mod tests {
             )
             .unwrap();
 
+        #[cfg(not(feature = "dynamic"))]
+        indexer
+            .replace_ssa_summaries_for_file(
+                &file_path,
+                b"hash",
+                &[(
+                    "getInput".into(),
+                    0,
+                    "javascript".into(),
+                    "src/helper.js".into(),
+                    String::new(),
+                    None,
+                    crate::symbol::FuncKind::Function,
+                    None,
+                    SsaFuncSummary {
+                        selector: None,
+                        param_to_return: vec![],
+                        param_to_sink: vec![],
+                        source_caps: Cap::all(),
+                        param_to_sink_param: vec![],
+                        param_container_to_return: vec![],
+                        param_to_container_store: vec![],
+                        reference_writes: Default::default(),
+                        return_type: None,
+                        return_abstract: None,
+                        java_constant_return_owner: None,
+                        source_to_callback: vec![],
+
+                        receiver_to_return: None,
+
+                        receiver_to_sink: Cap::empty(),
+
+                        abstract_transfer: vec![],
+                        param_return_paths: vec![],
+                        points_to: Default::default(),
+                        field_points_to: Default::default(),
+                        return_path_facts: smallvec::SmallVec::new(),
+                        declared_call_receivers: Vec::new(),
+                        typed_call_receivers: vec![],
+                        validated_params_to_return: smallvec::SmallVec::new(),
+                        confines_path_params: smallvec::SmallVec::new(),
+                        asserts_path_confined_params: Default::default(),
+                        result_reject_guard_params: Default::default(),
+                        sanitizes_open_redirect_return: false,
+                        confines_path_return: false,
+                        param_to_gate_filters: vec![],
+                        entry_kind: None,
+                        field_flow: Default::default(),
+                        forwarded_filter: None,
+                    },
+                )],
+            )
+            .unwrap();
+
         pool
     }
 
@@ -472,7 +540,7 @@ mod tests {
             load_global_summaries_from_pool(&scan_root, &pool).expect("should load summaries");
 
         let cross_file_context = !global.is_empty();
-        let ssa_summaries_available = !global.snapshot_ssa().is_empty();
+        let ssa_summaries_available = global.ssa_len() > 0;
 
         assert!(
             cross_file_context,
@@ -497,9 +565,7 @@ mod tests {
         let global = load_global_summaries_from_pool(&scan_root, &pool);
 
         let cross_file_context = global.as_ref().is_some_and(|g| !g.is_empty());
-        let ssa_summaries_available = global
-            .as_ref()
-            .is_some_and(|g| !g.snapshot_ssa().is_empty());
+        let ssa_summaries_available = global.as_ref().is_some_and(|g| g.ssa_len() > 0);
 
         assert!(
             !cross_file_context,
@@ -528,6 +594,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             false,
             false,
@@ -553,6 +620,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             true,
             true,
@@ -578,6 +646,7 @@ mod tests {
 
                 synthetic_externals: Default::default(),
                 slot_scoped_assigns: Default::default(),
+                call_writebacks: Default::default(),
             },
             true,
             false,
@@ -586,6 +655,19 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["cross_file_context"], true);
         assert_eq!(json["ssa_summaries_available"], false);
+    }
+
+    #[test]
+    fn load_global_summaries_refuses_a_foreign_index_on_cached_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let scan_root = dir.path().join("project");
+        let pool = Indexer::init(&dir.path().join("custom.db")).unwrap();
+        assert!(load_global_summaries_from_pool(&scan_root, &pool).is_some());
+        pool.get()
+            .unwrap()
+            .pragma_update(None, "application_id", i32::from_be_bytes(*b"Test"))
+            .unwrap();
+        assert!(load_global_summaries_from_pool(&scan_root, &pool).is_none());
     }
 
     #[test]
@@ -641,6 +723,7 @@ mod tests {
                 }],
             )
             .unwrap();
+        #[cfg(feature = "dynamic")]
         indexer
             .replace_ssa_summaries_for_file(
                 &file_path,
@@ -653,15 +736,19 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
+                        selector: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::ENV_VAR,
                         param_to_sink_param: vec![],
                         param_container_to_return: vec![],
                         param_to_container_store: vec![],
+                        reference_writes: Default::default(),
                         return_type: None,
                         return_abstract: None,
+                        java_constant_return_owner: None,
                         source_to_callback: vec![],
 
                         receiver_to_return: None,
@@ -682,6 +769,60 @@ mod tests {
                         confines_path_return: false,
                         param_to_gate_filters: vec![],
                         entry_kind: None,
+                    },
+                )],
+            )
+            .unwrap();
+
+        #[cfg(not(feature = "dynamic"))]
+        indexer
+            .replace_ssa_summaries_for_file(
+                &file_path,
+                b"hash",
+                &[(
+                    "helper".into(),
+                    0,
+                    "rust".into(),
+                    "src/lib.rs".into(),
+                    String::new(),
+                    None,
+                    crate::symbol::FuncKind::Function,
+                    None,
+                    SsaFuncSummary {
+                        selector: None,
+                        param_to_return: vec![],
+                        param_to_sink: vec![],
+                        source_caps: Cap::ENV_VAR,
+                        param_to_sink_param: vec![],
+                        param_container_to_return: vec![],
+                        param_to_container_store: vec![],
+                        reference_writes: Default::default(),
+                        return_type: None,
+                        return_abstract: None,
+                        java_constant_return_owner: None,
+                        source_to_callback: vec![],
+
+                        receiver_to_return: None,
+
+                        receiver_to_sink: Cap::empty(),
+
+                        abstract_transfer: vec![],
+                        param_return_paths: vec![],
+                        points_to: Default::default(),
+                        field_points_to: Default::default(),
+                        return_path_facts: smallvec::SmallVec::new(),
+                        declared_call_receivers: Vec::new(),
+                        typed_call_receivers: vec![],
+                        validated_params_to_return: smallvec::SmallVec::new(),
+                        confines_path_params: smallvec::SmallVec::new(),
+                        asserts_path_confined_params: Default::default(),
+                        result_reject_guard_params: Default::default(),
+                        sanitizes_open_redirect_return: false,
+                        confines_path_return: false,
+                        param_to_gate_filters: vec![],
+                        entry_kind: None,
+                        field_flow: Default::default(),
+                        forwarded_filter: None,
                     },
                 )],
             )

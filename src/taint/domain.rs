@@ -72,6 +72,13 @@ impl SmallBitSet {
         }
     }
 
+    pub fn remove(&mut self, id: crate::state::symbol::SymbolId) {
+        let idx = id.0;
+        if idx < 64 {
+            self.0 &= !(1u64 << idx);
+        }
+    }
+
     /// Union: self | other
     pub fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -108,9 +115,14 @@ impl SmallBitSet {
 /// join = intersection of bits (must-hold semantics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PredicateSummary {
-    /// Bitmask: bit 0=NullCheck, 1=EmptyCheck, 2=ErrorCheck
+    /// Bitmask: bit 0=NullCheck, 1=EmptyCheck, 2=ErrorCheck,
+    /// 3=LeadingSlashCheck, 4=ProtocolRelativeCheck
     pub known_true: u8,
     pub known_false: u8,
+    /// Shell metacharacters the value is known not to contain, as bits of
+    /// the rejection set in [`crate::taint::path_state`].  Collected from
+    /// rejection branches along the path; body-local like the URL bits.
+    pub shell_rejected: u16,
 }
 
 impl PredicateSummary {
@@ -118,6 +130,7 @@ impl PredicateSummary {
         Self {
             known_true: 0,
             known_false: 0,
+            shell_rejected: 0,
         }
     }
 
@@ -126,6 +139,7 @@ impl PredicateSummary {
         Self {
             known_true: self.known_true & other.known_true,
             known_false: self.known_false & other.known_false,
+            shell_rejected: self.shell_rejected & other.shell_rejected,
         }
     }
 
@@ -135,17 +149,29 @@ impl PredicateSummary {
     }
 
     pub fn is_empty(self) -> bool {
-        self.known_true == 0 && self.known_false == 0
+        self.known_true == 0 && self.known_false == 0 && self.shell_rejected == 0
     }
 }
 
-/// Map a whitelisted PredicateKind to its bit index (0-2).
+/// [`PredicateKind::LeadingSlashCheck`] bit.
+pub const PRED_BIT_LEADING_SLASH: u8 = 3;
+/// [`PredicateKind::ProtocolRelativeCheck`] bit.
+pub const PRED_BIT_PROTOCOL_RELATIVE: u8 = 4;
+/// Bits that take part in function summaries and caller/callee path
+/// compatibility.  The URL-shape bits only pair up within one body to
+/// decide an OPEN_REDIRECT clear, and are masked out of everything
+/// interprocedural.
+pub const INTERPROC_PREDICATE_BITS: u8 = 0b0000_0111;
+
+/// Map a whitelisted PredicateKind to its bit index (0-4).
 /// Returns None for non-whitelisted kinds.
 pub fn predicate_kind_bit(kind: PredicateKind) -> Option<u8> {
     match kind {
         PredicateKind::NullCheck => Some(0),
         PredicateKind::EmptyCheck => Some(1),
         PredicateKind::ErrorCheck => Some(2),
+        PredicateKind::LeadingSlashCheck => Some(PRED_BIT_LEADING_SLASH),
+        PredicateKind::ProtocolRelativeCheck => Some(PRED_BIT_PROTOCOL_RELATIVE),
         _ => None,
     }
 }
@@ -196,6 +222,7 @@ mod tests {
         let s = PredicateSummary {
             known_true: 1,  // NullCheck true
             known_false: 1, // NullCheck false
+            shell_rejected: 0,
         };
         assert!(s.has_contradiction());
     }
@@ -205,6 +232,7 @@ mod tests {
         let s = PredicateSummary {
             known_true: 1,  // NullCheck true
             known_false: 2, // EmptyCheck false (different kind)
+            shell_rejected: 0,
         };
         assert!(!s.has_contradiction());
     }
@@ -214,10 +242,12 @@ mod tests {
         let a = PredicateSummary {
             known_true: 0b011, // NullCheck + EmptyCheck
             known_false: 0,
+            shell_rejected: 0,
         };
         let b = PredicateSummary {
             known_true: 0b010, // EmptyCheck only
             known_false: 0,
+            shell_rejected: 0,
         };
         let joined = a.join(b);
         assert_eq!(joined.known_true, 0b010); // only EmptyCheck on both paths

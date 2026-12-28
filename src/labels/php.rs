@@ -1,8 +1,24 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
+
+/// Environment reads (`$_ENV`), one rule set per environment source policy
+/// (`EnvSourcePolicy`).  The registry puts the active set in front of [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
+        matchers: &["$_ENV", "_ENV"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    }],
+    operator: &[LabelRule {
+        matchers: &["$_ENV", "_ENV"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+        case_sensitive: false,
+    }],
+};
 
 pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
@@ -21,8 +37,6 @@ pub static RULES: &[LabelRule] = &[
             "_FILES",
             "$_SERVER",
             "_SERVER",
-            "$_ENV",
-            "_ENV",
         ],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
@@ -59,10 +73,17 @@ pub static RULES: &[LabelRule] = &[
             "headers.get",
             "cookies.get",
             "files.get",
-            "server.get",
         ],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
+    },
+    // The `$_SERVER` bag of a request (`$request->server->get('X')`).  Case
+    // sensitive: Nextcloud's `\OCP\Server::get(Foo::class)` is a service
+    // locator lookup, not request data.
+    LabelRule {
+        matchers: &["server.get"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
     },
     // ───────── Sanitizers ──────────
     LabelRule {
@@ -75,8 +96,11 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::SHELL_ESCAPE),
         case_sensitive: false,
     },
+    // `basename` keeps only the final component.  `realpath` does not
+    // confine: it is a path primitive in the PathFact domain, cleared by a
+    // `str_starts_with` / `strpos === 0` check against a root.
     LabelRule {
-        matchers: &["basename", "realpath"],
+        matchers: &["basename"],
         label: DataLabel::Sanitizer(Cap::FILE_IO),
         case_sensitive: false,
     },
@@ -132,6 +156,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::URL_ENCODE),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
     // ─────────── Sinks ─────────────
     LabelRule {
         matchers: &[
@@ -141,6 +166,23 @@ pub static RULES: &[LabelRule] = &[
             "shell_exec",
             "proc_open",
             "popen",
+        ],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sinks ─────────────
+    LabelRule {
+        matchers: &[
+            "system",
+            "exec",
+            "passthru",
+            "shell_exec",
+            "proc_open",
+            "popen",
+            // `pcntl_exec($path, $args)` replaces the process with the
+            // program at `$path`: no shell, but the caller picks the binary.
+            "pcntl_exec",
         ],
         label: DataLabel::Sink(Cap::SHELL_ESCAPE),
         case_sensitive: false,
@@ -160,10 +202,74 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::DESERIALIZE),
         case_sensitive: false,
     },
+    // File-writing path sinks.  The matching `GATED_SINKS` entries restrict
+    // each to its path arguments.  `fwrite($fh, $data)` / `fputs` take a
+    // handle and the data, never a path; the path was checked where the
+    // handle was opened.
     LabelRule {
-        matchers: &["move_uploaded_file", "copy", "file_put_contents", "fwrite"],
+        matchers: &["move_uploaded_file", "copy", "file_put_contents"],
         label: DataLabel::Sink(Cap::FILE_IO),
         case_sensitive: false,
+    },
+    #[cfg(feature = "dynamic")]
+    // Filesystem operations on a path.  Bare-name matches only (`=`): a
+    // method of the same name (`$request->file('f')`, `$model->touch()`,
+    // `$storage->rename(..)`) is not the PHP builtin.
+    LabelRule {
+        matchers: &[
+            "=unlink",
+            "=rename",
+            "=mkdir",
+            "=rmdir",
+            "=touch",
+            "=chmod",
+            "=readfile",
+            "=file",
+            "=scandir",
+        ],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        // Case-sensitive so `new File($x)` / `new Touch($x)` (class
+        // constructors) are not read as the lowercase builtins.
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Filesystem operations on a path.  Bare-name matches only (`=`): a
+    // method of the same name (`$request->file('f')`, `$model->touch()`,
+    // `$storage->rename(..)`) is not the PHP builtin.
+    LabelRule {
+        matchers: &[
+            "=unlink",
+            "=rename",
+            "=mkdir",
+            "=rmdir",
+            "=touch",
+            "=chmod",
+            "=readfile",
+            "=file",
+            "=scandir",
+            // Both print the named file (syntax highlighted) to the response.
+            "=highlight_file",
+            "=show_source",
+        ],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        // Case-sensitive so `new File($x)` / `new Touch($x)` (class
+        // constructors) are not read as the lowercase builtins.
+        case_sensitive: true,
+    },
+    // dbFacile helpers (LibreNMS): arg 0 is the SQL text, arg 1 the bound
+    // parameter array, so the sink is gated to arg 0 in `GATED_SINKS`.
+    LabelRule {
+        matchers: &[
+            "=dbFetchRows",
+            "=dbFetchRow",
+            "=dbFetchCell",
+            "=dbFetchColumn",
+            "=dbFetch",
+            "=dbQuery",
+            "=dbQueryReturn",
+        ],
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: true,
     },
     LabelRule {
         matchers: &["echo", "print"],
@@ -174,6 +280,29 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["mysqli_query", "pg_query", "pg_execute", "query"],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Multi-statement and asynchronous query entry points of the native
+    // drivers take the SQL text the same way `mysqli_query` / `pg_query`
+    // do; the link or connection argument is never tainted text.
+    LabelRule {
+        matchers: &["mysqli_multi_query", "multi_query", "pg_send_query"],
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // WordPress `$wpdb` read helpers run their first argument as SQL
+    // (`$wpdb->query` is covered by the bare `query` rule above).
+    // `$wpdb->prepare(..)` is the parameterising sanitizer (`prepare`).
+    LabelRule {
+        matchers: &[
+            "wpdb.get_results",
+            "wpdb.get_row",
+            "wpdb.get_var",
+            "wpdb.get_col",
+        ],
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: true,
     },
     // PDO and MySQLi OOP: exec/prepare+execute patterns.
     LabelRule {
@@ -631,6 +760,79 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    // ── File-writing path positions ──────────────────────────────────────
+    //
+    // Path traversal needs taint in a path.  `file_put_contents($path,
+    // $data)` writes arg 1, which is content.  `copy($from, $to)` reads and
+    // writes a path each.  `move_uploaded_file($tmp, $dest)` only lets the
+    // caller choose the destination: PHP refuses a `$tmp` that is not a
+    // fresh upload.
+    SinkGate::payload_positions(
+        "file_put_contents",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions("copy", DataLabel::Sink(Cap::FILE_IO), false, &[0, 1]),
+    // Single-path filesystem builtins: only arg 0 names the path
+    // (`chmod`'s mode, `mkdir`'s mode and recursive flag, `file`'s flags are
+    // not paths); `rename` takes a path in both positions.
+    SinkGate::payload_positions("=unlink", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    SinkGate::payload_positions("=rename", DataLabel::Sink(Cap::FILE_IO), true, &[0, 1]),
+    SinkGate::payload_positions("=mkdir", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    SinkGate::payload_positions("=rmdir", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    SinkGate::payload_positions("=touch", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    SinkGate::payload_positions("=chmod", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    SinkGate::payload_positions("=readfile", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    SinkGate::payload_positions("=file", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    SinkGate::payload_positions("=scandir", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    // arg 1 is the `$return` flag, not a path.
+    SinkGate::payload_positions("=highlight_file", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("=show_source", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    // `fopen($path, 'w+')`: a writing mode creates or truncates a local file
+    // (the `http://` wrapper is read-only), so arg 0 is a path.  A reading
+    // `fopen` stays the SSRF sink above: its argument is as often a URL.
+    // Only a literal mode activates the gate.
+    SinkGate {
+        callee_matcher: "=fopen",
+        arg_index: 1,
+        dangerous_values: &[],
+        dangerous_prefixes: &["w", "a", "x", "c", "r+", "rb+", "rt+"],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        case_sensitive: true,
+        payload_args: &[0],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::LiteralOnly,
+    },
+    // dbFacile helpers: the SQL text is arg 0; the parameter array in arg 1
+    // is the safe channel and must not be taint-checked.
+    SinkGate::payload_positions("=dbFetchRows", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
+    SinkGate::payload_positions("=dbFetchRow", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
+    SinkGate::payload_positions("=dbFetchCell", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
+    SinkGate::payload_positions(
+        "=dbFetchColumn",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions("=dbFetch", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
+    SinkGate::payload_positions("=dbQuery", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
+    SinkGate::payload_positions(
+        "=dbQueryReturn",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "move_uploaded_file",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[1],
+    ),
 ];
 
 pub static KINDS: Map<&'static str, Kind> = phf_map! {
@@ -683,6 +885,10 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "member_call_expression"        => Kind::CallMethod,
     "scoped_call_expression"        => Kind::CallMethod,
     "assignment_expression"         => Kind::Assignment,
+    // `$x .= $y`, `$x ??= $y`: read-modify-write, see `cfg::rmw_assignment`.
+    "augmented_assignment_expression" => Kind::Assignment,
+    // `$i++` / `--i`: read-modify-write, see `cfg::rmw_assignment`.
+    "update_expression"             => Kind::Assignment,
     "expression_statement"          => Kind::CallWrapper,
     "echo_statement"                => Kind::CallWrapper,
 
@@ -723,4 +929,66 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
     }
 
     rules
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::labels::{Cap, DataLabel, classify_all, classify_gated_sink};
+
+    fn payload(callee: &str) -> Option<Vec<usize>> {
+        classify_gated_sink("php", callee, |_| None, |_| None, |_| false)
+            .iter()
+            .find(|g| g.label == DataLabel::Sink(Cap::FILE_IO))
+            .map(|g| g.payload_args.to_vec())
+    }
+
+    #[test]
+    fn file_write_sinks_check_path_arguments_only() {
+        assert_eq!(payload("file_put_contents"), Some(vec![0]));
+        assert_eq!(payload("copy"), Some(vec![0, 1]));
+        assert_eq!(payload("move_uploaded_file"), Some(vec![1]));
+        #[cfg(not(feature = "dynamic"))]
+        // A writing `fopen` names a local path; a reading or unknown mode
+        // does not activate the path gate.
+        let fopen_mode = |mode: Option<&str>| {
+            classify_gated_sink(
+                "php",
+                "fopen",
+                |i| {
+                    if i == 1 {
+                        mode.map(str::to_string)
+                    } else {
+                        None
+                    }
+                },
+                |_| None,
+                |_| false,
+            )
+            .iter()
+            .find(|g| g.label == DataLabel::Sink(Cap::FILE_IO))
+            .map(|g| g.payload_args.to_vec())
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("w+")), Some(vec![0]));
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("ab")), Some(vec![0]));
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("r+")), Some(vec![0]));
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("rb")), None);
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(None), None);
+
+        // `fwrite($fh, $data)` takes a handle and content, never a path.
+        assert!(
+            !classify_all("php", "fwrite", None)
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::FILE_IO)))
+        );
+    }
 }

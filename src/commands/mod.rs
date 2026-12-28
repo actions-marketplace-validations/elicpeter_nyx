@@ -8,6 +8,7 @@
 
 pub mod clean;
 pub mod config;
+pub mod incremental;
 pub mod index;
 pub mod list;
 #[cfg(feature = "dynamic")]
@@ -21,8 +22,21 @@ pub mod surface;
 use crate::cli::{Commands, EngineProfile, IndexMode, ScanMode};
 use crate::errors::NyxResult;
 use crate::patterns::{Severity, SeverityFilter};
-use crate::utils::config::{AnalysisMode, Config};
+use crate::utils::config::{AnalysisMode, Config, ModelGapReport};
 use std::path::Path;
+
+const MODEL_GAPS_BASELINE_CONFLICT: &str =
+    "--model-gaps and --baseline-write require different output paths";
+
+fn same_output_path(a: &Path, b: &Path) -> bool {
+    // The files may not exist yet. Resolve their directories, using "." for
+    // the empty parent of a bare filename.
+    let resolve = |path: &Path| {
+        let directory = path.parent()?.join(".").canonicalize().ok()?;
+        Some(directory.join(path.file_name()?))
+    };
+    a == b || resolve(a).is_some_and(|path| Some(path) == resolve(b))
+}
 
 pub fn handle_command(
     command: Commands,
@@ -50,6 +64,10 @@ pub fn handle_command(
     match command {
         Commands::Scan {
             path,
+            config_file,
+            trust_project_config,
+            explain_config,
+            fingerprints,
             index,
             format,
             severity,
@@ -57,6 +75,7 @@ pub fn handle_command(
             profile,
             engine_profile,
             explain_engine,
+            model_gaps,
             all_targets,
             keep_nonprod_severity,
             quiet,
@@ -82,6 +101,8 @@ pub fn handle_command(
             no_abstract_interp,
             context_sensitive,
             no_context_sensitive,
+            adaptive_summaries,
+            no_adaptive_summaries,
             symex,
             no_symex,
             cross_file_symex,
@@ -92,6 +113,7 @@ pub fn handle_command(
             no_smt,
             backwards_analysis,
             no_backwards_analysis,
+            env_sources,
             parse_timeout_ms,
             max_origins,
             max_pointsto,
@@ -111,7 +133,11 @@ pub fn handle_command(
             baseline_write,
             gate,
         } => {
-            // ── Apply profile first (CLI flags override after) ──────────
+            let sources = if trust_project_config || config_file.is_some() {
+                config.apply_project(Path::new(&path), config_file.as_deref())?
+            } else {
+                Vec::new()
+            };
             if let Some(ref name) = profile {
                 config.apply_profile(name)?;
             }
@@ -122,6 +148,11 @@ pub fn handle_command(
             // structured output formats so machine pipelines stay clean.
             use crate::cli::OutputFormat;
             let effective_format = format.unwrap_or(config.output.default_format);
+            if fingerprints && effective_format != OutputFormat::Json {
+                return Err("--fingerprints requires JSON output".into());
+            }
+            config.output.fingerprints = fingerprints;
+            config.output.default_format = effective_format;
             let structured = matches!(effective_format, OutputFormat::Json | OutputFormat::Sarif);
             let suppress_warnings = quiet || config.output.quiet || structured;
             let warn_dep = |old: &str, new: &str| {
@@ -147,18 +178,20 @@ pub fn handle_command(
             };
 
             // Analysis mode: explicit --mode wins, then deprecated flags
-            let effective_mode = if ast_only {
-                warn_dep("--ast-only", "--mode ast");
-                ScanMode::Ast
-            } else if cfg_only {
-                warn_dep("--cfg-only", "--mode cfg");
-                ScanMode::Cfg
-            } else if all_targets {
-                warn_dep("--all-targets", "--mode full");
-                ScanMode::Full
-            } else {
-                mode
-            };
+            let effective_mode = mode.or_else(|| {
+                if ast_only {
+                    warn_dep("--ast-only", "--mode ast");
+                    Some(ScanMode::Ast)
+                } else if cfg_only {
+                    warn_dep("--cfg-only", "--mode cfg");
+                    Some(ScanMode::Cfg)
+                } else if all_targets {
+                    warn_dep("--all-targets", "--mode full");
+                    Some(ScanMode::Full)
+                } else {
+                    None
+                }
+            });
 
             // Severity filter: explicit --severity wins, then --high-only
             let severity_filter = if let Some(ref expr) = severity {
@@ -183,12 +216,30 @@ pub fn handle_command(
 
             // ── Apply to config ─────────────────────────────────────────
 
-            match effective_mode {
-                ScanMode::Full => config.scanner.mode = AnalysisMode::Full,
-                ScanMode::Ast => config.scanner.mode = AnalysisMode::Ast,
-                ScanMode::Cfg => config.scanner.mode = AnalysisMode::Cfg,
-                ScanMode::Taint => config.scanner.mode = AnalysisMode::Taint,
+            if let Some(mode) = effective_mode {
+                config.scanner.mode = match mode {
+                    ScanMode::Full => AnalysisMode::Full,
+                    ScanMode::Ast => AnalysisMode::Ast,
+                    ScanMode::Cfg => AnalysisMode::Cfg,
+                    ScanMode::Taint => AnalysisMode::Taint,
+                };
             }
+            if model_gaps.is_some() && config.scanner.mode == AnalysisMode::Ast {
+                return Err(crate::errors::NyxError::Msg(
+                    "--model-gaps requires a call graph. Use --mode full, cfg or taint.".into(),
+                ));
+            }
+            if let (Some(report), Some(baseline)) = (&model_gaps, &baseline_write)
+                && same_output_path(report, Path::new(baseline))
+            {
+                return Err(crate::errors::NyxError::Msg(
+                    MODEL_GAPS_BASELINE_CONFLICT.into(),
+                ));
+            }
+            config.output.model_gaps = model_gaps.map(|path| ModelGapReport {
+                path,
+                written: Default::default(),
+            });
 
             if keep_nonprod_severity {
                 config.scanner.include_nonprod = true;
@@ -229,11 +280,18 @@ pub fn handle_command(
             if include_quality {
                 config.output.include_quality = true;
             }
-            // CLI values override config defaults (clap provides defaults)
-            config.output.max_low = max_low;
-            config.output.max_low_per_file = max_low_per_file;
-            config.output.max_low_per_rule = max_low_per_rule;
-            config.output.rollup_examples = rollup_examples;
+            if let Some(value) = max_low {
+                config.output.max_low = value;
+            }
+            if let Some(value) = max_low_per_file {
+                config.output.max_low_per_file = value;
+            }
+            if let Some(value) = max_low_per_rule {
+                config.output.max_low_per_rule = value;
+            }
+            if let Some(value) = rollup_examples {
+                config.output.rollup_examples = value;
+            }
 
             // ── Analysis engine toggles: resolve CLI → config ───────────
             // Each pair is a tri-state (flag set ⇒ true, no-flag set ⇒ false,
@@ -265,6 +323,12 @@ pub fn handle_command(
             if no_context_sensitive {
                 engine.context_sensitive = false;
             }
+            if adaptive_summaries {
+                engine.adaptive_summaries = true;
+            }
+            if no_adaptive_summaries {
+                engine.adaptive_summaries = false;
+            }
             if symex {
                 engine.symex.enabled = true;
             }
@@ -294,6 +358,9 @@ pub fn handle_command(
             }
             if no_backwards_analysis {
                 engine.backwards_analysis = false;
+            }
+            if let Some(policy) = env_sources {
+                engine.env_sources = policy;
             }
             if let Some(ms) = parse_timeout_ms {
                 engine.parse_timeout_ms = ms;
@@ -372,13 +439,43 @@ pub fn handle_command(
                 let _ = harden;
             }
 
+            if explain_config {
+                println!("# Built-in defaults");
+                let local = config_dir.join("nyx.local");
+                if local.is_file() {
+                    println!("# Local file {local:?}");
+                }
+                for file in &sources {
+                    println!("# Project file {file:?}");
+                }
+                if let Some(name) = profile {
+                    println!("# Profile {name}");
+                }
+                if let Some(engine) = engine_profile {
+                    println!("# Engine profile {engine:?}");
+                }
+                println!("# Explicit CLI settings applied last");
+                return self::config::show(config, true);
+            }
             // ── --explain-engine: print resolved config and exit ────────
             if explain_engine {
                 print_engine_explanation(config, engine_profile);
                 return Ok(());
             }
 
-            let effective_format = format.unwrap_or(config.output.default_format);
+            if !suppress_warnings {
+                let local = config_dir.join("nyx.local");
+                if local.is_file() {
+                    eprintln!(
+                        "{} {}",
+                        console::style("Config:").cyan().bold().for_stderr(),
+                        local.display()
+                    );
+                }
+                if let Some(path) = sources.last() {
+                    eprintln!("Project configuration {path:?}");
+                }
+            }
 
             scan::handle(
                 &path,
@@ -441,6 +538,17 @@ pub fn handle_command(
         Commands::Config { action } => {
             use crate::cli::ConfigAction;
             match action {
+                ConfigAction::Check { path } => {
+                    let explicit = (!path.is_dir()).then_some(path.as_path());
+                    let sources = config.apply_project(&path, explicit)?;
+                    for source in &sources {
+                        println!("Checked {source:?}");
+                    }
+                    if sources.is_empty() {
+                        println!("No nyx.toml found. Checked local settings only.");
+                    }
+                    println!("Configuration valid.");
+                }
                 ConfigAction::Show { all } => self::config::show(config, all)?,
                 ConfigAction::Path => self::config::path(config_dir)?,
                 ConfigAction::AddRule {
@@ -510,8 +618,6 @@ fn handle_verify_feedback(
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    let _ = upload; // Upload not yet implemented (reserved).
-
     let feedback_kind = if let Some(reason) = wrong {
         format!("wrong:{reason}")
     } else if right {
@@ -523,27 +629,36 @@ fn handle_verify_feedback(
     };
 
     let record = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
+        "ts": crate::utils::time::now_rfc3339(),
         "event": "verify_feedback",
         "finding_id": finding_id,
         "feedback": feedback_kind,
     });
 
-    // Append to the telemetry log.
-    if let Some(log_path) = crate::dynamic::telemetry::log_path() {
+    let log_path = crate::dynamic::telemetry::log_path()
+        .ok_or("could not determine where to save verification feedback")?;
+    let save = || -> std::io::Result<()> {
         if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
-            let _ = writeln!(f, "{}", serde_json::to_string(&record).unwrap_or_default());
-        }
-        eprintln!(
-            "Feedback recorded for finding {}. Log: {}",
-            finding_id,
-            log_path.display()
-        );
-    } else {
-        eprintln!("Feedback recorded (in-memory only; cannot determine cache path).");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        file.write_all(format!("{record}\n").as_bytes())
+    };
+    save().map_err(|err| format!("could not save feedback to {}: {err}", log_path.display()))?;
+
+    eprintln!(
+        "{} {finding_id}\n  Log: {}",
+        console::style("Feedback saved for")
+            .green()
+            .bold()
+            .for_stderr(),
+        log_path.display()
+    );
+    if upload {
+        eprintln!("  Upload is unavailable. Feedback was saved locally.");
     }
 
     Ok(())
@@ -556,14 +671,14 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     use console::style;
 
     // Plain-text on/off, padded to 3 chars so the trailing column aligns
-    // regardless of which value is rendered.  Colour is layered on top ,
+    // regardless of which value is rendered. Colour is layered on top,
     // the visible width stays 3 characters because `console::style` emits
     // zero-width ANSI codes (and nothing at all when NO_COLOR is set).
     fn onoff(b: bool) -> String {
         if b {
             style("on ").green().to_string()
         } else {
-            style("off").red().dim().to_string()
+            style("off").red().to_string()
         }
     }
 
@@ -571,42 +686,33 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     let scanner = &config.scanner;
     let profile_label = engine_profile
         .map(|p| p.to_string())
-        .unwrap_or_else(|| "(none, using config defaults)".to_string());
-    let smt_compiled = cfg!(feature = "smt");
+        .unwrap_or_else(|| "none".to_string());
+    let smt_compiled = cfg!(feature = "smt-system-z3");
     let pipeline_on = matches!(
-        config.scanner.mode,
+        scanner.mode,
         AnalysisMode::Full | AnalysisMode::Cfg | AnalysisMode::Taint
     );
+    let ast_patterns_on = matches!(scanner.mode, AnalysisMode::Full | AnalysisMode::Ast);
 
     // Layout: 2sp + label (left-aligned, 24w) + space + value + 3sp + flag info.
     // Label width 24 fits the longest entry ("Abstract interpretation:") with
     // a single trailing space before the value column.  Numeric rows reuse
     // the same alignment so the value column is consistent across sections.
     let row_flag = |label: &str, on: bool, flags: &str| {
-        println!(
-            "    {:<24} {}   {}",
-            format!("{label}:"),
-            onoff(on),
-            style(flags).dim()
-        );
+        println!("    {:<24} {}   {}", format!("{label}:"), onoff(on), flags);
     };
     let row_plain = |label: &str, value: &str| {
         println!("    {:<24} {}", format!("{label}:"), value);
     };
     let row_num = |label: &str, value: String, flags: &str| {
-        println!(
-            "    {:<24} {:<10} {}",
-            format!("{label}:"),
-            value,
-            style(flags).dim()
-        );
+        println!("    {:<24} {:<10} {}", format!("{label}:"), value, flags);
     };
     let section = |title: &str| {
         println!();
         println!("  {}", style(title).cyan().bold());
     };
 
-    println!("{}", style("Effective engine configuration").white().bold());
+    println!("{}", style("Effective engine configuration").bold());
     println!(
         "    {:<24} {}",
         "Engine profile:",
@@ -614,7 +720,7 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     );
 
     section("Pipeline");
-    row_plain("AST patterns", &onoff(true));
+    row_plain("AST patterns", &onoff(ast_patterns_on));
     row_plain("CFG construction", &onoff(pipeline_on));
     row_plain("CFG analysis", &onoff(pipeline_on));
     row_plain("Taint (SSA)", &onoff(pipeline_on));
@@ -633,6 +739,11 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         "--context-sensitive / NYX_CONTEXT_SENSITIVE (k=1)",
     );
     row_flag(
+        "Adaptive summaries",
+        engine.adaptive_summaries,
+        "--adaptive-summaries / NYX_ADAPTIVE_SUMMARIES",
+    );
+    row_flag(
         "Constraint solving",
         engine.constraint_solving,
         "--constraint-solving / NYX_CONSTRAINT",
@@ -646,6 +757,11 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         "Backwards taint",
         engine.backwards_analysis,
         "--backwards-analysis / NYX_BACKWARDS",
+    );
+    row_num(
+        "Environment reads",
+        engine.env_sources.as_str().to_string(),
+        "--env-sources / NYX_ENV_SOURCES (operator or attacker)",
     );
 
     section("Symbolic execution");
@@ -677,6 +793,11 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         "Max taint origins",
         engine.max_origins.to_string(),
         "--max-origins / NYX_MAX_ORIGINS (per-lattice-value cap)",
+    );
+    row_num(
+        "Max worklist iterations",
+        engine.max_worklist_iterations.to_string(),
+        "analysis.engine.max_worklist_iterations",
     );
     row_num(
         "Max points-to set",

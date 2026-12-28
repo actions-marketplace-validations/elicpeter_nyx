@@ -296,7 +296,7 @@ fn insert_verdict_cache(
     let Ok(json) = serde_json::to_string(result) else {
         return;
     };
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::utils::time::now_rfc3339();
     let _ = conn.execute(
         "INSERT OR REPLACE INTO dynamic_verdict_cache \
          (spec_hash, entry_content_hash, transitive_import_digest, toolchain_id, \
@@ -475,7 +475,8 @@ fn format_spec_scoring_detail(
 /// "derivation should have worked" — such findings route to `Unsupported`
 /// (a non-engine outcome), not engine-`Inconclusive(SpecDerivationFailed)`.
 fn should_be_inconclusive(diag: &Diag) -> bool {
-    let has_rule_ns = diag.id.split('.').count() >= 2
+    let has_rule_ns = !super::spec::is_static_only_rule(&diag.id)
+        && diag.id.split('.').count() >= 2
         && !diag.id.starts_with("taint-")
         && !diag.id.starts_with("cfg-")
         && !diag.id.starts_with("state-");
@@ -1922,7 +1923,7 @@ mod tests {
             use rusqlite::Connection;
             let conn = Connection::open(&db_path).unwrap();
             let json = serde_json::to_string(&result).unwrap();
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = crate::utils::time::now_rfc3339();
             conn.execute(
                 "INSERT OR REPLACE INTO dynamic_verdict_cache \
                  (spec_hash, entry_content_hash, transitive_import_digest, toolchain_id, \

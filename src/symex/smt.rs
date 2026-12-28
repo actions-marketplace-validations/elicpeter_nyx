@@ -79,7 +79,7 @@ pub enum SmtResult {
 /// for that finding. A fresh `Solver` is created per `check_path_feasibility()`
 /// call (reset-and-replay strategy).
 ///
-/// The z3 0.19 crate uses a thread-local context model via `with_z3_config`.
+/// The z3 crate uses a thread-local context model via `with_z3_config`.
 /// We store the `Config` and create a scoped context per query.
 pub struct SmtContext {
     cfg: Config,
@@ -189,7 +189,9 @@ impl SmtContext {
 
             let mut params = Params::new();
             params.set_u32("timeout", effective_timeout);
-            solver.set_params(&params);
+            if solver.set_params(&params).is_err() {
+                return SmtResult::Unknown;
+            }
 
             // Check satisfiability.
             match solver.check() {
@@ -432,11 +434,12 @@ fn assert_path_constraint(
             }
             // If either operand can't be translated, skip (conservative).
         }
-        ConditionExpr::BoolTest { var } => {
-            // Model as var != 0 if var is known int.
+        ConditionExpr::BoolTest { var, negated } => {
+            // Model as var != 0 if var is known int.  `if !x` holds when the
+            // truthiness test fails, so `negated` flips the polarity.
             if let Some(z_var) = ensure_int_var(var_map, *var, env) {
                 let test = z_var.ne(&Z3Int::from_i64(0));
-                if pc.polarity {
+                if pc.polarity != *negated {
                     solver.assert(&test);
                 } else {
                     solver.assert(&test.not());
@@ -684,7 +687,10 @@ mod tests {
     fn escalation_skips_non_comparison() {
         let constraints = vec![PathConstraint {
             block: BlockId(0),
-            condition: ConditionExpr::BoolTest { var: SsaValue(0) },
+            condition: ConditionExpr::BoolTest {
+                var: SsaValue(0),
+                negated: false,
+            },
             polarity: true,
         }];
         assert!(!should_escalate(&constraints));
@@ -826,7 +832,10 @@ mod tests {
         // The constraint is effectively ignored, so result should be Sat.
         let constraints = vec![PathConstraint {
             block: BlockId(0),
-            condition: ConditionExpr::BoolTest { var: SsaValue(99) },
+            condition: ConditionExpr::BoolTest {
+                var: SsaValue(99),
+                negated: false,
+            },
             polarity: true,
         }];
         let mut ctx = SmtContext::new();

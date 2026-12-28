@@ -11,8 +11,11 @@
 
 use crate::commands::scan::Diag;
 use crate::evidence::VerifyStatus;
+use crate::fmt::console_path;
+use console::Style;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::Path;
 
 //  Baseline entry (stripped — no source code)
@@ -138,6 +141,19 @@ pub fn diags_to_baseline_entries(diags: &[Diag]) -> Vec<BaselineEntry> {
 /// The file contains only `stable_hash`, `dynamic_verdict`, `severity`,
 /// `path`, and `rule_id` — no source code snippets or flow steps.
 pub fn write_baseline(path: &Path, diags: &[Diag]) -> crate::errors::NyxResult<()> {
+    write_baseline_guarded(path, diags, None).map(|_| ())
+}
+
+pub(crate) enum BaselineWrite {
+    Written,
+    OutputConflict,
+}
+
+pub(crate) fn write_baseline_guarded(
+    path: &Path,
+    diags: &[Diag],
+    report: Option<&same_file::Handle>,
+) -> crate::errors::NyxResult<BaselineWrite> {
     let entries = diags_to_baseline_entries(diags);
     let json = serde_json::to_string_pretty(&entries)
         .map_err(|e| crate::errors::NyxError::Msg(format!("baseline serialize error: {e}")))?;
@@ -151,7 +167,31 @@ pub fn write_baseline(path: &Path, diags: &[Diag]) -> crate::errors::NyxResult<(
             ))
         })?;
     }
-    std::fs::write(path, json).map_err(|e| {
+    let write = || -> std::io::Result<BaselineWrite> {
+        let Some(report) = report else {
+            std::fs::write(path, json)?;
+            return Ok(BaselineWrite::Written);
+        };
+        // Resolve aliases on the same open file that will receive the baseline.
+        // Opening without truncation also handles links to the new report.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut destination = same_file::Handle::from_file(file)?;
+        if &destination == report {
+            return Ok(BaselineWrite::OutputConflict);
+        }
+        let file = destination.as_file_mut();
+        if file.metadata()?.is_file() {
+            file.set_len(0)?;
+        }
+        use std::io::Write;
+        file.write_all(json.as_bytes())?;
+        Ok(BaselineWrite::Written)
+    };
+    write().map_err(|e| {
         crate::errors::NyxError::Msg(format!("cannot write baseline {}: {e}", path.display()))
     })
 }
@@ -310,73 +350,98 @@ pub fn check_gate(diff: &VerdictDiff, gate: &str) -> bool {
 
 //  Console / JSON rendering
 
-fn status_str(s: Option<VerifyStatus>) -> &'static str {
-    match s {
-        Some(VerifyStatus::Confirmed) => "Confirmed",
-        Some(VerifyStatus::PartiallyConfirmed) => "PartiallyConfirmed",
-        Some(VerifyStatus::NotConfirmed) => "NotConfirmed",
-        Some(VerifyStatus::Inconclusive) => "Inconclusive",
-        Some(VerifyStatus::Unsupported) => "Unsupported",
-        None => "(no verdict)",
+fn status_label(status: Option<VerifyStatus>) -> &'static str {
+    match status {
+        Some(VerifyStatus::Confirmed) => "confirmed",
+        Some(VerifyStatus::PartiallyConfirmed) => "partially confirmed",
+        Some(VerifyStatus::NotConfirmed) => "not confirmed",
+        Some(VerifyStatus::Inconclusive) => "inconclusive",
+        Some(VerifyStatus::Unsupported) => "unsupported",
+        None => "no verdict",
     }
 }
 
 /// Render a verdict diff as a human-readable console summary.
 pub fn format_diff_console(diff: &VerdictDiff) -> String {
+    format_diff_console_with_root(diff, None, Style::new())
+}
+
+pub(crate) fn format_diff_console_with_root(
+    diff: &VerdictDiff,
+    scan_root: Option<&Path>,
+    style: Style,
+) -> String {
+    let title = style.clone().bold().apply_to("Baseline comparison");
     if diff.entries.is_empty() {
-        return String::from("  (no findings in baseline or current scan)\n");
+        return format!("{title}  ·  No findings to compare\n");
     }
 
-    let mut lines = Vec::new();
-    let mut non_unchanged = 0usize;
-
-    for e in &diff.entries {
-        let hash_str = format!("{:016x}", e.stable_hash);
-        let loc = if e.line > 0 {
-            format!("{}:{}", e.path, e.line)
-        } else {
-            e.path.clone()
+    let red = style.clone().bold().red();
+    let green = style.clone().bold().green();
+    let (mut new, mut newly_confirmed, mut regressed, mut resolved, mut unchanged) =
+        (0, 0, 0, 0, 0);
+    let mut changed = Vec::new();
+    for entry in &diff.entries {
+        let (count, label, color) = match entry.transition {
+            Transition::New => (&mut new, "+ new", &red),
+            Transition::FlippedConfirmed => (&mut newly_confirmed, "+ newly confirmed", &red),
+            Transition::Regressed => (&mut regressed, "! regressed", &red),
+            Transition::Resolved | Transition::FlippedNotConfirmed => {
+                (&mut resolved, "- resolved", &green)
+            }
+            Transition::Unchanged => {
+                unchanged += 1;
+                continue;
+            }
         };
-        match e.transition {
-            Transition::New => {
-                non_unchanged += 1;
-                lines.push(format!(
-                    "  + {hash_str}: new {} at {loc}",
-                    status_str(e.current_status)
-                ));
-            }
-            Transition::Resolved => {
-                non_unchanged += 1;
-                lines.push(format!(
-                    "  - {hash_str}: {} \u{2192} removed (resolved) at {loc}",
-                    status_str(e.baseline_status)
-                ));
-            }
-            Transition::FlippedNotConfirmed => {
-                non_unchanged += 1;
-                lines.push(format!(
-                    "  - {hash_str}: Confirmed \u{2192} NotConfirmed at {loc} (resolved)"
-                ));
-            }
-            Transition::Regressed => {
-                non_unchanged += 1;
-                lines.push(format!(
-                    "  ! {hash_str}: NotConfirmed \u{2192} Confirmed at {loc} (regressed)"
-                ));
-            }
-            Transition::FlippedConfirmed => {
-                non_unchanged += 1;
-                lines.push(format!("  + {hash_str}: new Confirmed at {loc}"));
-            }
-            Transition::Unchanged => {}
+        *count += 1;
+        changed.push((entry, color.apply_to(label)));
+    }
+    changed.sort_by(|(a, _), (b, _)| {
+        (&a.path, a.line, &a.rule_id, a.stable_hash).cmp(&(
+            &b.path,
+            b.line,
+            &b.rule_id,
+            b.stable_hash,
+        ))
+    });
+
+    let regression_label = if regressed == 1 {
+        "regression"
+    } else {
+        "regressions"
+    };
+    let mut out = title.to_string();
+    for (count, label, color) in [
+        (new, "new", &red),
+        (newly_confirmed, "newly confirmed", &red),
+        (regressed, regression_label, &red),
+        (resolved, "resolved", &green),
+        (unchanged, "unchanged", &style),
+    ] {
+        if count > 0 {
+            write!(out, "  ·  {}", color.apply_to(format!("{count} {label}"))).unwrap();
         }
     }
+    out.push('\n');
 
-    if non_unchanged == 0 {
-        return String::from("  (no changes from baseline)\n");
+    for (entry, label) in changed {
+        let path = console_path(&entry.path, scan_root).display();
+        write!(out, "  {path}").unwrap();
+        if entry.line > 0 {
+            write!(out, ":{}", entry.line).unwrap();
+        }
+        let previous = status_label(entry.baseline_status);
+        let current = status_label(entry.current_status);
+        let status = match entry.transition {
+            Transition::New => current.to_string(),
+            Transition::Resolved => format!("{previous} → removed"),
+            _ => format!("{previous} → {current}"),
+        };
+        writeln!(out, "  ·  {}  ·  {label} ({status})", entry.rule_id).unwrap();
     }
 
-    lines.join("\n") + "\n"
+    out
 }
 
 //  Tests
@@ -499,6 +564,64 @@ mod tests {
         let current = vec![with_verdict(d, VerifyStatus::Confirmed)];
         let diff = compute_verdict_diff(&baseline, &current);
         assert_eq!(diff.entries[0].transition, Transition::Regressed);
+    }
+
+    #[test]
+    fn console_diff_counts_changes_and_lists_locations_first() {
+        let entry =
+            |path: &str, line, transition, baseline_status, current_status| VerdictDiffEntry {
+                stable_hash: 0xfedcba9876543210,
+                path: format!("/work/project/{path}"),
+                line,
+                rule_id: "example-rule".into(),
+                baseline_status,
+                current_status,
+                transition,
+            };
+        let confirmed = Some(VerifyStatus::Confirmed);
+        let not_confirmed = Some(VerifyStatus::NotConfirmed);
+        let diff = VerdictDiff {
+            entries: vec![
+                entry("src/z.rs", 0, Transition::Resolved, confirmed, None),
+                entry(
+                    "src/c.rs",
+                    7,
+                    Transition::Regressed,
+                    not_confirmed,
+                    confirmed,
+                ),
+                entry("src/b.rs", 2, Transition::FlippedConfirmed, None, confirmed),
+                entry(
+                    "src/c.rs",
+                    3,
+                    Transition::FlippedNotConfirmed,
+                    confirmed,
+                    not_confirmed,
+                ),
+                entry("src/a.rs", 1, Transition::New, None, None),
+                entry("src/x.rs", 1, Transition::Unchanged, confirmed, confirmed),
+            ],
+        };
+        let root = Some(Path::new("/work/project"));
+        let plain = format_diff_console_with_root(&diff, root, Style::new().force_styling(false));
+        assert_eq!(
+            plain,
+            concat!(
+                "Baseline comparison  ·  1 new  ·  1 newly confirmed  ·  1 regression  ·  2 resolved  ·  1 unchanged\n",
+                "  src/a.rs:1  ·  example-rule  ·  + new (no verdict)\n",
+                "  src/b.rs:2  ·  example-rule  ·  + newly confirmed (no verdict → confirmed)\n",
+                "  src/c.rs:3  ·  example-rule  ·  - resolved (confirmed → not confirmed)\n",
+                "  src/c.rs:7  ·  example-rule  ·  ! regressed (not confirmed → confirmed)\n",
+                "  src/z.rs  ·  example-rule  ·  - resolved (confirmed → removed)\n",
+            )
+        );
+
+        let colored = format_diff_console_with_root(&diff, root, Style::new().force_styling(true));
+        assert_eq!(console::strip_ansi_codes(&colored), plain);
+        let red = Style::new().force_styling(true).bold().red();
+        let green = Style::new().force_styling(true).bold().green();
+        assert!(colored.contains(&red.apply_to("! regressed").to_string()));
+        assert!(colored.contains(&green.apply_to("- resolved").to_string()));
     }
 
     #[test]
